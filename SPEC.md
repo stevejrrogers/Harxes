@@ -268,6 +268,17 @@ Mọi phase đều phải đạt chung:
 - Status bar: model, context %, cost, trạng thái loop.
 - **Xong khi:** trả lời có bảng + code Rust hiển thị đúng màu theo theme
   sáng/tối; lệnh `cargo test` dài stream từng dòng vào block đang mở.
+- **Trạng thái:** xong (kế hoạch chi tiết: `docs/UI-PARITY.md`).
+  - Markdown renderer tự viết (`md.rs`): heading, bullet, numbered, quote,
+    bảng căn cột, inline code/bold/italic, fence qua syntect — unit test từng
+    loại. Dùng chung inline parser (`Seg`) cho cả TUI lẫn desktop.
+  - Tool block gập/mở bằng Ctrl+O, mở hiện 30 dòng cuối + marker cắt.
+  - Status: gauge ctx % theo cửa sổ model (vàng 60%, đỏ 85%), trạng thái
+    idle/thinking/tool, gợi ý /compact theo ctx ≥ 80%.
+  - Streaming delta thật vào chat qua `continue_chat_stream` (C4).
+  - Desktop (D1–D3 một phần): markdown chat, approval card 4 nút (Deny /
+    Once / Session / Always-persist) + diff màu, strip tokens·cost·ctx%,
+    Esc = Stop, Cmd+K = phiên mới. Còn thiếu: theme sáng/tối đồng bộ.
 
 ### Phase D — Token manager (điểm hơn Claude Code #1)
 - Bảng giá per-model trong registry; `TokenAccountant` cộng realtime.
