@@ -25,6 +25,7 @@ pub struct ToolResult {
 pub struct ToolSpec {
     pub id: String,
     pub description: String,
+    pub parameters: serde_json::Value,
 }
 
 impl ToolSpec {
@@ -32,6 +33,16 @@ impl ToolSpec {
         Self {
             id: id.into(),
             description: description.into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": true
+            }),
         }
+    }
+
+    pub fn with_parameters(mut self, parameters: serde_json::Value) -> Self {
+        self.parameters = parameters;
+        self
     }
 }

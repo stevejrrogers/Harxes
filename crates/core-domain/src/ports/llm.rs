@@ -1,6 +1,9 @@
 use async_trait::async_trait;
+use std::sync::Arc;
 
 use crate::domain::value_objects::{Message, ProviderId, TokenUsage, ToolCall, ToolSpec};
+
+pub type TextDeltaSink = Arc<dyn Fn(String) + Send + Sync>;
 
 #[derive(Debug, Clone)]
 pub struct AgentResponse {
@@ -63,4 +66,24 @@ pub trait LlmPort: Send + Sync {
         tools: &[ToolSpec],
         temperature: Option<f64>,
     ) -> Result<AgentResponse, LlmError>;
+
+    /// Generate one turn while forwarding text as it arrives. Providers without
+    /// a streaming implementation retain compatibility via this final-chunk default.
+    async fn generate_stream(
+        &self,
+        provider: &ProviderId,
+        model_id: &str,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        temperature: Option<f64>,
+        on_delta: TextDeltaSink,
+    ) -> Result<AgentResponse, LlmError> {
+        let response = self
+            .generate(provider, model_id, messages, tools, temperature)
+            .await?;
+        if !response.content.is_empty() {
+            on_delta(response.content.clone());
+        }
+        Ok(response)
+    }
 }

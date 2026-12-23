@@ -11,6 +11,8 @@ pub enum ToolId {
     Bash,
     Read,
     Write,
+    Search,
+    Edit,
 }
 
 impl ToolId {
@@ -19,6 +21,8 @@ impl ToolId {
             ToolId::Bash => "Bash",
             ToolId::Read => "Read",
             ToolId::Write => "Write",
+            ToolId::Search => "Search",
+            ToolId::Edit => "Edit",
         }
     }
     pub fn parse(name: &str) -> Option<ToolId> {
@@ -26,6 +30,8 @@ impl ToolId {
             "Bash" | "bash" => Some(ToolId::Bash),
             "Read" | "read" => Some(ToolId::Read),
             "Write" | "write" => Some(ToolId::Write),
+            "Search" | "search" => Some(ToolId::Search),
+            "Edit" | "edit" => Some(ToolId::Edit),
             _ => None,
         }
     }
@@ -34,17 +40,87 @@ impl ToolId {
 /// Type-safe argument payloads for each tool.
 #[derive(Debug)]
 pub enum ParsedArgs {
-    Bash { command: String },
-    Read { path: String },
-    Write { path: String, content: String },
+    Bash {
+        command: String,
+    },
+    Read {
+        path: String,
+    },
+    Write {
+        path: String,
+        content: String,
+    },
+    Search {
+        query: String,
+        path: Option<String>,
+        max_results: usize,
+    },
+    Edit {
+        path: String,
+        old_string: String,
+        new_string: String,
+    },
 }
 
 /// The full set of tool specifications offered to the model.
 pub fn all_tool_specs() -> Vec<ToolSpec> {
     vec![
-        ToolSpec::new("Bash", "Run a shell command and capture its output."),
-        ToolSpec::new("Read", "Read a file from disk by path."),
-        ToolSpec::new("Write", "Write content to a file on disk."),
+        ToolSpec::new("Bash", "Run a shell command and capture its output.")
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string" }
+                },
+                "required": ["command"],
+                "additionalProperties": false
+            })),
+        ToolSpec::new("Read", "Read a file from disk by path.")
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            })),
+        ToolSpec::new("Write", "Write content to a file on disk after showing a diff for approval.")
+            .with_parameters(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "content": { "type": "string" }
+                },
+                "required": ["path", "content"],
+                "additionalProperties": false
+            })),
+        ToolSpec::new(
+            "Search",
+            "Search for literal text in workspace text files. Large or binary files and common generated directories may be skipped; optionally limit to a relative path.",
+        )
+        .with_parameters(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "query": { "type": "string", "description": "Literal text to find." },
+                "path": { "type": "string", "description": "Optional workspace-relative file or directory." },
+                "max_results": { "type": "integer", "minimum": 1, "maximum": 200 }
+            },
+            "required": ["query"],
+            "additionalProperties": false
+        })),
+        ToolSpec::new(
+            "Edit",
+            "Apply a unique exact text patch to a workspace file. The proposed diff will be shown for approval before writing.",
+        )
+        .with_parameters(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string", "description": "Workspace-relative file path." },
+                "old_string": { "type": "string", "description": "Exact existing text to replace; must match once." },
+                "new_string": { "type": "string", "description": "Replacement text." }
+            },
+            "required": ["path", "old_string", "new_string"],
+            "additionalProperties": false
+        })),
     ]
 }
 
@@ -74,6 +150,30 @@ pub fn parse_args(tool: ToolId, raw: &str) -> ParsedArgs {
                         content: content.to_string(),
                     };
                 }
+                ToolId::Search => {
+                    let query = obj.get("query").and_then(|x| x.as_str()).unwrap_or("");
+                    let path = obj.get("path").and_then(|x| x.as_str()).map(str::to_string);
+                    let max_results = obj
+                        .get("max_results")
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|value| usize::try_from(value).ok())
+                        .unwrap_or(50);
+                    return ParsedArgs::Search {
+                        query: query.to_string(),
+                        path,
+                        max_results,
+                    };
+                }
+                ToolId::Edit => {
+                    let path = obj.get("path").and_then(|x| x.as_str()).unwrap_or("");
+                    let old_string = obj.get("old_string").and_then(|x| x.as_str()).unwrap_or("");
+                    let new_string = obj.get("new_string").and_then(|x| x.as_str()).unwrap_or("");
+                    return ParsedArgs::Edit {
+                        path: path.to_string(),
+                        old_string: old_string.to_string(),
+                        new_string: new_string.to_string(),
+                    };
+                }
             }
         }
     }
@@ -92,6 +192,16 @@ pub fn parse_args(tool: ToolId, raw: &str) -> ParsedArgs {
             };
             ParsedArgs::Write { path, content }
         }
+        ToolId::Search => ParsedArgs::Search {
+            query: raw.trim().to_string(),
+            path: None,
+            max_results: 50,
+        },
+        ToolId::Edit => ParsedArgs::Edit {
+            path: raw.trim().to_string(),
+            old_string: String::new(),
+            new_string: String::new(),
+        },
     }
 }
 
@@ -123,6 +233,40 @@ mod tests {
         match parse_args(ToolId::Read, "src/main.rs") {
             ParsedArgs::Read { path } => assert_eq!(path, "src/main.rs"),
             _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn parse_json_search_and_edit_args() {
+        match parse_args(
+            ToolId::Search,
+            r#"{"query":"TODO","path":"src","max_results":12}"#,
+        ) {
+            ParsedArgs::Search {
+                query,
+                path,
+                max_results,
+            } => {
+                assert_eq!(query, "TODO");
+                assert_eq!(path.as_deref(), Some("src"));
+                assert_eq!(max_results, 12);
+            }
+            _ => panic!("expected search"),
+        }
+        match parse_args(
+            ToolId::Edit,
+            r#"{"path":"src/lib.rs","old_string":"old","new_string":"new"}"#,
+        ) {
+            ParsedArgs::Edit {
+                path,
+                old_string,
+                new_string,
+            } => {
+                assert_eq!(path, "src/lib.rs");
+                assert_eq!(old_string, "old");
+                assert_eq!(new_string, "new");
+            }
+            _ => panic!("expected edit"),
         }
     }
 }

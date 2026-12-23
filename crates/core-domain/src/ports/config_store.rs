@@ -11,6 +11,12 @@ pub struct ProviderConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HarxesConfig {
     pub active_provider: Option<String>,
+    #[serde(default)]
+    pub active_model: Option<String>,
+    #[serde(default)]
+    pub coding_mode: bool,
+    #[serde(default)]
+    pub workspace_path: Option<String>,
     /// provider_id -> config
     #[serde(default)]
     pub providers: std::collections::BTreeMap<String, ProviderConfig>,
@@ -37,3 +43,20 @@ impl std::fmt::Display for ConfigStoreError {
 }
 
 impl std::error::Error for ConfigStoreError {}
+
+#[cfg(test)]
+mod tests {
+    use super::HarxesConfig;
+
+    #[test]
+    fn config_without_active_model_remains_compatible() {
+        let config: HarxesConfig = serde_json::from_str(
+            r#"{"active_provider":"anthropic","github_oauth_client_id":"legacy","providers":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(config.active_provider.as_deref(), Some("anthropic"));
+        assert_eq!(config.active_model, None);
+        assert!(!config.coding_mode);
+        assert_eq!(config.workspace_path, None);
+    }
+}

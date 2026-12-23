@@ -19,10 +19,38 @@ impl std::fmt::Display for FsError {
 
 impl std::error::Error for FsError {}
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextMatch {
+    pub path: String,
+    pub line_number: usize,
+    pub line: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TextSearchResult {
+    pub matches: Vec<TextMatch>,
+    pub truncated: bool,
+}
+
 /// Driven port (hexagonal): filesystem abstraction so domain logic can be
 /// tested with in-memory or virtual filesystems.
 #[async_trait]
 pub trait FileSystemPort: Send + Sync {
     async fn read(&self, path: &str) -> Result<String, FsError>;
     async fn write(&self, path: &str, content: &str) -> Result<(), FsError>;
+
+    async fn search_text(
+        &self,
+        _query: &str,
+        _path: Option<&str>,
+        _max_results: usize,
+    ) -> Result<TextSearchResult, FsError> {
+        Err(FsError::Io(
+            "text search is not supported by this filesystem".into(),
+        ))
+    }
+
+    async fn validate_write(&self, _path: &str) -> Result<(), FsError> {
+        Ok(())
+    }
 }

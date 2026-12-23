@@ -4,8 +4,12 @@
 
 /// Returns whether an operation should be allowed.
 pub trait PermissionDecider: Send + Sync {
-    /// Called when a Write is not covered by the policy allow list.
+    /// Called when a file mutation requires approval.
     fn decide_write(&self, path: &str) -> bool;
+    /// Called before a proposed edit; implementations can show the preview.
+    fn decide_write_with_preview(&self, path: &str, _preview: &str) -> bool {
+        self.decide_write(path)
+    }
     /// Called before running a command flagged as potentially dangerous.
     fn decide_bash(&self, command: &str) -> bool;
 }
