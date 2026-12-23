@@ -59,6 +59,10 @@ struct Cli {
     /// Session cost cap in USD; the agent loop stops before exceeding it.
     #[arg(long, value_name = "USD")]
     budget: Option<f64>,
+
+    /// Replay a saved session step by step (←/→ to move, f to fork, q to quit).
+    #[arg(long, value_name = "SESSION_ID")]
+    replay: Option<String>,
 }
 
 fn main() {
@@ -91,6 +95,10 @@ fn main() {
                 println!("{id}");
             }
         }
+        return;
+    }
+    if let Some(id) = cli.replay.clone() {
+        run_replay(&id);
         return;
     }
     if let Some(prompt) = cli.prompt.clone() {
@@ -354,9 +362,20 @@ fn run_repl(wiring: &compose::Wiring, cli: &Cli) {
                         return;
                     }
                     for id in &ids {
-                        let n = store.load(id).map(|r| r.transcript.len()).unwrap_or(0);
-                        st.lines
-                            .push(tui::ChatLine::Tool(format!("{id}  ({n} msgs)")));
+                        let (n, cost) = store
+                            .load(id)
+                            .map(|r| {
+                                let cost: f64 = r
+                                    .turn_usage
+                                    .iter()
+                                    .map(|(m, ti, to)| ui::cost_usd(m, *ti, *to))
+                                    .sum();
+                                (r.transcript.len(), cost)
+                            })
+                            .unwrap_or((0, 0.0));
+                        st.lines.push(tui::ChatLine::Tool(format!(
+                            "{id}  ({n} msgs · ${cost:.4}) — /resume {id} · harxes --replay {id}"
+                        )));
                     }
                     return;
                 }
@@ -853,10 +872,16 @@ async fn run_turn_owned(
             let in_tok = res.outcome.input_tokens;
             let out_tok = res.outcome.output_tokens;
             let new_hist = res.transcript.clone();
+            let mut turn_usage = store
+                .load(&session_id)
+                .map(|r| r.turn_usage)
+                .unwrap_or_default();
+            turn_usage.push((model.clone(), in_tok, out_tok));
             let _ = store.save(&SessionRecord {
                 id: session_id,
                 created_at: String::new(),
                 transcript: new_hist.clone(),
+                turn_usage,
             });
             // Emit what the agent did and said, in chronological order.
             let mut results: std::collections::HashMap<String, String> = Default::default();
@@ -899,6 +924,99 @@ async fn run_turn_owned(
             Ok((lines, in_tok, out_tok, new_hist))
         }
         Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Group a transcript into replay steps: each User/Assistant message (with
+/// its tool calls paired to results) is one step.
+fn transcript_steps(transcript: &[Message]) -> (Vec<Vec<tui::ChatLine>>, Vec<usize>) {
+    let mut results: std::collections::HashMap<String, String> = Default::default();
+    for m in transcript {
+        if m.role == Role::Tool {
+            if let Some(id) = &m.tool_call_id {
+                results.insert(id.clone(), m.content.clone());
+            }
+        }
+    }
+    let mut steps: Vec<Vec<tui::ChatLine>> = Vec::new();
+    let mut ends: Vec<usize> = Vec::new();
+    for (i, m) in transcript.iter().enumerate() {
+        let mut step: Vec<tui::ChatLine> = Vec::new();
+        match m.role {
+            Role::User => step.push(tui::ChatLine::User(m.content.clone())),
+            Role::Assistant => {
+                if !m.content.trim().is_empty() {
+                    step.push(tui::ChatLine::Agent(m.content.clone()));
+                }
+                for tc in &m.tool_calls {
+                    let detail = tool_preview(tc.name.as_str(), tc.arguments.as_str());
+                    match results.get(&tc.id) {
+                        Some(out) => step.push(tui::ChatLine::ToolBlock {
+                            summary: detail,
+                            body: out.lines().map(str::to_string).collect(),
+                        }),
+                        None => step.push(tui::ChatLine::Tool(detail)),
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !step.is_empty() {
+            steps.push(step);
+            ends.push(i + 1);
+        }
+    }
+    (steps, ends)
+}
+
+/// `harxes --replay <id>`: open the TUI in step-through mode; `f` forks the
+/// session at the current step into a new resumable session.
+fn run_replay(id: &str) {
+    let store = JsonSessionStore::new(compose::default_config_dir());
+    let Some(record) = store.load(id) else {
+        eprintln!("harxes : no saved session {id}");
+        std::process::exit(1);
+    };
+    let (steps, ends) = transcript_steps(&record.transcript);
+    if steps.is_empty() {
+        eprintln!("harxes : session {id} has no replayable steps");
+        return;
+    }
+    let nsteps = steps.len();
+    let mut state = tui::AppState::new("replay", id);
+    state.replay = Some(tui::ReplayState {
+        steps,
+        pos: 0,
+        fork_at: None,
+    });
+    state.lines.push(tui::ChatLine::Tool(format!(
+        "REPLAY 0/{nsteps} — ←/→ bước · f fork tại đây · q thoát"
+    )));
+    let result = tui::run(&mut state, |_, _| {}, |_| {});
+    if let Err(e) = result {
+        eprintln!("harxes tui error: {e}");
+        return;
+    }
+    let fork_at = state.replay.as_ref().and_then(|r| r.fork_at);
+    if let Some(pos) = fork_at {
+        if pos == 0 {
+            println!("fork tại bước 0 — không có gì để giữ, bỏ qua");
+            return;
+        }
+        let cut = ends[pos - 1];
+        let fork_id = format!("{}-fork-{}", id, std::process::id());
+        let forked = harxes_core_domain::ports::SessionRecord {
+            id: fork_id.clone(),
+            created_at: String::new(),
+            transcript: record.transcript[..cut].to_vec(),
+            turn_usage: vec![],
+        };
+        match store.save(&forked) {
+            Ok(()) => println!(
+                "forked {id} tại bước {pos} → {fork_id}\ntiếp tục bằng: harxes --resume {fork_id}"
+            ),
+            Err(e) => eprintln!("harxes : could not save fork : {e}"),
+        }
     }
 }
 
@@ -985,6 +1103,36 @@ fn welcome_banner() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transcript_steps_groups_messages_and_marks_ends() {
+        use harxes_core_domain::domain::value_objects::ToolCall;
+        let mut assistant = Message::assistant_with_tools(vec![ToolCall {
+            id: "c1".into(),
+            name: "Bash".into(),
+            arguments: "ls".into(),
+        }]);
+        assistant.content = "running ls".into();
+        let transcript = vec![
+            Message::new(Role::System, "sys"),
+            Message::new(Role::User, "hi"),
+            assistant,
+            Message::tool_result("c1".to_string(), "a.txt\nb.txt".to_string()),
+            Message::new(Role::Assistant, "done"),
+        ];
+        let (steps, ends) = transcript_steps(&transcript);
+        // user, assistant+tool, final assistant — system and raw tool results fold in.
+        assert_eq!(steps.len(), 3);
+        assert_eq!(ends, vec![2, 3, 5]);
+        // the tool call pairs with its output as a block
+        assert!(steps[1].iter().any(|l| matches!(
+            l,
+            tui::ChatLine::ToolBlock { summary, body }
+                if summary.contains("Bash") && body.len() == 2
+        )));
+        // forking after step 2 keeps messages up to index 3 (ends[1])
+        assert_eq!(&transcript[..ends[1]].len(), &3);
+    }
 
     #[test]
     fn tool_preview_formats() {

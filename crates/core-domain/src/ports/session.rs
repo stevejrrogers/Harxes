@@ -11,6 +11,10 @@ pub struct SessionRecord {
     pub id: String,
     pub created_at: String,
     pub transcript: Vec<Message>,
+    /// (model, input_tokens, output_tokens) per completed turn — lets the UI
+    /// price a session without replaying it.
+    #[serde(default)]
+    pub turn_usage: Vec<(String, u64, u64)>,
 }
 
 /// Driven port for storing/loading [`SessionRecord`]s on disk.

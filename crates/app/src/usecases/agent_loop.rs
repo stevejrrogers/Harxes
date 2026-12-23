@@ -499,6 +499,8 @@ impl AgentLoop {
                 id: id.clone(),
                 created_at: String::new(),
                 transcript: transcript.to_vec(),
+                // Keep whatever usage log the CLI has already stored.
+                turn_usage: store.load(id).map(|r| r.turn_usage).unwrap_or_default(),
             };
             let _ = store.save(&rec);
         }

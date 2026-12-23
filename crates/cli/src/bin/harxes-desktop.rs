@@ -65,6 +65,7 @@ struct DesktopApp {
     total_input_tokens: u64,
     total_output_tokens: u64,
     last_input_tokens: u64,
+    turn_usage_log: Vec<(String, u64, u64)>,
     active_tools: Option<Arc<Mutex<Vec<String>>>>,
     sessions: Vec<SessionSummary>,
     session_id: String,
@@ -115,6 +116,7 @@ impl DesktopApp {
             total_input_tokens: 0,
             total_output_tokens: 0,
             last_input_tokens: 0,
+            turn_usage_log: Vec::new(),
             active_tools: None,
             sessions: Vec::new(),
             session_id: new_session_id(),
@@ -898,6 +900,7 @@ impl DesktopApp {
             Some(record) => {
                 self.session_id = record.id;
                 self.transcript = record.transcript;
+                self.turn_usage_log = record.turn_usage;
                 self.input.clear();
                 self.status = None;
             }
@@ -911,6 +914,7 @@ impl DesktopApp {
         }
         self.session_id = new_session_id();
         self.transcript.clear();
+        self.turn_usage_log.clear();
         self.input.clear();
         self.status = None;
     }
@@ -977,6 +981,7 @@ impl DesktopApp {
             id: self.session_id.clone(),
             created_at: String::new(),
             transcript: self.transcript.clone(),
+            turn_usage: self.turn_usage_log.clone(),
         };
         if let Err(error) = self.session_store.save(&record) {
             self.status = Some(format!("Could not save this session: {error}"));
@@ -1041,6 +1046,8 @@ impl DesktopApp {
                             self.total_input_tokens += in_tok;
                             self.total_output_tokens += out_tok;
                             self.last_input_tokens = in_tok;
+                            self.turn_usage_log
+                                .push((self.model.clone(), in_tok, out_tok));
                             self.persist_transcript("Response complete.");
                         }
                         Err(error) => {
@@ -1091,6 +1098,7 @@ impl DesktopApp {
             id: self.session_id.clone(),
             created_at: String::new(),
             transcript: self.transcript.clone(),
+            turn_usage: self.turn_usage_log.clone(),
         };
         self.session_store
             .save(&record)

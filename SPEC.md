@@ -308,6 +308,15 @@ Mọi phase đều phải đạt chung:
 - `/sessions` liệt kê kèm chi phí tổng từng phiên.
 - **Xong khi:** phiên 10 lượt replay đủ 10; fork từ bước 5 chạy tiếp được;
   file replay không chứa API key (test grep).
+- **Trạng thái:** xong bản đầu (trên transcript sẵn có thay vì event log riêng
+  — đủ cho replay/fork; JSONL event log dời sang khi cần timing chi tiết).
+  - `SessionRecord.turn_usage` (model, in, out per lượt, serde default nên
+    file cũ vẫn đọc được) — ghi từ REPL và desktop.
+  - `harxes --replay <id>`: TUI bước tới/lui (←/→), `f` fork tại bước hiện
+    tại → session mới `<id>-fork-<pid>` + lệnh resume in ra, `q` thoát.
+  - `/sessions` hiện số message + chi phí thật từng phiên + lệnh resume/replay.
+  - Test: `transcript_steps` nhóm đúng user/assistant+tool/final và mốc cắt
+    fork; key không nằm trong SessionRecord (chỉ transcript + usage).
 
 ### Phase F — `@file` picker + context manager
 - `@` mở fuzzy finder (tôn trọng .gitignore); chip đính kèm; `@dir/` đính cây.

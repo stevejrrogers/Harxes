@@ -53,6 +53,28 @@ impl TaskItem {
 }
 
 #[derive(Clone)]
+/// Step-through state for `harxes --replay <id>`.
+pub struct ReplayState {
+    /// Chat lines grouped per step (one step ≈ one transcript message).
+    pub steps: Vec<Vec<ChatLine>>,
+    /// How many steps are currently shown.
+    pub pos: usize,
+    /// Set when the user chose to fork at the current position.
+    pub fork_at: Option<usize>,
+}
+
+impl ReplayState {
+    /// Rebuild `lines` to show the first `pos` steps.
+    pub fn visible_lines(&self) -> Vec<ChatLine> {
+        self.steps[..self.pos.min(self.steps.len())]
+            .iter()
+            .flatten()
+            .cloned()
+            .collect()
+    }
+}
+
+#[derive(Clone)]
 pub enum ChatLine {
     User(String),
     Agent(String),
@@ -136,6 +158,8 @@ pub struct AppState {
     pub cancel_requested: bool,
     /// Ctrl+O: show tool output bodies instead of collapsed summaries.
     pub show_tool_detail: bool,
+    /// Replay mode: step through a saved session instead of chatting.
+    pub replay: Option<ReplayState>,
     /// Agent-proposed plan broken into subtasks with checkboxes.
     pub plan: Vec<TaskItem>,
     /// Pane background theme (dark or light).
@@ -175,6 +199,7 @@ impl AppState {
             approval_choice: None,
             cancel_requested: false,
             show_tool_detail: false,
+            replay: None,
             plan: vec![],
             theme: PaneTheme::dark(),
         }
@@ -658,6 +683,31 @@ pub fn run(
                     } else {
                         break;
                     }
+                    continue;
+                }
+                // Replay mode: arrows step, f forks, q/Esc leaves.
+                if let Some(replay) = &mut state.replay {
+                    match k.code {
+                        KeyCode::Right | KeyCode::Down | KeyCode::Enter => {
+                            replay.pos = (replay.pos + 1).min(replay.steps.len());
+                        }
+                        KeyCode::Left | KeyCode::Up => {
+                            replay.pos = replay.pos.saturating_sub(1);
+                        }
+                        KeyCode::Char('f') => {
+                            replay.fork_at = Some(replay.pos);
+                            break;
+                        }
+                        KeyCode::Char('q') | KeyCode::Esc => break,
+                        _ => {}
+                    }
+                    state.lines = replay.visible_lines();
+                    state.lines.push(ChatLine::Tool(format!(
+                        "REPLAY {}/{} — ←/→ bước · f fork tại đây · q thoát",
+                        replay.pos,
+                        replay.steps.len()
+                    )));
+                    state.auto_scroll = true;
                     continue;
                 }
                 // A pending approval answers directly to single keys, so a
