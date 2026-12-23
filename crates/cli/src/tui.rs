@@ -629,8 +629,11 @@ pub fn run(
         // Advance the typewriter reveal by a few chars per frame.
         if !state.typing_text.is_empty() && state.typing_shown < state.typing_text.len() {
             state.typing_shown = (state.typing_shown + 3).min(state.typing_text.len());
-        } else if !state.typing_text.is_empty() && state.typing_shown >= state.typing_text.len() {
-            // done revealing: finalize into a real Agent line.
+        } else if !state.typing_text.is_empty()
+            && state.typing_shown >= state.typing_text.len()
+            && !state.processing
+        {
+            // done revealing (and the turn is over): finalize into an Agent line.
             let done = std::mem::take(&mut state.typing_text);
             state.lines.push(ChatLine::Agent(done));
             state.auto_scroll = true;

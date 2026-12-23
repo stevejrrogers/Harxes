@@ -239,6 +239,8 @@ fn run_repl(wiring: &compose::Wiring, cli: &Cli) {
     // Cross-thread event channel: background turn task -> TUI poll_events.
     let (tx, rx) =
         std::sync::mpsc::channel::<Result<(Vec<tui::ChatLine>, u64, u64, Vec<Message>), String>>();
+    // Live text deltas streamed from the in-flight turn.
+    let (dtx, drx) = std::sync::mpsc::channel::<String>();
     let config_dir = compose::default_config_dir();
     // Project-scoped agent context: agents write/re-read state under `<cwd>/.harxes`.
     let ctx_store = ContextStore::new(std::path::PathBuf::from(".harxes"));
@@ -605,8 +607,13 @@ fn run_repl(wiring: &compose::Wiring, cli: &Cli) {
             let limits = wiring.limits.clone();
             let history_snapshot = trx.borrow().clone();
             let txc = tx.clone();
+            let dtxc = dtx.clone();
             let handle2 = handle.clone();
             let join = handle2.spawn(async move {
+                let sink: harxes_core_domain::ports::TextDeltaSink =
+                    std::sync::Arc::new(move |delta: String| {
+                        let _ = dtxc.send(delta);
+                    });
                 let r = run_turn_owned(
                     agent,
                     pid_str,
@@ -617,6 +624,7 @@ fn run_repl(wiring: &compose::Wiring, cli: &Cli) {
                     history_snapshot,
                     t,
                     limits,
+                    sink,
                 )
                 .await;
                 let _ = txc.send(r);
@@ -679,9 +687,19 @@ fn run_repl(wiring: &compose::Wiring, cli: &Cli) {
             }
             // Surface any outstanding approval request for the user to answer.
             st.approval_prompt = wiring.approval_gate.has_pending();
+            // Live-stream deltas into the typewriter buffer.
+            while let Ok(delta) = drx.try_recv() {
+                if st.processing {
+                    st.typing_text.push_str(&delta);
+                }
+            }
             while let Ok(ev) = rx.try_recv() {
                 match ev {
                     Ok((lines, in_tok, out_tok, new_hist)) => {
+                        // Drop the live-stream buffer: the authoritative
+                        // transcript lines replace it (tool blocks + final text).
+                        st.typing_text.clear();
+                        st.typing_shown = 0;
                         for l in lines {
                             match l {
                                 tui::ChatLine::Agent(txt) => {
@@ -752,6 +770,7 @@ async fn run_turn_owned(
     history: Vec<Message>,
     user_msg: String,
     limits: harxes_app::usecases::agent_loop::LoopLimits,
+    on_delta: harxes_core_domain::ports::TextDeltaSink,
 ) -> Result<(Vec<tui::ChatLine>, u64, u64, Vec<Message>), String> {
     let pid = ProviderId::new(&pid_str).unwrap_or_else(|_| ProviderId::new("anthropic").unwrap());
     let store = JsonSessionStore::new(config_dir);
@@ -764,7 +783,7 @@ async fn run_turn_owned(
         messages.insert(0, Message::new(Role::System, ctx_block));
     }
     match agent
-        .continue_chat(&pid, &model, &messages, &user_msg, &limits)
+        .continue_chat_stream(&pid, &model, &messages, &user_msg, &limits, on_delta)
         .await
     {
         Ok(res) => {
