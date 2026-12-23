@@ -114,36 +114,39 @@ fn block_line(line: &str) -> Line<'static> {
     Line::from(inline_spans(line, Style::new()))
 }
 
-/// Split inline markdown (`code`, **bold**, *italic*) into styled spans.
-/// `base` carries the block-level style (heading colors etc.).
-fn inline_spans(text: &str, base: Style) -> Vec<Span<'static>> {
-    let mut spans = Vec::new();
+/// One inline run of text with its markdown emphasis.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Seg {
+    Plain(String),
+    Bold(String),
+    Italic(String),
+    Code(String),
+}
+
+/// Split inline markdown (`code`, **bold**, *italic*) into segments.
+/// Shared by the TUI (ratatui spans) and the desktop app (egui LayoutJob).
+pub fn inline_segments(text: &str) -> Vec<Seg> {
+    let mut segs = Vec::new();
     let mut plain = String::new();
     let mut rest = text;
-    let flush = |plain: &mut String, spans: &mut Vec<Span<'static>>| {
+    let flush = |plain: &mut String, segs: &mut Vec<Seg>| {
         if !plain.is_empty() {
-            spans.push(Span::styled(std::mem::take(plain), base));
+            segs.push(Seg::Plain(std::mem::take(plain)));
         }
     };
     while !rest.is_empty() {
         if let Some(r) = rest.strip_prefix('`') {
             if let Some(end) = r.find('`') {
-                flush(&mut plain, &mut spans);
-                spans.push(Span::styled(
-                    r[..end].to_string(),
-                    base.fg(Color::LightYellow).bg(Color::Rgb(40, 40, 48)),
-                ));
+                flush(&mut plain, &mut segs);
+                segs.push(Seg::Code(r[..end].to_string()));
                 rest = &r[end + 1..];
                 continue;
             }
         }
         if let Some(r) = rest.strip_prefix("**") {
             if let Some(end) = r.find("**") {
-                flush(&mut plain, &mut spans);
-                spans.push(Span::styled(
-                    r[..end].to_string(),
-                    base.add_modifier(Modifier::BOLD),
-                ));
+                flush(&mut plain, &mut segs);
+                segs.push(Seg::Bold(r[..end].to_string()));
                 rest = &r[end + 2..];
                 continue;
             }
@@ -151,11 +154,8 @@ fn inline_spans(text: &str, base: Style) -> Vec<Span<'static>> {
         if let Some(r) = rest.strip_prefix('*') {
             if let Some(end) = r.find('*') {
                 if end > 0 {
-                    flush(&mut plain, &mut spans);
-                    spans.push(Span::styled(
-                        r[..end].to_string(),
-                        base.add_modifier(Modifier::ITALIC),
-                    ));
+                    flush(&mut plain, &mut segs);
+                    segs.push(Seg::Italic(r[..end].to_string()));
                     rest = &r[end + 1..];
                     continue;
                 }
@@ -165,8 +165,21 @@ fn inline_spans(text: &str, base: Style) -> Vec<Span<'static>> {
         plain.push(chars.next().unwrap());
         rest = chars.as_str();
     }
-    flush(&mut plain, &mut spans);
-    spans
+    flush(&mut plain, &mut segs);
+    segs
+}
+
+/// Inline segments rendered as ratatui spans with `base` block styling.
+fn inline_spans(text: &str, base: Style) -> Vec<Span<'static>> {
+    inline_segments(text)
+        .into_iter()
+        .map(|seg| match seg {
+            Seg::Plain(t) => Span::styled(t, base),
+            Seg::Bold(t) => Span::styled(t, base.add_modifier(Modifier::BOLD)),
+            Seg::Italic(t) => Span::styled(t, base.add_modifier(Modifier::ITALIC)),
+            Seg::Code(t) => Span::styled(t, base.fg(Color::LightYellow).bg(Color::Rgb(40, 40, 48))),
+        })
+        .collect()
 }
 
 /// Render a `|`-table block: aligned columns, bold header, rule under it.

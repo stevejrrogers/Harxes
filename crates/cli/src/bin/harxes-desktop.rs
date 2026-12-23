@@ -5,6 +5,9 @@ mod compose;
 #[path = "../copilot.rs"]
 mod copilot;
 #[allow(dead_code)]
+#[path = "../md.rs"]
+mod md;
+#[allow(dead_code)]
 #[path = "../ui.rs"]
 mod ui;
 
@@ -24,7 +27,7 @@ use harxes_infra_auth::EnvSecretsVault;
 use harxes_infra_fs::context::ContextStore;
 use harxes_infra_session::{JsonConfigStore, JsonSessionStore};
 
-type TurnResult = Result<Vec<Message>, String>;
+type TurnResult = Result<(Vec<Message>, u64, u64), String>;
 
 enum TurnEvent {
     TextDelta { turn_id: u64, text: String },
@@ -58,6 +61,10 @@ struct DesktopApp {
     session_store: JsonSessionStore,
     context_store: ContextStore,
     approval_gate: Option<Arc<compose::ApprovalGate>>,
+    decider: Option<Arc<compose::GateDecider>>,
+    total_input_tokens: u64,
+    total_output_tokens: u64,
+    last_input_tokens: u64,
     active_tools: Option<Arc<Mutex<Vec<String>>>>,
     sessions: Vec<SessionSummary>,
     session_id: String,
@@ -104,6 +111,10 @@ impl DesktopApp {
             session_store,
             context_store,
             approval_gate: None,
+            decider: None,
+            total_input_tokens: 0,
+            total_output_tokens: 0,
+            last_input_tokens: 0,
             active_tools: None,
             sessions: Vec::new(),
             session_id: new_session_id(),
@@ -205,6 +216,7 @@ impl DesktopApp {
             self.limits = harxes_app::usecases::agent_loop::LoopLimits::default();
             self.active_tools = None;
             self.approval_gate = Some(gate.clone());
+            self.decider = Some(Arc::new(compose::GateDecider::new(gate.clone())));
             self.agent = Some(Arc::new(copilot::CopilotAgent::new(token, workspace, gate)));
             if self.model.is_empty() {
                 self.model = "auto".into();
@@ -238,6 +250,7 @@ impl DesktopApp {
         self.limits = wiring.limits;
         self.active_tools = Some(wiring.active_tools);
         self.approval_gate = Some(wiring.approval_gate);
+        self.decider = Some(wiring.decider);
         self.agent = Some(wiring.agent);
         self.startup_error = None;
         Ok(())
@@ -993,7 +1006,13 @@ impl DesktopApp {
                 .continue_chat_stream(&provider_id, &model, &history, &prompt, &limits, on_delta)
                 .await
                 .map(|response| {
-                    with_final_response(response.transcript, response.outcome.final_text)
+                    let input = response.outcome.input_tokens;
+                    let output = response.outcome.output_tokens;
+                    (
+                        with_final_response(response.transcript, response.outcome.final_text),
+                        input,
+                        output,
+                    )
                 })
                 .map_err(|error| error.to_string());
             let _ = result_tx.send(TurnEvent::Finished { turn_id, result });
@@ -1016,9 +1035,12 @@ impl DesktopApp {
                     self.active_turn_id = None;
                     self.turn_abort = None;
                     match result {
-                        Ok(transcript) => {
+                        Ok((transcript, in_tok, out_tok)) => {
                             self.streaming_text.clear();
                             self.transcript = transcript;
+                            self.total_input_tokens += in_tok;
+                            self.total_output_tokens += out_tok;
+                            self.last_input_tokens = in_tok;
                             self.persist_transcript("Response complete.");
                         }
                         Err(error) => {
@@ -1343,14 +1365,39 @@ impl DesktopApp {
                             });
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
+                                let total = self.total_input_tokens + self.total_output_tokens;
+                                let cost = ui::estimate_cost(&self.model, total);
+                                let window = ui::context_window(&self.model);
+                                let pct = ((self.last_input_tokens.saturating_mul(100))
+                                    / window.max(1))
+                                .min(100);
+                                let ctx_color = if pct >= 85 {
+                                    Color32::from_rgb(190, 60, 60)
+                                } else if pct >= 60 {
+                                    Color32::from_rgb(190, 140, 40)
+                                } else {
+                                    Color32::from_rgb(143, 138, 128)
+                                };
                                 ui.label(
                                     RichText::new(if self.coding_mode {
-                                        "Code mode · file tools scoped to workspace · shell not sandboxed"
+                                        "Code mode · shell not sandboxed"
                                     } else {
-                                        "Chat mode · no tools or code execution"
+                                        "Chat mode · no tools"
                                     })
                                     .size(11.0)
                                     .color(Color32::from_rgb(143, 138, 128)),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "· {total} tok · ${cost:.4} ·"
+                                    ))
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(143, 138, 128)),
+                                );
+                                ui.label(
+                                    RichText::new(format!("ctx {pct}%"))
+                                        .size(11.0)
+                                        .color(ctx_color),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if self.busy {
@@ -1449,13 +1496,9 @@ impl DesktopApp {
                                     Role::Assistant => {
                                         if !message.content.trim().is_empty() {
                                             ui.with_layout(
-                                                Layout::left_to_right(Align::Min),
+                                                Layout::top_down(Align::Min),
                                                 |ui| {
-                                                    ui.label(
-                                                        RichText::new(&message.content)
-                                                            .size(14.0)
-                                                            .color(Color32::from_rgb(48, 47, 43)),
-                                                    );
+                                                    md_ui(ui, &message.content);
                                                 },
                                             );
                                             ui.add_space(12.0);
@@ -1497,12 +1540,8 @@ impl DesktopApp {
                             }
 
                             if !self.streaming_text.is_empty() {
-                                ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
-                                    ui.label(
-                                        RichText::new(&self.streaming_text)
-                                            .size(14.0)
-                                            .color(Color32::from_rgb(48, 47, 43)),
-                                    );
+                                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                    md_ui(ui, &self.streaming_text);
                                 });
                                 ui.add_space(12.0);
                             }
@@ -1559,11 +1598,7 @@ impl DesktopApp {
                                             .id_salt("approval-preview")
                                             .max_height(280.0)
                                             .show(ui, |ui| {
-                                                ui.label(
-                                                    RichText::new(&description)
-                                                        .monospace()
-                                                        .size(12.0),
-                                                );
+                                                diff_preview_ui(ui, &description);
                                             });
                                         ui.add_space(8.0);
                                         ui.horizontal(|ui| {
@@ -1574,14 +1609,46 @@ impl DesktopApp {
                                             }
                                             if ui
                                                 .add(
-                                                    egui::Button::new("Allow")
+                                                    egui::Button::new("Allow once")
                                                         .fill(Color32::from_rgb(61, 59, 53))
-                                                        .min_size([80.0, 28.0].into()),
+                                                        .min_size([90.0, 28.0].into()),
                                                 )
                                                 .clicked()
                                             {
                                                 if let Some(gate) = &self.approval_gate {
                                                     gate.resolve(true);
+                                                }
+                                            }
+                                            if ui.button("Allow this session").clicked() {
+                                                if let Some(gate) = &self.approval_gate {
+                                                    gate.allow_session();
+                                                    gate.resolve(true);
+                                                }
+                                            }
+                                            let word = self
+                                                .approval_gate
+                                                .as_ref()
+                                                .and_then(|gate| gate.pending_command_word());
+                                            if let Some(word) = word {
+                                                if ui
+                                                    .button(format!("Always allow `{word}`"))
+                                                    .clicked()
+                                                {
+                                                    if let Some(decider) = &self.decider {
+                                                        decider
+                                                            .allowed_commands
+                                                            .lock()
+                                                            .unwrap()
+                                                            .insert(word.clone());
+                                                    }
+                                                    let mut config = self.config_store.load();
+                                                    if !config.allowed_commands.contains(&word) {
+                                                        config.allowed_commands.push(word);
+                                                        let _ = self.config_store.save(&config);
+                                                    }
+                                                    if let Some(gate) = &self.approval_gate {
+                                                        gate.resolve(true);
+                                                    }
                                                 }
                                             }
                                         });
@@ -1590,6 +1657,138 @@ impl DesktopApp {
                         });
                     });
             });
+    }
+}
+
+
+/// Render assistant markdown into egui widgets: headings, bullets, fenced
+/// code (framed, monospace), tables (monospace grid), inline bold/code.
+fn md_ui(ui: &mut egui::Ui, text: &str) {
+    let ink = Color32::from_rgb(48, 47, 43);
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        if let Some(rest) = line.trim_start().strip_prefix("```") {
+            let lang = rest.trim().to_string();
+            let mut code = String::new();
+            for l in lines.by_ref() {
+                if l.trim_start().starts_with("```") {
+                    break;
+                }
+                code.push_str(l);
+                code.push('\n');
+            }
+            egui::Frame::new()
+                .fill(Color32::from_rgb(40, 40, 46))
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    if !lang.is_empty() {
+                        ui.label(
+                            RichText::new(&lang)
+                                .size(11.0)
+                                .color(Color32::from_rgb(150, 150, 160)),
+                        );
+                    }
+                    ui.label(
+                        RichText::new(code.trim_end_matches('\n'))
+                            .monospace()
+                            .size(13.0)
+                            .color(Color32::from_rgb(222, 222, 230)),
+                    );
+                });
+            ui.add_space(6.0);
+            continue;
+        }
+        if line.trim_start().starts_with('|') {
+            let mut rows = vec![line.to_string()];
+            while lines.peek().is_some_and(|l| l.trim_start().starts_with('|')) {
+                rows.push(lines.next().unwrap().to_string());
+            }
+            let joined = rows.join("\n");
+            ui.label(RichText::new(joined).monospace().size(13.0).color(ink));
+            ui.add_space(4.0);
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if let Some(h) = trimmed.strip_prefix("### ") {
+            ui.label(RichText::new(h).size(15.0).strong().color(ink));
+            ui.add_space(2.0);
+            continue;
+        }
+        if let Some(h) = trimmed.strip_prefix("## ") {
+            ui.add_space(4.0);
+            ui.label(RichText::new(h).size(17.0).strong().color(ink));
+            ui.add_space(2.0);
+            continue;
+        }
+        if let Some(h) = trimmed.strip_prefix("# ") {
+            ui.add_space(6.0);
+            ui.label(RichText::new(h).size(20.0).strong().color(ink));
+            ui.add_space(2.0);
+            continue;
+        }
+        let (prefix, body) = if let Some(item) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            ("•  ", item)
+        } else if let Some(q) = trimmed.strip_prefix("> ") {
+            ("▎ ", q)
+        } else {
+            ("", trimmed)
+        };
+        if body.is_empty() && prefix.is_empty() {
+            ui.add_space(6.0);
+            continue;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            if !prefix.is_empty() {
+                ui.label(
+                    RichText::new(prefix)
+                        .size(14.0)
+                        .color(Color32::from_rgb(130, 126, 117)),
+                );
+            }
+            for seg in md::inline_segments(body) {
+                match seg {
+                    md::Seg::Plain(t) => {
+                        ui.label(RichText::new(t).size(14.0).color(ink));
+                    }
+                    md::Seg::Bold(t) => {
+                        ui.label(RichText::new(t).size(14.0).strong().color(ink));
+                    }
+                    md::Seg::Italic(t) => {
+                        ui.label(RichText::new(t).size(14.0).italics().color(ink));
+                    }
+                    md::Seg::Code(t) => {
+                        ui.label(
+                            RichText::new(t)
+                                .monospace()
+                                .size(13.0)
+                                .background_color(Color32::from_rgb(235, 232, 224))
+                                .color(Color32::from_rgb(140, 60, 60)),
+                        );
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// Permission preview with unified-diff coloring.
+fn diff_preview_ui(ui: &mut egui::Ui, description: &str) {
+    for line in description.lines() {
+        let color = if line.starts_with('+') && !line.starts_with("+++") {
+            Color32::from_rgb(34, 120, 54)
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            Color32::from_rgb(170, 48, 48)
+        } else if line.starts_with("@@") {
+            Color32::from_rgb(40, 110, 150)
+        } else {
+            Color32::from_rgb(70, 66, 58)
+        };
+        ui.label(RichText::new(line).monospace().size(12.0).color(color));
     }
 }
 

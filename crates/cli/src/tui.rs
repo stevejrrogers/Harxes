@@ -358,14 +358,7 @@ fn chat_pane(frame: &mut Frame, state: &mut AppState, area: Rect) {
 
 /// Context window size for a model id (tokens). Conservative defaults.
 pub fn context_window(model: &str) -> u64 {
-    let m = model.to_lowercase();
-    if m.contains("claude") {
-        200_000
-    } else if m.contains("gemini") {
-        1_000_000
-    } else {
-        128_000
-    }
+    crate::ui::context_window(model)
 }
 
 /// `(percent, bar)` of context used, for an 8-cell gauge.

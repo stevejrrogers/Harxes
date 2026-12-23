@@ -7,6 +7,7 @@
 
 mod compose;
 mod md;
+use ui::estimate_cost;
 #[allow(dead_code)]
 mod copilot;
 mod tui;
@@ -911,16 +912,6 @@ fn welcome_banner() -> String {
 }
 
 /// Rough per-1k-token pricing estimate (USD) for common models.
-fn estimate_cost(model: &str, tokens: u64) -> f64 {
-    let per_1k = match model.to_lowercase().as_str() {
-        m if m.contains("claude-sonnet") => 0.003,
-        m if m.contains("claude-opus") => 0.015,
-        m if m.contains("gpt-4o") => 0.0025,
-        _ => 0.001,
-    };
-    (tokens as f64) / 1000.0 * per_1k
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

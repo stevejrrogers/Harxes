@@ -146,3 +146,26 @@ pub fn tui_mode(mode: bool) {
         std::env::remove_var("HARXES_TUI");
     }
 }
+
+/// Rough $ cost estimate for `tokens` on `model` (blended per-1k rate).
+pub fn estimate_cost(model: &str, tokens: u64) -> f64 {
+    let per_1k = match model.to_lowercase().as_str() {
+        m if m.contains("claude-sonnet") => 0.003,
+        m if m.contains("claude-opus") => 0.015,
+        m if m.contains("gpt-4o") => 0.0025,
+        _ => 0.001,
+    };
+    (tokens as f64) / 1000.0 * per_1k
+}
+
+/// Context window size for a model id (tokens). Conservative defaults.
+pub fn context_window(model: &str) -> u64 {
+    let m = model.to_lowercase();
+    if m.contains("claude") {
+        200_000
+    } else if m.contains("gemini") {
+        1_000_000
+    } else {
+        128_000
+    }
+}
