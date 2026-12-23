@@ -587,10 +587,13 @@ fn run_repl(wiring: &compose::Wiring, cli: &Cli) {
                     }
                 }
             }
-            if trx.borrow().len() > 60 {
-                st.lines.push(tui::ChatLine::Tool(
-                    "context is getting long — consider /compact".into(),
-                ));
+            {
+                let window = tui::context_window(&st.status.model);
+                if st.status.last_input_tokens.saturating_mul(100) >= window.saturating_mul(80) {
+                    st.lines.push(tui::ChatLine::Tool(
+                        "context ≥ 80% — consider /compact".into(),
+                    ));
+                }
             }
             let cur_model = model_cell.borrow().clone();
             // Snapshot owned values for the background turn task.
@@ -690,6 +693,7 @@ fn run_repl(wiring: &compose::Wiring, cli: &Cli) {
                         }
                         let tok = in_tok.saturating_add(out_tok);
                         st.status.total_input_tokens += in_tok;
+                        st.status.last_input_tokens = in_tok;
                         st.status.total_output_tokens += out_tok;
                         st.status.total_tokens += tok;
                         let m = st.status.model.clone();

@@ -68,6 +68,8 @@ pub struct StatusInfo {
     pub total_tokens: u64,
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
+    /// Input tokens of the most recent turn — proxy for current context size.
+    pub last_input_tokens: u64,
     pub tools_used: Vec<String>,
     pub total_cost: f64,
     pub cwd: String,
@@ -151,6 +153,7 @@ impl AppState {
                 total_tokens: 0,
                 total_input_tokens: 0,
                 total_output_tokens: 0,
+                last_input_tokens: 0,
                 tools_used: vec![],
                 total_cost: 0.0,
                 cwd: current_dir_label(),
@@ -353,12 +356,54 @@ fn chat_pane(frame: &mut Frame, state: &mut AppState, area: Rect) {
     frame.render_widget(para, area);
 }
 
+/// Context window size for a model id (tokens). Conservative defaults.
+pub fn context_window(model: &str) -> u64 {
+    let m = model.to_lowercase();
+    if m.contains("claude") {
+        200_000
+    } else if m.contains("gemini") {
+        1_000_000
+    } else {
+        128_000
+    }
+}
+
+/// `(percent, bar)` of context used, for an 8-cell gauge.
+pub fn context_gauge(last_input: u64, window: u64) -> (u8, String) {
+    let pct = ((last_input.saturating_mul(100)) / window.max(1)).min(100) as u8;
+    let filled = (usize::from(pct) * 8).div_ceil(100).min(8);
+    let bar = format!("{}{}", "▓".repeat(filled), "░".repeat(8 - filled));
+    (pct, bar)
+}
+
 fn status_panel(frame: &mut Frame, state: &AppState, area: Rect) {
     let mut text = ratatui::text::Text::default();
     text.push_line(Line::from(vec![Span::styled(
         "  STATUS",
         Style::new().fg(Color::Magenta).bold(),
     )]));
+    // Loop state: idle / thinking / running tool.
+    let running_tool = state
+        .active_tools
+        .lock()
+        .ok()
+        .and_then(|g| g.last().cloned());
+    let (dot_style, label) = if let Some(t) = running_tool {
+        (Style::new().fg(Color::Yellow), format!("tool: {t}"))
+    } else if state.processing {
+        let c = if state.spinner.is_multiple_of(2) {
+            Color::Cyan
+        } else {
+            Color::DarkGray
+        };
+        (Style::new().fg(c), "thinking".to_string())
+    } else {
+        (Style::new().fg(Color::DarkGray), "idle".to_string())
+    };
+    text.push_line(Line::from(vec![
+        Span::styled("  ● ", dot_style),
+        Span::styled(label, Style::new().fg(Color::Gray)),
+    ]));
     text.push_line(Line::from(vec![Span::raw("")]));
     text.push_line(Line::from(vec![
         Span::styled("dir      ", Style::new().fg(Color::White).bold()),
@@ -392,6 +437,20 @@ fn status_panel(frame: &mut Frame, state: &AppState, area: Rect) {
     text.push_line(Line::from(vec![
         Span::styled("cost     ", Style::new().fg(Color::Green).bold()),
         Span::raw(format!("${:.4}", state.status.total_cost)),
+    ]));
+    let window = context_window(&state.status.model);
+    let (pct, bar) = context_gauge(state.status.last_input_tokens, window);
+    let ctx_color = if pct >= 85 {
+        Color::Red
+    } else if pct >= 60 {
+        Color::Yellow
+    } else {
+        Color::Green
+    };
+    text.push_line(Line::from(vec![
+        Span::styled("ctx      ", Style::new().fg(Color::Cyan).bold()),
+        Span::styled(bar, Style::new().fg(ctx_color)),
+        Span::styled(format!(" {pct}%"), Style::new().fg(ctx_color)),
     ]));
     frame.render_widget(
         Paragraph::new(text)
@@ -926,6 +985,20 @@ mod tests {
         let out = lines.join("\n");
         std::fs::write("/tmp/harxes_tui_frame.txt", out).unwrap();
         assert!(lines.len() > 5);
+    }
+
+    #[test]
+    fn context_gauge_scales_and_clamps() {
+        assert_eq!(context_window("claude-sonnet-4-5"), 200_000);
+        assert_eq!(context_window("gpt-5"), 128_000);
+        let (pct, bar) = context_gauge(100_000, 200_000);
+        assert_eq!(pct, 50);
+        assert_eq!(bar, "▓▓▓▓░░░░");
+        let (pct, _) = context_gauge(999_999, 128_000);
+        assert_eq!(pct, 100);
+        let (pct, bar) = context_gauge(0, 200_000);
+        assert_eq!(pct, 0);
+        assert_eq!(bar, "░░░░░░░░");
     }
 
     #[test]
