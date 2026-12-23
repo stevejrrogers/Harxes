@@ -224,46 +224,7 @@ impl AppState {
 }
 
 fn agent_lines(text: &str) -> Vec<Line<'static>> {
-    if !text.contains("```") {
-        return vec![Line::from(vec![Span::raw(text.to_string())])];
-    }
-    let mut out = Vec::new();
-    let mut rest = text;
-    loop {
-        match rest.find("```") {
-            None => {
-                out.push(Line::from(vec![Span::raw(rest.to_string())]));
-                break;
-            }
-            Some(p) => {
-                if p > 0 {
-                    out.push(Line::from(vec![Span::raw(rest[..p].to_string())]));
-                }
-                rest = &rest[p + 3..];
-                if let Some(e) = rest.find("```") {
-                    let mut body = &rest[..e];
-                    let mut lang_hint = String::new();
-                    if let Some(nl) = body.find('\n') {
-                        lang_hint = body[..nl].trim().to_string();
-                        if !lang_hint.is_empty() {
-                            out.push(Line::from(vec![Span::styled(
-                                format!("[{}]", lang_hint),
-                                Style::new().fg(Color::Yellow).bold(),
-                            )]));
-                        }
-                        body = &body[nl + 1..];
-                    }
-                    for l in code_block_lines(&lang_hint, body) {
-                        out.push(l);
-                    }
-                    rest = &rest[e + 3..];
-                } else {
-                    break;
-                }
-            }
-        }
-    }
-    out
+    crate::md::md_lines(text, &|lang, code| code_block_lines(lang, code))
 }
 
 fn est_lines(state: &AppState, width: usize) -> usize {

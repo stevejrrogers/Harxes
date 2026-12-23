@@ -6,6 +6,7 @@
 //! resumed later via a persisted session.
 
 mod compose;
+mod md;
 #[allow(dead_code)]
 mod copilot;
 mod tui;
