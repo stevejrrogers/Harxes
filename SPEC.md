@@ -324,6 +324,18 @@ Mọi phase đều phải đạt chung:
   rẻ nếu config có), giữ system + đính kèm + N lượt cuối.
 - **Xong khi:** gõ `@src/ma` ra gợi ý đúng; phiên dài qua ngưỡng tự compact,
   usage giảm thấy được trên status bar, agent vẫn nhớ việc đang làm.
+- **Trạng thái:** xong.
+  - `@` mở fuzzy picker: `git ls-files` (tôn trọng .gitignore, cap 5000),
+    fallback walker bỏ `.hidden/target/node_modules`; subsequence match;
+    gợi ý thay đúng token `@...` cuối input.
+  - Submit: mỗi `@path` tồn tại được đính nội dung (cap 20KB + marker cắt)
+    dưới prompt, chip `📎 attached: path` hiện trong chat. File không tồn tại
+    bỏ qua im lặng.
+  - Auto-compact: trước khi gửi, ctx ≥ 80% cửa sổ model → tự compact (dùng
+    chung `compact_transcript` với `/compact`), báo một dòng; lỗi compact
+    không chặn lượt chat.
+  - Test: fuzzy/at_token, attach file thật + bỏ file thiếu.
+  - `@dir/` đính cả cây: chưa làm (ít dùng, chờ nhu cầu).
 
 ### Phase G — LiteLLM + đổi provider giữa phiên
 - Descriptor động từ `~/.harxes/config.json` (base_url, key env, giá, flags).

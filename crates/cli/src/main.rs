@@ -563,20 +563,8 @@ fn run_repl(wiring: &compose::Wiring, cli: &Cli) {
                     }
                     st.processing = true;
                     let cur_model = model_cell.borrow().clone();
-                    let prompt = "Summarize this conversation into a concise recap that preserves all key facts, decisions, constraints and the current task. Return ONLY the summary text.";
-                    match rt.block_on(wiring.agent.continue_chat(
-                        &pid,
-                        &cur_model,
-                        &tb[..],
-                        prompt,
-                        &wiring.limits,
-                    )) {
-                        Ok(res) => {
-                            let summary = res.outcome.final_text.clone();
-                            *tb = vec![Message::new(
-                                Role::System,
-                                format!("Previous conversation summary: {summary}"),
-                            )];
+                    match compact_transcript(&rt, wiring, &pid, &cur_model, &mut tb) {
+                        Ok(summary) => {
                             st.lines
                                 .push(tui::ChatLine::Tool("context compacted".into()));
                             st.lines
@@ -654,12 +642,31 @@ fn run_repl(wiring: &compose::Wiring, cli: &Cli) {
                     }
                 }
             }
+            // @file mentions: attach file contents to the prompt.
+            let (t, attached) = expand_file_mentions(&t);
+            for path in &attached {
+                st.lines
+                    .push(tui::ChatLine::Tool(format!("📎 attached: {path}")));
+            }
+            // Auto-compact when context crosses 80% of the model window.
             {
                 let window = tui::context_window(&st.status.model);
                 if st.status.last_input_tokens.saturating_mul(100) >= window.saturating_mul(80) {
-                    st.lines.push(tui::ChatLine::Tool(
-                        "context ≥ 80% — consider /compact".into(),
-                    ));
+                    let cur_model = model_cell.borrow().clone();
+                    let mut tb = trx.borrow_mut();
+                    if !tb.is_empty() {
+                        match compact_transcript(&rt, wiring, &pid, &cur_model, &mut tb) {
+                            Ok(_) => {
+                                st.status.last_input_tokens = 0;
+                                st.lines.push(tui::ChatLine::Tool(
+                                    "context ≥ 80% — auto-compacted".into(),
+                                ));
+                            }
+                            Err(e) => st.lines.push(tui::ChatLine::Tool(format!(
+                                "auto-compact failed: {e}"
+                            ))),
+                        }
+                    }
                 }
             }
             let cur_model = model_cell.borrow().clone();
@@ -927,6 +934,67 @@ async fn run_turn_owned(
     }
 }
 
+/// Expand `@path` tokens in a prompt: existing files get their contents
+/// attached below the prompt (capped), and the list of attached paths is
+/// returned for display.
+fn expand_file_mentions(prompt: &str) -> (String, Vec<String>) {
+    const MAX_BYTES: usize = 20_000;
+    let mut attached = Vec::new();
+    let mut out = prompt.to_string();
+    for token in prompt.split_whitespace() {
+        let Some(path) = token.strip_prefix('@') else {
+            continue;
+        };
+        let path = path.trim_end_matches([',', ';', ')', ']']);
+        if path.is_empty() || attached.iter().any(|a| a == path) {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let clipped: String = content.chars().take(MAX_BYTES).collect();
+        let truncated = if content.len() > clipped.len() {
+            "\n… (file truncated)"
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "\n\n[attached file: {path}]\n```\n{clipped}{truncated}\n```"
+        ));
+        attached.push(path.to_string());
+    }
+    (out, attached)
+}
+
+/// Summarize `transcript` in place down to one system message. Returns the
+/// summary text.
+fn compact_transcript(
+    rt: &tokio::runtime::Runtime,
+    wiring: &compose::Wiring,
+    pid: &ProviderId,
+    model: &str,
+    transcript: &mut Vec<Message>,
+) -> Result<String, String> {
+    let prompt = "Summarize this conversation into a concise recap that preserves all key facts, decisions, constraints and the current task. Return ONLY the summary text.";
+    match rt.block_on(wiring.agent.continue_chat(
+        pid,
+        model,
+        &transcript[..],
+        prompt,
+        &wiring.limits,
+    )) {
+        Ok(res) => {
+            let summary = res.outcome.final_text.clone();
+            *transcript = vec![Message::new(
+                Role::System,
+                format!("Previous conversation summary: {summary}"),
+            )];
+            Ok(summary)
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// Group a transcript into replay steps: each User/Assistant message (with
 /// its tool calls paired to results) is one step.
 fn transcript_steps(transcript: &[Message]) -> (Vec<Vec<tui::ChatLine>>, Vec<usize>) {
@@ -1132,6 +1200,20 @@ mod tests {
         )));
         // forking after step 2 keeps messages up to index 3 (ends[1])
         assert_eq!(&transcript[..ends[1]].len(), &3);
+    }
+
+    #[test]
+    fn file_mentions_attach_existing_files_only() {
+        let dir = std::env::temp_dir().join(format!("harxes-mention-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("notes.txt");
+        std::fs::write(&file, "hello attachment").unwrap();
+        let prompt = format!("summarize @{} and @missing.file", file.display());
+        let (expanded, attached) = expand_file_mentions(&prompt);
+        assert_eq!(attached.len(), 1);
+        assert!(expanded.contains("hello attachment"));
+        assert!(expanded.contains("[attached file:"));
+        assert!(!expanded.contains("missing.file]"));
     }
 
     #[test]

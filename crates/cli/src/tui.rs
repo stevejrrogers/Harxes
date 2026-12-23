@@ -160,6 +160,8 @@ pub struct AppState {
     pub show_tool_detail: bool,
     /// Replay mode: step through a saved session instead of chatting.
     pub replay: Option<ReplayState>,
+    /// Workspace file list for the @file picker (lazy, cached).
+    pub workspace_files: Option<std::rc::Rc<Vec<String>>>,
     /// Agent-proposed plan broken into subtasks with checkboxes.
     pub plan: Vec<TaskItem>,
     /// Pane background theme (dark or light).
@@ -200,6 +202,7 @@ impl AppState {
             cancel_requested: false,
             show_tool_detail: false,
             replay: None,
+            workspace_files: None,
             plan: vec![],
             theme: PaneTheme::dark(),
         }
@@ -925,8 +928,99 @@ pub const SLASH_COMMANDS: [&str; 14] = [
     "/exit",
 ];
 
+/// Workspace files for the @ picker: `git ls-files` (respects .gitignore),
+/// falling back to a shallow readdir walk. Capped to keep the TUI snappy.
+fn workspace_file_list() -> Vec<String> {
+    if let Ok(out) = std::process::Command::new("git")
+        .args(["ls-files", "--cached", "--others", "--exclude-standard"])
+        .output()
+    {
+        if out.status.success() {
+            let files: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .take(5_000)
+                .map(str::to_string)
+                .collect();
+            if !files.is_empty() {
+                return files;
+            }
+        }
+    }
+    let mut files = Vec::new();
+    let mut stack = vec![std::path::PathBuf::from(".")];
+    while let Some(dir) = stack.pop() {
+        if files.len() >= 2_000 {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let path = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || name == "target" || name == "node_modules" {
+                continue;
+            }
+            if path.is_dir() {
+                stack.push(path);
+            } else if let Ok(stripped) = path.strip_prefix(".") {
+                files.push(stripped.display().to_string());
+            }
+        }
+    }
+    files
+}
+
+/// Case-insensitive subsequence match (simple fuzzy): all of `needle`'s
+/// characters appear in order inside `hay`.
+pub fn fuzzy_match(hay: &str, needle: &str) -> bool {
+    let hay = hay.to_lowercase();
+    let mut it = hay.chars();
+    needle
+        .to_lowercase()
+        .chars()
+        .all(|c| it.by_ref().any(|h| h == c))
+}
+
+/// The trailing `@token` of the input, when the cursor sits in one.
+pub fn at_token(input: &str) -> Option<&str> {
+    let tail = input.rsplit(char::is_whitespace).next().unwrap_or(input);
+    tail.strip_prefix('@')
+        .filter(|rest| !rest.contains('@'))
+        .map(|_| tail)
+}
+
 /// Recompute the autocomplete list based on the current input.
 pub fn update_completions(state: &mut AppState) {
+    // @file picker: fuzzy-match workspace files on the trailing @token.
+    if let Some(token) = at_token(&state.input).map(str::to_string) {
+        let needle = token.trim_start_matches('@').to_string();
+        let files = state
+            .workspace_files
+            .get_or_insert_with(|| std::rc::Rc::new(workspace_file_list()))
+            .clone();
+        let mut matches: Vec<String> = files
+            .iter()
+            .filter(|f| fuzzy_match(f, &needle))
+            .take(8)
+            .map(|f| {
+                let mut full = state.input.clone();
+                let cut = full.len() - token.len();
+                full.truncate(cut);
+                full.push('@');
+                full.push_str(f);
+                full
+            })
+            .collect();
+        if matches.is_empty() {
+            matches.clear();
+        }
+        if state.completion_sel >= matches.len() {
+            state.completion_sel = 0;
+        }
+        state.completions = matches;
+        return;
+    }
     if !state.input.starts_with("/") || state.input.contains(' ') {
         state.completions.clear();
         state.completion_sel = 0;
@@ -1038,6 +1132,17 @@ mod tests {
         let out = lines.join("\n");
         std::fs::write("/tmp/harxes_tui_frame.txt", out).unwrap();
         assert!(lines.len() > 5);
+    }
+
+    #[test]
+    fn fuzzy_and_at_token_behave() {
+        assert!(fuzzy_match("src/main.rs", "smr"));
+        assert!(fuzzy_match("Cargo.toml", "cargo"));
+        assert!(!fuzzy_match("Cargo.toml", "xyz"));
+        assert_eq!(at_token("fix @src/ma"), Some("@src/ma"));
+        assert_eq!(at_token("fix @src/ma then"), None);
+        assert_eq!(at_token("no mention"), None);
+        assert_eq!(at_token("mail a@b"), None);
     }
 
     #[test]
