@@ -1439,6 +1439,14 @@ impl DesktopApp {
         if submit {
             self.send_message();
         }
+        // Esc cancels the running turn, matching the TUI.
+        if self.busy && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.stop_turn();
+        }
+        // Cmd/Ctrl+K starts a fresh session.
+        if ctx.input(|input| input.modifiers.command && input.key_pressed(egui::Key::K)) {
+            self.start_new_session();
+        }
     }
 
     fn render_messages(&mut self, ctx: &egui::Context) {
