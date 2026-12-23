@@ -250,6 +250,11 @@ fn run_repl(wiring: &compose::Wiring, cli: &Cli) {
         state.lines.push(tui::ChatLine::Agent(welcome_banner()));
     }
 
+    // Abort handle of the in-flight turn, so Esc can cancel it.
+    let turn_abort: std::rc::Rc<std::cell::RefCell<Option<tokio::task::AbortHandle>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
+    let turn_abort_spawn = turn_abort.clone();
+
     let result = tui::run(
         &mut state,
         |st, msg| {
@@ -597,7 +602,7 @@ fn run_repl(wiring: &compose::Wiring, cli: &Cli) {
             let history_snapshot = trx.borrow().clone();
             let txc = tx.clone();
             let handle2 = handle.clone();
-            handle2.spawn(async move {
+            let join = handle2.spawn(async move {
                 let r = run_turn_owned(
                     agent,
                     pid_str,
@@ -612,8 +617,62 @@ fn run_repl(wiring: &compose::Wiring, cli: &Cli) {
                 .await;
                 let _ = txc.send(r);
             });
+            *turn_abort_spawn.borrow_mut() = Some(join.abort_handle());
         },
         |st| {
+            // Esc while a turn runs: abort the task (shell children are
+            // kill_on_drop) and auto-deny anything still waiting on the gate.
+            if std::mem::take(&mut st.cancel_requested) {
+                if let Some(h) = turn_abort.borrow_mut().take() {
+                    h.abort();
+                }
+                wiring.approval_gate.cancel_all();
+                st.processing = false;
+                st.lines.push(tui::ChatLine::Tool("⏹ cancelled".into()));
+            }
+            // Single-key answer to a pending permission request.
+            if let Some(choice) = std::mem::take(&mut st.approval_choice) {
+                match choice {
+                    'y' => {
+                        wiring.approval_gate.resolve(true);
+                        st.lines.push(tui::ChatLine::Tool("allowed once".into()));
+                    }
+                    's' => {
+                        wiring.approval_gate.allow_session();
+                        wiring.approval_gate.resolve(true);
+                        st.lines
+                            .push(tui::ChatLine::Tool("allowed for this session".into()));
+                    }
+                    'w' => {
+                        if let Some(word) = wiring.approval_gate.pending_command_word() {
+                            wiring
+                                .decider
+                                .allowed_commands
+                                .lock()
+                                .unwrap()
+                                .insert(word.clone());
+                            let store = JsonConfigStore::new(config_dir.clone());
+                            let mut cfg = store.load();
+                            if !cfg.allowed_commands.contains(&word) {
+                                cfg.allowed_commands.push(word.clone());
+                                let _ = store.save(&cfg);
+                            }
+                            st.lines.push(tui::ChatLine::Tool(format!(
+                                "always allowing `{word}` (saved to config)"
+                            )));
+                        } else {
+                            st.lines.push(tui::ChatLine::Tool(
+                                "always-allow applies to shell commands; allowed once".into(),
+                            ));
+                        }
+                        wiring.approval_gate.resolve(true);
+                    }
+                    _ => {
+                        wiring.approval_gate.resolve(false);
+                        st.lines.push(tui::ChatLine::Tool("denied".into()));
+                    }
+                }
+            }
             // Surface any outstanding approval request for the user to answer.
             st.approval_prompt = wiring.approval_gate.has_pending();
             while let Ok(ev) = rx.try_recv() {

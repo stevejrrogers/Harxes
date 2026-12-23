@@ -249,6 +249,18 @@ Mọi phase đều phải đạt chung:
 - Esc huỷ loop: cancel token xuyên agent_loop, kill shell con.
 - **Xong khi:** demo trên repo thật — agent đề xuất 3 edit, từ chối 1, file
   bị từ chối không đổi byte nào; Esc giữa stream dừng trong < 500 ms.
+- **Trạng thái:** code xong, chờ demo tay trên TUI.
+  - Permission 4 phím trả lời trực tiếp (không cần Enter): `y` lần này,
+    `s` phiên này (`ApprovalGate::allow_session`), `w` luôn — ghi command word
+    vào `allowed_commands` trong config, `n`/Esc từ chối. Phím gõ khi đang có
+    prompt không lọt vào ô nhập.
+  - "Luôn" theo **command word** (token đầu lệnh shell); edit file không có
+    "luôn" — chỉ once/session (chủ đích: mỗi diff phải được nhìn).
+  - Diff preview tô màu unified (+xanh/−đỏ/@@ cyan) ngay trong panel.
+  - Esc khi đang chạy: abort turn task (shell con chết theo `kill_on_drop`),
+    `cancel_all` gate, báo "⏹ cancelled". Esc không còn thoát app nhầm.
+  - Test: session-allow bỏ qua gate; allowlist bỏ qua gate còn lệnh khác vẫn
+    bị chặn (72 test xanh). E2E one-shot Copilot vẫn chạy.
 
 ### Phase C — Markdown + syntax highlight + tool block
 - Render markdown trong chat (bảng, list, heading); syntect cho code block.

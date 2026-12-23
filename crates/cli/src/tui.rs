@@ -122,6 +122,11 @@ pub struct AppState {
     pub active_tools: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     /// Outstanding approval request awaiting a y/n answer (if any).
     pub approval_prompt: Option<String>,
+    /// Key answer to the pending approval, consumed by the REPL poll loop:
+    /// 'y' once, 'n' deny, 's' session, 'w' always (persist).
+    pub approval_choice: Option<char>,
+    /// Esc was pressed while a turn was running: the REPL aborts the turn.
+    pub cancel_requested: bool,
     /// Agent-proposed plan broken into subtasks with checkboxes.
     pub plan: Vec<TaskItem>,
     /// Pane background theme (dark or light).
@@ -156,6 +161,8 @@ impl AppState {
             completion_sel: 0,
             active_tools: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             approval_prompt: None,
+            approval_choice: None,
+            cancel_requested: false,
             plan: vec![],
             theme: PaneTheme::dark(),
         }
@@ -414,13 +421,27 @@ fn tasks_panel(frame: &mut Frame, state: &AppState, area: Rect) {
     if let Some(p) = &state.approval_prompt {
         text.push_line(Line::raw(""));
         text.push_line(Line::from(vec![Span::styled(
-            "  ⚠ allow? y/n",
+            "  ⚠ permission",
             Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
         )]));
+        text.push_line(Line::from(vec![Span::styled(
+            "  [y] once · [s] session · [w] always · [n] deny",
+            Style::new().fg(Color::Yellow),
+        )]));
         for ln in p.split('\n') {
+            // Unified-diff coloring for edit previews.
+            let style = if ln.starts_with('+') && !ln.starts_with("+++") {
+                Style::new().fg(Color::Green)
+            } else if ln.starts_with('-') && !ln.starts_with("---") {
+                Style::new().fg(Color::Red)
+            } else if ln.starts_with("@@") {
+                Style::new().fg(Color::Cyan)
+            } else {
+                Style::new()
+            };
             text.push_line(Line::from(vec![
                 Span::styled("    ", Style::new().fg(Color::DarkGray)),
-                Span::raw(ln.to_string()),
+                Span::styled(ln.to_string(), style),
             ]));
         }
     }
@@ -558,6 +579,21 @@ pub fn run(
                     }
                     continue;
                 }
+                // A pending approval answers directly to single keys, so a
+                // stray keystroke can't end up inside the next prompt.
+                if state.approval_prompt.is_some() {
+                    match k.code {
+                        KeyCode::Char(c @ ('y' | 'n' | 's' | 'w')) => {
+                            state.approval_choice = Some(c);
+                            continue;
+                        }
+                        KeyCode::Esc => {
+                            state.approval_choice = Some('n');
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 match k.code {
                     KeyCode::Char(c) => {
                         state.input.push(c);
@@ -664,7 +700,10 @@ pub fn run(
                         state.scroll += 5;
                     }
                     KeyCode::Esc => {
-                        if !state.completions.is_empty() {
+                        if state.processing {
+                            // Cancel the running turn instead of quitting.
+                            state.cancel_requested = true;
+                        } else if !state.completions.is_empty() {
                             state.completions.clear();
                         } else if state.input.contains('\n') {
                             // Exit multi-line compose: drop the trailing line.

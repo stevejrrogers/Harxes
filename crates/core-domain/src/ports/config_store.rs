@@ -20,6 +20,9 @@ pub struct HarxesConfig {
     /// provider_id -> config
     #[serde(default)]
     pub providers: std::collections::BTreeMap<String, ProviderConfig>,
+    /// Shell command words the user chose to always allow without asking.
+    #[serde(default)]
+    pub allowed_commands: Vec<String>,
 }
 
 /// Driven port (hexagonal): persistence of user preferences (which provider is

@@ -192,6 +192,8 @@ pub struct Wiring {
     pub active_tools: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     /// Interactive approval gate for dangerous operations.
     pub approval_gate: Arc<ApprovalGate>,
+    /// Permission decider behind the gate (carries the "always allow" list).
+    pub decider: Arc<GateDecider>,
 }
 
 /// Assemble a fully-wired agent for the given (optional) provider id. The CLI
@@ -228,6 +230,7 @@ pub fn assemble_with_workspace(
             None
         };
         let approval_gate = Arc::new(ApprovalGate::default());
+        let decider = Arc::new(GateDecider::new(approval_gate.clone()));
         let active_tools = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let agent: Arc<dyn AgentPort> = Arc::new(crate::copilot::CopilotAgent::new(
             token,
@@ -240,6 +243,7 @@ pub fn assemble_with_workspace(
             limits: LoopLimits::default(),
             active_tools,
             approval_gate,
+            decider,
         });
     }
     if let Some(url) = cli_base_url {
@@ -257,7 +261,7 @@ pub fn assemble_with_workspace(
         active: active_tools.clone(),
     };
     let approval_gate = Arc::new(ApprovalGate::default());
-    let decider = Arc::new(GateDecider(approval_gate.clone()));
+    let decider = Arc::new(GateDecider::new(approval_gate.clone()));
     let agent: Arc<dyn AgentPort> = Arc::new(
         AgentLoop::with_session(
             AgentLoop::new(llm, shell, fsys)
@@ -268,7 +272,7 @@ pub fn assemble_with_workspace(
             Arc::new(JsonSessionStore::new(default_config_dir())) as Arc<dyn SessionStorePort>,
             pid.clone(),
         )
-        .with_decider(decider)
+        .with_decider(decider.clone())
         .with_observer(Arc::new(observer)),
     );
     Ok(Wiring {
@@ -277,6 +281,7 @@ pub fn assemble_with_workspace(
         limits: LoopLimits::default(),
         active_tools,
         approval_gate,
+        decider,
     })
 }
 
@@ -305,12 +310,17 @@ pub struct ApprovalGate {
     inner: std::sync::Mutex<Vec<Request>>,
     wake: std::sync::Condvar,
     next_id: std::sync::atomic::AtomicU64,
+    /// "Allow for this session": every later request is approved silently.
+    session_allow: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug, Default)]
 struct Request {
     id: u64,
     description: String,
+    /// First token of the shell command, when the request is a bash run.
+    /// Lets the UI offer "always allow this command" persistence.
+    command_word: Option<String>,
     allowed: Option<bool>,
 }
 
@@ -318,6 +328,15 @@ impl ApprovalGate {
     /// Request approval for `description`; blocks the caller thread until a
     /// decision is made (or auto-denies if the process is shutting down).
     pub fn request(&self, description: &str) -> bool {
+        self.request_with_command(description, None)
+    }
+
+    /// Like [`Self::request`], carrying the shell command word so the UI can
+    /// offer to allow that command permanently.
+    pub fn request_with_command(&self, description: &str, command_word: Option<String>) -> bool {
+        if self.session_allow.load(std::sync::atomic::Ordering::Relaxed) {
+            return true;
+        }
         let id = self
             .next_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -325,6 +344,7 @@ impl ApprovalGate {
         q.push(Request {
             id,
             description: description.to_string(),
+            command_word,
             allowed: None,
         });
         loop {
@@ -338,6 +358,21 @@ impl ApprovalGate {
             }
             q = self.wake.wait(q).unwrap();
         }
+    }
+
+    /// Approve everything for the rest of this session.
+    pub fn allow_session(&self) {
+        self.session_allow
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Command word of the most recent pending request, when it is a bash run.
+    pub fn pending_command_word(&self) -> Option<String> {
+        let q = self.inner.lock().unwrap();
+        q.iter()
+            .rev()
+            .find(|r| r.allowed.is_none())
+            .and_then(|r| r.command_word.clone())
     }
 
     /// True when there is an outstanding request awaiting a decision.
@@ -375,18 +410,49 @@ impl ApprovalGate {
 }
 
 /// Bridges [`ApprovalGate`] to the application's [`PermissionDecider`] port.
-pub struct GateDecider(pub Arc<ApprovalGate>);
+pub struct GateDecider {
+    pub gate: Arc<ApprovalGate>,
+    /// Command words allowed without asking ("always" decisions, persisted in
+    /// config). Shared with the UI, which appends on a 'w' answer.
+    pub allowed_commands: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+}
+
+impl GateDecider {
+    pub fn new(gate: Arc<ApprovalGate>) -> Self {
+        let allowed = JsonConfigStore::new(default_config_dir())
+            .load()
+            .allowed_commands
+            .into_iter()
+            .collect();
+        Self {
+            gate,
+            allowed_commands: Arc::new(std::sync::Mutex::new(allowed)),
+        }
+    }
+}
+
+/// First word of a shell command — the unit the "always allow" list works on.
+pub fn command_word(command: &str) -> Option<String> {
+    command.split_whitespace().next().map(str::to_string)
+}
 
 impl harxes_core_domain::ports::PermissionDecider for GateDecider {
     fn decide_write(&self, path: &str) -> bool {
-        self.0.request(&format!("write {path}"))
+        self.gate.request(&format!("write {path}"))
     }
     fn decide_write_with_preview(&self, path: &str, preview: &str) -> bool {
-        self.0
+        self.gate
             .request(&format!("Review proposed change to {path}:\n{preview}"))
     }
     fn decide_bash(&self, command: &str) -> bool {
-        self.0.request(&format!("run bash \"{command}\""))
+        let word = command_word(command);
+        if let Some(w) = &word {
+            if self.allowed_commands.lock().unwrap().contains(w) {
+                return true;
+            }
+        }
+        self.gate
+            .request_with_command(&format!("run bash \"{command}\""), word)
     }
 }
 
@@ -408,9 +474,41 @@ mod tests {
     }
 
     #[test]
+    fn session_allow_approves_without_asking() {
+        let gate = ApprovalGate::default();
+        gate.allow_session();
+        assert!(gate.request("run bash \"rm -rf /tmp/x\""));
+        assert!(gate.has_pending().is_none());
+    }
+
+    #[test]
+    fn always_allowed_command_word_skips_gate() {
+        let gate = Arc::new(ApprovalGate::default());
+        let decider = GateDecider {
+            gate: gate.clone(),
+            allowed_commands: Arc::new(std::sync::Mutex::new(
+                ["ls".to_string()].into_iter().collect(),
+            )),
+        };
+        // No resolver thread: a gate hit would block forever, so returning at
+        // all proves the allowlist short-circuited.
+        assert!(harxes_core_domain::ports::PermissionDecider::decide_bash(
+            &decider, "ls -la src"
+        ));
+        // A different command still goes through the gate.
+        let worker = std::thread::spawn(move || {
+            harxes_core_domain::ports::PermissionDecider::decide_bash(&decider, "rm -rf /")
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert_eq!(gate.pending_command_word().as_deref(), Some("rm"));
+        gate.resolve(false);
+        assert!(!worker.join().unwrap());
+    }
+
+    #[test]
     fn decider_bridges_to_gate() {
         let gate = Arc::new(ApprovalGate::default());
-        let decider = GateDecider(gate.clone());
+        let decider = GateDecider::new(gate.clone());
         let g2 = gate.clone();
         let worker = std::thread::spawn(move || decider.decide_bash("rm -rf /"));
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -421,7 +519,7 @@ mod tests {
     #[test]
     fn write_decider_includes_diff_preview() {
         let gate = Arc::new(ApprovalGate::default());
-        let decider = GateDecider(gate.clone());
+        let decider = GateDecider::new(gate.clone());
         let worker = std::thread::spawn(move || {
             decider.decide_write_with_preview("src/lib.rs", "-old\n+new")
         });
