@@ -343,6 +343,15 @@ Mọi phase đều phải đạt chung:
   cost tính theo giá mới.
 - **Xong khi:** cùng một phiên chạy lượt 1 Anthropic, lượt 2 qua LiteLLM
   (model local), cost hiển thị đúng hai bảng giá.
+- **Trạng thái:** xong phần CLI.
+  - LiteLLM = custom provider OpenAI-compatible trong `~/.harxes/config.json`
+    (desktop có sẵn form thêm; CLI nhận qua config + `--base_url`).
+  - `/provider <id>` đổi giữa phiên: assemble wiring mới (agent, gate,
+    decider), transcript giữ nguyên, model đổi theo default provider mới,
+    cost per-turn đã tính theo model từng lượt sẵn (Phase D). `/provider`
+    trần liệt kê. Wiring chuyển sang RefCell để swap được.
+  - Chưa demo 2 provider thật trong 1 phiên (cần key Anthropic/LiteLLM chạy
+    cùng lúc) — cấu trúc xong, chờ demo tay.
 
 ### Phase H — MCP client + hooks (rời khỏi "ngoài phạm vi")
 - MCP stdio client: đọc `~/.harxes/mcp.json`, tool MCP vào chung tool list.

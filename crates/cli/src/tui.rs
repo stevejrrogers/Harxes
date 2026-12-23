@@ -911,8 +911,10 @@ fn code_block_lines(lang: &str, code: &str) -> Vec<Line<'static>> {
     out
 }
 
-pub const SLASH_COMMANDS: [&str; 14] = [
+pub const SLASH_COMMANDS: [&str; 16] = [
     "/help",
+    "/provider ",
+    "/budget ",
     "/clear",
     "/cost",
     "/model ",

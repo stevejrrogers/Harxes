@@ -105,7 +105,7 @@ fn main() {
         run_one_shot(&wiring, &cli, &prompt);
         return;
     }
-    run_repl(&wiring, &cli);
+    run_repl(wiring, &cli);
 }
 
 fn resolve_model(wiring: &compose::Wiring, cli: &Cli) -> String {
@@ -209,9 +209,11 @@ fn run_one_shot(wiring: &compose::Wiring, cli: &Cli, prompt: &str) {
     approver_done.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-fn run_repl(wiring: &compose::Wiring, cli: &Cli) {
-    let pid = make_pid(wiring);
-    let model = resolve_model(wiring, cli);
+fn run_repl(wiring: compose::Wiring, cli: &Cli) {
+    // Mutable so /provider can swap the whole wiring mid-session.
+    let wiring = std::cell::RefCell::new(wiring);
+    let pid = make_pid(&wiring.borrow());
+    let model = resolve_model(&wiring.borrow(), cli);
     let session_id = match &cli.resume {
         Some(id) => id.clone(),
         None => format!(
@@ -222,8 +224,8 @@ fn run_repl(wiring: &compose::Wiring, cli: &Cli) {
                 .unwrap_or(0)
         ),
     };
-    let mut state = tui::AppState::new(&wiring.provider_id, &model);
-    state.active_tools = wiring.active_tools.clone();
+    let mut state = tui::AppState::new(&wiring.borrow().provider_id, &model);
+    state.active_tools = wiring.borrow().active_tools.clone();
 
     use harxes_core_domain::domain::value_objects::Role;
     // Seed chat pane from any resumed history.
@@ -287,12 +289,12 @@ fn run_repl(wiring: &compose::Wiring, cli: &Cli) {
             if st.approval_prompt.is_some() {
                 match t.to_lowercase().as_str() {
                     "y" | "yes" | "allow" => {
-                        wiring.approval_gate.resolve(true);
+                        wiring.borrow().approval_gate.resolve(true);
                         st.lines.push(tui::ChatLine::Tool("allowed".into()));
                         return;
                     }
                     "n" | "no" | "deny" => {
-                        wiring.approval_gate.resolve(false);
+                        wiring.borrow().approval_gate.resolve(false);
                         st.lines.push(tui::ChatLine::Tool("denied".into()));
                         return;
                     }
@@ -302,7 +304,7 @@ fn run_repl(wiring: &compose::Wiring, cli: &Cli) {
             // Slash commands handled here.
             match t.as_str() {
                 "/help" => {
-                    st.lines.push(tui::ChatLine::Agent(String ::from("/help      this help\n/clear     clear the screen\n/cost      total tokens used\n/model X   switch model\n/compact   summarize context\n/sessions  list saved sessions\n/remember X save a note to agent memory\n/resume I  load saved session by id\n/plan T    break task T into a checklist
+                    st.lines.push(tui::ChatLine::Agent(String ::from("/help      this help\n/clear     clear the screen\n/cost      total tokens used\n/model X   switch model\n/provider X  switch provider mid-session\n/budget N  cap session cost (USD)\n/compact   summarize context\n/sessions  list saved sessions\n/remember X save a note to agent memory\n/resume I  load saved session by id\n/plan T    break task T into a checklist
 /theme D|L   switch light/dark theme\n/todo done N   tick item N on the plan\n/export F  write transcript to file F.md\n/cost      tokens + estimated cost\n/exit      quit")));
                     return;
                 }
@@ -417,9 +419,9 @@ fn run_repl(wiring: &compose::Wiring, cli: &Cli) {
                     }
                     st.processing = true;
                     let cur_model = model_cell.borrow().clone();
-                    let pid2 = make_pid(wiring);
+                    let pid2 = make_pid(&wiring.borrow());
                     let labels = rt.block_on(generate_plan(
-                        wiring.agent.clone(),
+                        wiring.borrow().agent.clone(),
                         &pid2,
                         &cur_model,
                         &task,
@@ -540,6 +542,35 @@ fn run_repl(wiring: &compose::Wiring, cli: &Cli) {
                     drop(tb);
                     return;
                 }
+                t if t == "/provider" || t.starts_with("/provider ") => {
+                    let arg = t.strip_prefix("/provider").unwrap_or_default().trim();
+                    if arg.is_empty() {
+                        let cur = wiring.borrow().provider_id.clone();
+                        let list = compose::available_providers().join(", ");
+                        st.lines.push(tui::ChatLine::Agent(format!(
+                            "provider: **{cur}**\navailable: {list}\nusage: /provider <id>"
+                        )));
+                        return;
+                    }
+                    match compose::assemble(Some(arg), None) {
+                        Ok(new_wiring) => {
+                            let new_model = compose::resolve_provider(arg)
+                                .map(|rp| compose::effective_model(&rp, None))
+                                .unwrap_or_default();
+                            *model_cell.borrow_mut() = new_model.clone();
+                            st.status.model = new_model.clone();
+                            st.status.provider = arg.to_string();
+                            *wiring.borrow_mut() = new_wiring;
+                            st.lines.push(tui::ChatLine::Agent(format!(
+                                "switched provider to **{arg}** (model {new_model}) — transcript giữ nguyên, cost tính theo giá model mới"
+                            )));
+                        }
+                        Err(e) => st
+                            .lines
+                            .push(tui::ChatLine::Agent(format!("cannot switch: {e}"))),
+                    }
+                    return;
+                }
                 _ if t.starts_with("/model ") => {
                     let newm = t.trim_start_matches("/model ").trim().to_string();
                     if newm.is_empty() {
@@ -563,7 +594,7 @@ fn run_repl(wiring: &compose::Wiring, cli: &Cli) {
                     }
                     st.processing = true;
                     let cur_model = model_cell.borrow().clone();
-                    match compact_transcript(&rt, wiring, &pid, &cur_model, &mut tb) {
+                    match compact_transcript(&rt, &wiring.borrow(), &pid, &cur_model, &mut tb) {
                         Ok(summary) => {
                             st.lines
                                 .push(tui::ChatLine::Tool("context compacted".into()));
@@ -631,9 +662,9 @@ fn run_repl(wiring: &compose::Wiring, cli: &Cli) {
             // Auto-propose a plan for a new task (only when none is active yet).
             if st.plan.is_empty() && t.split_whitespace().count() > 2 {
                 let cur_model2 = model_cell.borrow().clone();
-                let pid3 = make_pid(wiring);
+                let pid3 = make_pid(&wiring.borrow());
                 let labels =
-                    rt.block_on(generate_plan(wiring.agent.clone(), &pid3, &cur_model2, &t));
+                    rt.block_on(generate_plan(wiring.borrow().agent.clone(), &pid3, &cur_model2, &t));
                 if !labels.is_empty() {
                     st.set_plan(labels);
                     for (i, it) in st.plan.iter().enumerate() {
@@ -655,7 +686,7 @@ fn run_repl(wiring: &compose::Wiring, cli: &Cli) {
                     let cur_model = model_cell.borrow().clone();
                     let mut tb = trx.borrow_mut();
                     if !tb.is_empty() {
-                        match compact_transcript(&rt, wiring, &pid, &cur_model, &mut tb) {
+                        match compact_transcript(&rt, &wiring.borrow(), &pid, &cur_model, &mut tb) {
                             Ok(_) => {
                                 st.status.last_input_tokens = 0;
                                 st.lines.push(tui::ChatLine::Tool(
@@ -671,12 +702,12 @@ fn run_repl(wiring: &compose::Wiring, cli: &Cli) {
             }
             let cur_model = model_cell.borrow().clone();
             // Snapshot owned values for the background turn task.
-            let agent = wiring.agent.clone();
-            let pid_str = wiring.provider_id.clone();
+            let agent = wiring.borrow().agent.clone();
+            let pid_str = wiring.borrow().provider_id.clone();
             let cfg_dir = config_dir.clone();
             let ctx_for_turn = ctx_store.clone();
             let sid = sess_cell.borrow().clone();
-            let mut limits = wiring.limits.clone();
+            let mut limits = wiring.borrow().limits.clone();
             if let Some(cap) = *budget_cell.borrow() {
                 let remaining = cap - st.status.total_cost;
                 if remaining <= 0.0 {
@@ -722,7 +753,7 @@ fn run_repl(wiring: &compose::Wiring, cli: &Cli) {
                 if let Some(h) = turn_abort.borrow_mut().take() {
                     h.abort();
                 }
-                wiring.approval_gate.cancel_all();
+                wiring.borrow().approval_gate.cancel_all();
                 st.processing = false;
                 st.lines.push(tui::ChatLine::Tool("⏹ cancelled".into()));
             }
@@ -730,18 +761,19 @@ fn run_repl(wiring: &compose::Wiring, cli: &Cli) {
             if let Some(choice) = std::mem::take(&mut st.approval_choice) {
                 match choice {
                     'y' => {
-                        wiring.approval_gate.resolve(true);
+                        wiring.borrow().approval_gate.resolve(true);
                         st.lines.push(tui::ChatLine::Tool("allowed once".into()));
                     }
                     's' => {
-                        wiring.approval_gate.allow_session();
-                        wiring.approval_gate.resolve(true);
+                        wiring.borrow().approval_gate.allow_session();
+                        wiring.borrow().approval_gate.resolve(true);
                         st.lines
                             .push(tui::ChatLine::Tool("allowed for this session".into()));
                     }
                     'w' => {
-                        if let Some(word) = wiring.approval_gate.pending_command_word() {
+                        if let Some(word) = wiring.borrow().approval_gate.pending_command_word() {
                             wiring
+                                .borrow()
                                 .decider
                                 .allowed_commands
                                 .lock()
@@ -761,17 +793,17 @@ fn run_repl(wiring: &compose::Wiring, cli: &Cli) {
                                 "always-allow applies to shell commands; allowed once".into(),
                             ));
                         }
-                        wiring.approval_gate.resolve(true);
+                        wiring.borrow().approval_gate.resolve(true);
                     }
                     _ => {
-                        wiring.approval_gate.resolve(false);
+                        wiring.borrow().approval_gate.resolve(false);
                         st.lines.push(tui::ChatLine::Tool("denied".into()));
                     }
                 }
             }
             st.status.budget_usd = *budget_cell.borrow();
             // Surface any outstanding approval request for the user to answer.
-            st.approval_prompt = wiring.approval_gate.has_pending();
+            st.approval_prompt = wiring.borrow().approval_gate.has_pending();
             // Live-stream deltas into the typewriter buffer.
             while let Ok(delta) = drx.try_recv() {
                 if st.processing {
