@@ -1,3 +1,4 @@
+mod budget;
 mod context_window;
 mod message;
 mod model_id;
@@ -6,6 +7,7 @@ mod provider_id;
 mod token_usage;
 mod tool_call;
 
+pub use budget::{check_budget, model_pricing, usage_cost, BudgetVerdict, ModelPricing, TokenBudget};
 pub use context_window::{estimate_tokens, message_tokens, transcript_tokens, trim_to_budget};
 pub use message::{Message, Role};
 pub use model_id::{InvalidModelId, ModelId};

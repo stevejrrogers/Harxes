@@ -14,6 +14,8 @@ pub struct LoopLimits {
     pub max_total_tokens: u64,
     /// Per-call transcript cap used by the context manager to trim older turns.
     pub context_window_tokens: u64,
+    /// Optional cost/token caps for this run (session budget minus spend).
+    pub budget: harxes_core_domain::domain::value_objects::TokenBudget,
 }
 
 impl Default for LoopLimits {
@@ -22,6 +24,7 @@ impl Default for LoopLimits {
             max_iterations: 25,
             max_total_tokens: 128_000,
             context_window_tokens: 96_000,
+            budget: Default::default(),
         }
     }
 }
@@ -35,6 +38,10 @@ pub struct LoopOutcome {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub truncated_by_guardrail: bool,
+    /// Set when the loop stopped because a budget cap was spent.
+    pub stopped_by_budget: Option<String>,
+    /// Set when spend crossed 80% of a cap (loop continued).
+    pub budget_warning: Option<String>,
 }
 
 /// Application service driving the tool-calling agent loop.
@@ -362,6 +369,9 @@ impl AgentLoop {
         let mut total_input = 0u64;
         let mut total_output = 0u64;
         let mut truncated = false;
+        let mut stopped_by_budget: Option<String> = None;
+        let mut budget_warning: Option<String> = None;
+        let pricing = harxes_core_domain::domain::value_objects::model_pricing(model_id);
 
         loop {
             if iterations >= limits.max_iterations {
@@ -407,6 +417,19 @@ impl AgentLoop {
                 truncated = true;
                 break;
             }
+            {
+                use harxes_core_domain::domain::value_objects::{check_budget, usage_cost, BudgetVerdict};
+                let cost = usage_cost(pricing, total_input, total_output);
+                match check_budget(cost, total_tokens, &limits.budget) {
+                    BudgetVerdict::Exceeded(reason) => {
+                        stopped_by_budget = Some(reason);
+                        truncated = true;
+                        break;
+                    }
+                    BudgetVerdict::Warn(reason) => budget_warning = Some(reason),
+                    BudgetVerdict::Ok => {}
+                }
+            }
             iterations += 1;
 
             if resp.tool_calls.is_empty() {
@@ -418,6 +441,8 @@ impl AgentLoop {
                     input_tokens: total_input,
                     output_tokens: total_output,
                     truncated_by_guardrail: truncated,
+                    stopped_by_budget: stopped_by_budget.clone(),
+                    budget_warning: budget_warning.clone(),
                 };
                 return Ok((out, transcript));
             }
@@ -433,12 +458,17 @@ impl AgentLoop {
         self.persist_session(&transcript);
         Ok((
             LoopOutcome {
-                final_text: "[stopped by guardrail]".to_string(),
+                final_text: match &stopped_by_budget {
+                    Some(reason) => format!("[stopped by budget: {reason}]"),
+                    None => "[stopped by guardrail]".to_string(),
+                },
                 iterations,
                 usage_total_tokens: total_tokens,
                 input_tokens: total_input,
                 output_tokens: total_output,
                 truncated_by_guardrail: truncated,
+                stopped_by_budget,
+                budget_warning,
             },
             transcript,
         ))
@@ -650,12 +680,55 @@ mod tests {
                     max_iterations: 25,
                     max_total_tokens: 9999,
                     context_window_tokens: 5000,
+                    ..Default::default()
                 },
             )
             .await
             .unwrap();
         assert_eq!(out.iterations, 2);
         assert_eq!(out.final_text, "all done");
+    }
+
+    #[tokio::test]
+    async fn budget_cap_stops_the_loop_mid_run() {
+        use harxes_core_domain::domain::value_objects::{TokenBudget, TokenUsage};
+        // turn 1 wants a tool and costs tokens; the budget dies before turn 2.
+        let bash = ToolCall {
+            id: "c1".into(),
+            name: "Bash".into(),
+            arguments: "echo hi".into(),
+        };
+        let script = vec![
+            AgentResponse {
+                content: String::new(),
+                usage: TokenUsage::new(1_000, 1_000),
+                tool_calls: vec![bash],
+            },
+            AgentResponse::text("should never be reached", Default::default()),
+        ];
+        let a = agent(script);
+        let pid = ProviderId::new("x").unwrap();
+        let out = a
+            .run(
+                &pid,
+                "claude-sonnet-4-5",
+                "sys",
+                "do it",
+                &LoopLimits {
+                    budget: TokenBudget {
+                        // 1k in + 1k out on sonnet ≈ $0.018 — past this cap.
+                        max_cost_usd: Some(0.001),
+                        max_tokens: None,
+                    },
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(out.stopped_by_budget.is_some());
+        assert!(out.final_text.contains("stopped by budget"));
+        // Only the first LLM call ran.
+        assert_eq!(out.iterations, 0);
     }
 
     #[tokio::test]
@@ -710,6 +783,7 @@ mod tests {
                     max_iterations: 5,
                     max_total_tokens: 9999,
                     context_window_tokens: 5000,
+                    ..Default::default()
                 },
             )
             .await

@@ -826,6 +826,8 @@ fn copilot_outcome(final_text: String) -> LoopOutcome {
         input_tokens: 0,
         output_tokens: 0,
         truncated_by_guardrail: false,
+        stopped_by_budget: None,
+        budget_warning: None,
     }
 }
 

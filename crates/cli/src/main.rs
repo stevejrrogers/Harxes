@@ -7,7 +7,6 @@
 
 mod compose;
 mod md;
-use ui::estimate_cost;
 #[allow(dead_code)]
 mod copilot;
 mod tui;
@@ -56,6 +55,10 @@ struct Cli {
     /// Auto-approve tool permission requests (one-shot mode only; for scripts).
     #[arg(long)]
     yes: bool,
+
+    /// Session cost cap in USD; the agent loop stops before exceeding it.
+    #[arg(long, value_name = "USD")]
+    budget: Option<f64>,
 }
 
 fn main() {
@@ -160,12 +163,14 @@ fn spawn_one_shot_approver(
 fn run_one_shot(wiring: &compose::Wiring, cli: &Cli, prompt: &str) {
     let pid = make_pid(wiring);
     let model = resolve_model(wiring, cli);
+    let mut limits = wiring.limits.clone();
+    limits.budget.max_cost_usd = cli.budget;
     let approver_done = spawn_one_shot_approver(wiring.approval_gate.clone(), cli.yes);
     match tokio::runtime::Runtime::new() {
         Ok(rt) => rt.block_on(async {
             match wiring
                 .agent
-                .run(&pid, &model, "You are Harxes.", prompt, &wiring.limits)
+                .run(&pid, &model, "You are Harxes.", prompt, &limits)
                 .await
             {
                 Ok(out) => {
@@ -237,6 +242,10 @@ fn run_repl(wiring: &compose::Wiring, cli: &Cli) {
 
     use std::rc::Rc;
     let model_cell = Rc::new(RefCell::new(model));
+    // Session cost cap (USD) and per-turn usage history for /cost.
+    let budget_cell: Rc<RefCell<Option<f64>>> = Rc::new(RefCell::new(cli.budget));
+    type TurnUsage = (String, u64, u64, f64);
+    let turns_cell: Rc<RefCell<Vec<TurnUsage>>> = Rc::new(RefCell::new(Vec::new()));
     // Cross-thread event channel: background turn task -> TUI poll_events.
     let (tx, rx) =
         std::sync::mpsc::channel::<Result<(Vec<tui::ChatLine>, u64, u64, Vec<Message>), String>>();
@@ -289,15 +298,51 @@ fn run_repl(wiring: &compose::Wiring, cli: &Cli) {
 /theme D|L   switch light/dark theme\n/todo done N   tick item N on the plan\n/export F  write transcript to file F.md\n/cost      tokens + estimated cost\n/exit      quit")));
                     return;
                 }
+                t if t == "/budget" || t.starts_with("/budget ") => {
+                    let arg = t.strip_prefix("/budget").unwrap_or_default().trim();
+                    let reply = if arg.is_empty() {
+                        match *budget_cell.borrow() {
+                            Some(cap) => format!(
+                                "budget: ${cap:.2} (spent ${:.4}) — `/budget off` to clear",
+                                st.status.total_cost
+                            ),
+                            None => "no budget set — `/budget 2` caps this session at $2".into(),
+                        }
+                    } else if arg.eq_ignore_ascii_case("off") {
+                        *budget_cell.borrow_mut() = None;
+                        "budget cleared".into()
+                    } else {
+                        match arg.trim_start_matches('$').parse::<f64>() {
+                            Ok(v) if v > 0.0 => {
+                                *budget_cell.borrow_mut() = Some(v);
+                                format!("budget set: ${v:.2} for this session")
+                            }
+                            _ => "usage: /budget 2 | /budget off".into(),
+                        }
+                    };
+                    st.lines.push(tui::ChatLine::Agent(reply));
+                    return;
+                }
                 "/cost" => {
-                    let t = st.status.total_tokens;
-                    let ti = st.status.total_input_tokens;
-                    let to = st.status.total_output_tokens;
-                    let model = st.status.model.clone();
-                    let cost = estimate_cost(&model, t);
-                    st.lines.push(tui::ChatLine::Agent(format!(
-                        "tokens: {t} (in {ti} / out {to})\nestimated cost: ${cost:.4}",
-                    )));
+                    let turns = turns_cell.borrow();
+                    let mut body = String::from(
+                        "| # | model | in | out | cost |\n|---|---|---|---|---|\n",
+                    );
+                    for (i, (m, ti, to, c)) in turns.iter().enumerate() {
+                        body.push_str(&format!(
+                            "| {} | {m} | {ti} | {to} | ${c:.4} |\n",
+                            i + 1
+                        ));
+                    }
+                    let total = st.status.total_tokens;
+                    let spent = st.status.total_cost;
+                    body.push_str(&format!(
+                        "\n**total:** {total} tokens · ${spent:.4}",
+                    ));
+                    if let Some(cap) = *budget_cell.borrow() {
+                        body.push_str(&format!(" / budget ${cap:.2}"));
+                    }
+                    st.lines.push(tui::ChatLine::Agent(body));
                     return;
                 }
                 "/sessions" => {
@@ -605,7 +650,19 @@ fn run_repl(wiring: &compose::Wiring, cli: &Cli) {
             let cfg_dir = config_dir.clone();
             let ctx_for_turn = ctx_store.clone();
             let sid = sess_cell.borrow().clone();
-            let limits = wiring.limits.clone();
+            let mut limits = wiring.limits.clone();
+            if let Some(cap) = *budget_cell.borrow() {
+                let remaining = cap - st.status.total_cost;
+                if remaining <= 0.0 {
+                    st.lines.push(tui::ChatLine::Agent(format!(
+                        "budget ${cap:.2} is spent (${:.4}). Raise it with `/budget <usd>` or clear with `/budget off`.",
+                        st.status.total_cost
+                    )));
+                    st.processing = false;
+                    return;
+                }
+                limits.budget.max_cost_usd = Some(remaining);
+            }
             let history_snapshot = trx.borrow().clone();
             let txc = tx.clone();
             let dtxc = dtx.clone();
@@ -686,6 +743,7 @@ fn run_repl(wiring: &compose::Wiring, cli: &Cli) {
                     }
                 }
             }
+            st.status.budget_usd = *budget_cell.borrow();
             // Surface any outstanding approval request for the user to answer.
             st.approval_prompt = wiring.approval_gate.has_pending();
             // Live-stream deltas into the typewriter buffer.
@@ -716,7 +774,11 @@ fn run_repl(wiring: &compose::Wiring, cli: &Cli) {
                         st.status.total_output_tokens += out_tok;
                         st.status.total_tokens += tok;
                         let m = st.status.model.clone();
-                        st.status.total_cost = estimate_cost(&m, st.status.total_tokens);
+                        let turn_cost = ui::cost_usd(&m, in_tok, out_tok);
+                        st.status.total_cost += turn_cost;
+                        turns_cell
+                            .borrow_mut()
+                            .push((m, in_tok, out_tok, turn_cost));
                         *trx.borrow_mut() = new_hist;
                         // Auto-tick plan items whose key words appeared.
                         let combined: String = trx
@@ -822,6 +884,14 @@ async fn run_turn_owned(
                         None => lines.push(tui::ChatLine::Tool(detail)),
                     }
                 }
+            }
+            if let Some(w) = &res.outcome.budget_warning {
+                lines.push(tui::ChatLine::Tool(format!("⚠ budget: {w}")));
+            }
+            if let Some(reason) = &res.outcome.stopped_by_budget {
+                lines.push(tui::ChatLine::Tool(format!(
+                    "⏹ stopped by budget: {reason} — raise with /budget or continue without"
+                )));
             }
             // Final answer last.
             lines.push(tui::ChatLine::Agent(res.outcome.final_text.clone()));

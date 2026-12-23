@@ -1366,7 +1366,11 @@ impl DesktopApp {
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
                                 let total = self.total_input_tokens + self.total_output_tokens;
-                                let cost = ui::estimate_cost(&self.model, total);
+                                let cost = ui::cost_usd(
+                                    &self.model,
+                                    self.total_input_tokens,
+                                    self.total_output_tokens,
+                                );
                                 let window = ui::context_window(&self.model);
                                 let pct = ((self.last_input_tokens.saturating_mul(100))
                                     / window.max(1))

@@ -286,6 +286,20 @@ Mọi phase đều phải đạt chung:
 - `/cost` chi tiết: theo lượt, theo tool, theo model; context % trên status bar.
 - **Xong khi:** test thuần cho check(usage, pricing, budget); phiên thật vượt
   trần giả (0.01 USD) dừng đúng giữa loop và hỏi.
+- **Trạng thái:** xong phần lõi.
+  - `budget.rs` trong core-domain: `ModelPricing` theo chiều in/out (bảng giá
+    list thật), `usage_cost`, `TokenBudget`, `check_budget` (Warn 80% /
+    Exceeded) — 5 test thuần.
+  - `LoopLimits.budget`; agent_loop check sau mỗi lượt LLM: Exceeded → dừng
+    giữa vòng, `LoopOutcome.stopped_by_budget`; Warn → `budget_warning`.
+    Test: loop dừng trước lượt 2 khi vượt trần.
+  - CLI: `--budget <usd>`; REPL `/budget 2 | off`; mỗi turn truyền phần còn
+    lại (trần − đã tiêu); hết trần thì từ chối gửi và chỉ cách nâng.
+  - `/cost` giờ là bảng markdown theo lượt (model, in, out, $) + tổng + trần.
+  - Cost tính theo giá in/out thật (`ui::cost_usd`) thay blended ước lượng;
+    status panel hiện `$spent / $cap`; desktop dùng cùng hàm.
+  - **Giới hạn:** Copilot adapter đi qua SDK riêng, không báo usage → ngoài
+    vòng budget. Budget áp cho đường AgentLoop (Anthropic/OpenAI/LiteLLM).
 
 ### Phase E — Session replay (điểm hơn Claude Code #2)
 - `SessionRecorder` ghi JSONL event; `harxes replay <id>` mở TUI chế độ xem:

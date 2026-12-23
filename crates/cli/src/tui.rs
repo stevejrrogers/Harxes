@@ -70,6 +70,8 @@ pub struct StatusInfo {
     pub total_output_tokens: u64,
     /// Input tokens of the most recent turn — proxy for current context size.
     pub last_input_tokens: u64,
+    /// Session cost cap (USD), when the user set one with /budget.
+    pub budget_usd: Option<f64>,
     pub tools_used: Vec<String>,
     pub total_cost: f64,
     pub cwd: String,
@@ -154,6 +156,7 @@ impl AppState {
                 total_input_tokens: 0,
                 total_output_tokens: 0,
                 last_input_tokens: 0,
+                budget_usd: None,
                 tools_used: vec![],
                 total_cost: 0.0,
                 cwd: current_dir_label(),
@@ -427,9 +430,13 @@ fn status_panel(frame: &mut Frame, state: &AppState, area: Rect) {
             state.status.total_input_tokens, state.status.total_output_tokens
         )),
     ]));
+    let cost_cell = match state.status.budget_usd {
+        Some(cap) => format!("${:.4} / ${cap:.2}", state.status.total_cost),
+        None => format!("${:.4}", state.status.total_cost),
+    };
     text.push_line(Line::from(vec![
         Span::styled("cost     ", Style::new().fg(Color::Green).bold()),
-        Span::raw(format!("${:.4}", state.status.total_cost)),
+        Span::raw(cost_cell),
     ]));
     let window = context_window(&state.status.model);
     let (pct, bar) = context_gauge(state.status.last_input_tokens, window);
