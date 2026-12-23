@@ -565,10 +565,12 @@ impl CopilotAgent {
         std::fs::create_dir_all(&runtime_dir).map_err(|error| {
             copilot_request_error(format!("could not prepare Copilot runtime: {error}"))
         })?;
-        let runtime = RuntimeConnection::for_default(
-            OwnedRuntimeOptions::new().with_base_directory(runtime_dir),
-        )
-        .map_err(|error| copilot_request_error(format!("could not configure Copilot: {error}")))?;
+        // bundled-cli feature only: the in-process runtime (SDK default) is not
+        // compiled in, so spawn the bundled CLI over stdio.
+        let runtime = RuntimeConnection::for_spawned_stdio(copilot_sdk::SpawnedProcessOptions {
+            owned: OwnedRuntimeOptions::new().with_base_directory(runtime_dir),
+            ..Default::default()
+        });
         options = options.with_runtime(runtime);
 
         let client = Client::start(options)

@@ -2,6 +2,7 @@
 name = "harxes-cli"
 version.workspace = true
 edition.workspace = true
+default-run = "harxes-cli"
 
 [dependencies]
 harxes-core-domain  = { path = "../core-domain" }

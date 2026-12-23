@@ -50,6 +50,10 @@ struct Cli {
     /// Override the LLM base URL for the chosen provider.
     #[arg(long)]
     base_url: Option<String>,
+
+    /// Auto-approve tool permission requests (one-shot mode only; for scripts).
+    #[arg(long)]
+    yes: bool,
 }
 
 fn main() {
@@ -111,9 +115,50 @@ fn make_pid(wiring: &compose::Wiring) -> ProviderId {
     ProviderId::new(&wiring.provider_id).unwrap_or_else(|_| ProviderId::new("anthropic").unwrap())
 }
 
+/// Services the approval gate while a one-shot run is in flight. Without this
+/// the agent blocks forever on its first permission request: in one-shot mode
+/// there is no TUI to resolve it. A TTY gets an interactive y/n prompt; a
+/// non-TTY (pipe, CI) denies unless --yes was passed.
+fn spawn_one_shot_approver(
+    gate: std::sync::Arc<compose::ApprovalGate>,
+    auto_approve: bool,
+) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    use std::io::IsTerminal;
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_flag = done.clone();
+    let interactive = std::io::stdin().is_terminal();
+    std::thread::spawn(move || {
+        while !done_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Some(description) = gate.has_pending() {
+                let allowed = if auto_approve {
+                    true
+                } else if interactive {
+                    eprintln!("{}", ui::C::yellow(&format!("permission: {description}")));
+                    eprint!("allow? [y/N] ");
+                    let mut line = String::new();
+                    let _ = std::io::stdin().read_line(&mut line);
+                    matches!(line.trim(), "y" | "Y" | "yes")
+                } else {
+                    eprintln!(
+                        "{}",
+                        ui::C::yellow(&format!(
+                            "denied (non-interactive; rerun with --yes to allow): {description}"
+                        ))
+                    );
+                    false
+                };
+                gate.resolve(allowed);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    });
+    done
+}
+
 fn run_one_shot(wiring: &compose::Wiring, cli: &Cli, prompt: &str) {
     let pid = make_pid(wiring);
     let model = resolve_model(wiring, cli);
+    let approver_done = spawn_one_shot_approver(wiring.approval_gate.clone(), cli.yes);
     match tokio::runtime::Runtime::new() {
         Ok(rt) => rt.block_on(async {
             match wiring
@@ -146,6 +191,7 @@ fn run_one_shot(wiring: &compose::Wiring, cli: &Cli, prompt: &str) {
             std::process::exit(1);
         }
     }
+    approver_done.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn run_repl(wiring: &compose::Wiring, cli: &Cli) {

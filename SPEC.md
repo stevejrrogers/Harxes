@@ -228,7 +228,20 @@ Mọi phase đều phải đạt chung:
 - Thêm `tool/check_layers` chạy trong CI (GitHub Actions có sẵn `.github/`).
 - **Xong khi:** working tree sạch, commit theo nhóm logic; trên repo thật gõ
   "sửa bug X trong file Y" → agent đọc file, đề xuất edit, duyệt, áp, test xanh.
-- **Trạng thái:** build xanh, 68 test pass; chưa commit.
+- **Trạng thái:** xong phần chính.
+  - Commit 5 nhóm theo tầng; clippy 0 warning; 68 test xanh; `check_layers.sh`
+    + CI GitHub Actions (clippy -D warnings, test, layer check).
+  - Gỡ vi phạm tầng: `infra-llm` không còn phụ thuộc `infra-auth` (dep thừa).
+  - Copilot chạy thật: SDK mặc định đòi in-process runtime không được compile
+    (feature chỉ có `bundled-cli`) → đổi sang `for_spawned_stdio`. E2E trên
+    repo thật: đọc file trả lời đúng; tạo file + verify qua tool loop OK.
+  - One-shot từng treo vĩnh viễn ở `ApprovalGate` (không ai resolve) → thêm
+    approver thread: TTY hỏi y/N, non-TTY từ chối + nhắn, `--yes` cho script.
+    Đã test cả chiều approve (file được tạo) và deny (file không tồn tại).
+  - `default-run = "harxes-cli"` (trước đó `cargo run` hỏng vì 2 binary).
+  - Copilot adapter vẫn ở `cli/copilot.rs`: nó phụ thuộc `ApprovalGate` (hiện
+    ở compose) và copilot_sdk tự quản tool loop — dời về infra khi Phase B
+    chuẩn hoá gate thành port.
 
 ### Phase B — Diff viewer + permission UI trong TUI
 - Unified diff màu, `y/n/a`, chưa duyệt chưa ghi disk (FileEditService).
