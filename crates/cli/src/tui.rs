@@ -57,6 +57,9 @@ pub enum ChatLine {
     User(String),
     Agent(String),
     Tool(String),
+    /// A tool call with its output: collapsed to `summary` by default,
+    /// Ctrl+O reveals `body`.
+    ToolBlock { summary: String, body: Vec<String> },
 }
 
 pub struct StatusInfo {
@@ -127,6 +130,8 @@ pub struct AppState {
     pub approval_choice: Option<char>,
     /// Esc was pressed while a turn was running: the REPL aborts the turn.
     pub cancel_requested: bool,
+    /// Ctrl+O: show tool output bodies instead of collapsed summaries.
+    pub show_tool_detail: bool,
     /// Agent-proposed plan broken into subtasks with checkboxes.
     pub plan: Vec<TaskItem>,
     /// Pane background theme (dark or light).
@@ -163,6 +168,7 @@ impl AppState {
             approval_prompt: None,
             approval_choice: None,
             cancel_requested: false,
+            show_tool_detail: false,
             plan: vec![],
             theme: PaneTheme::dark(),
         }
@@ -235,9 +241,49 @@ fn est_lines(state: &AppState, width: usize) -> usize {
             ChatLine::User(t) => n += 1 + t.len() / w,
             ChatLine::Agent(t) => n += 2 + t.len() / w,
             ChatLine::Tool(_) => n += 1,
+            ChatLine::ToolBlock { body, .. } => n += 1 + body.len().min(TOOL_BODY_MAX),
         }
     }
     n
+}
+
+/// Max body lines shown for an expanded tool block (keeps the tail).
+const TOOL_BODY_MAX: usize = 30;
+
+/// Render one tool call: collapsed summary, or the output tail when expanded.
+fn tool_block_lines(summary: &str, body: &[String], expanded: bool) -> Vec<Line<'static>> {
+    let mut out = vec![];
+    if !expanded {
+        let hint = if body.is_empty() {
+            String::new()
+        } else {
+            format!("  ({} dòng — ctrl+o)", body.len())
+        };
+        out.push(Line::from(vec![
+            Span::styled("  ⏺ ", Style::new().fg(Color::DarkGray)),
+            Span::raw(summary.to_string()),
+            Span::styled(hint, Style::new().fg(Color::DarkGray)),
+        ]));
+        return out;
+    }
+    out.push(Line::from(vec![
+        Span::styled("  ⏺ ", Style::new().fg(Color::DarkGray)),
+        Span::raw(summary.to_string()),
+    ]));
+    let skip = body.len().saturating_sub(TOOL_BODY_MAX);
+    if skip > 0 {
+        out.push(Line::from(vec![Span::styled(
+            format!("      … (cắt {skip} dòng đầu)"),
+            Style::new().fg(Color::DarkGray),
+        )]));
+    }
+    for l in &body[skip..] {
+        out.push(Line::from(vec![
+            Span::styled("      ", Style::new()),
+            Span::styled(l.to_string(), Style::new().fg(Color::Gray)),
+        ]));
+    }
+    out
 }
 
 fn chat_pane(frame: &mut Frame, state: &mut AppState, area: Rect) {
@@ -275,6 +321,11 @@ fn chat_pane(frame: &mut Frame, state: &mut AppState, area: Rect) {
                     Span::styled("  ⏺ ", Style::new().fg(Color::DarkGray)),
                     Span::raw(t.to_string()),
                 ]));
+            }
+            ChatLine::ToolBlock { summary, body } => {
+                for l in tool_block_lines(summary, body, state.show_tool_detail) {
+                    text.push_line(l);
+                }
             }
         }
     }
@@ -529,6 +580,13 @@ pub fn run(
         terminal.draw(|f| draw(f, state))?;
         if event::poll(Duration::from_millis(80))? {
             if let Event::Key(k) = event::read()? {
+                if k.modifiers
+                    .contains(crossterm::event::KeyModifiers::CONTROL)
+                    && k.code == KeyCode::Char('o')
+                {
+                    state.show_tool_detail = !state.show_tool_detail;
+                    continue;
+                }
                 if k.modifiers
                     .contains(crossterm::event::KeyModifiers::CONTROL)
                     && k.code == KeyCode::Char('c')
@@ -868,5 +926,21 @@ mod tests {
         let out = lines.join("\n");
         std::fs::write("/tmp/harxes_tui_frame.txt", out).unwrap();
         assert!(lines.len() > 5);
+    }
+
+    #[test]
+    fn tool_block_collapses_to_summary_with_hint() {
+        let body: Vec<String> = (0..40).map(|i| format!("line {i}")).collect();
+        let collapsed = tool_block_lines("bash: cargo test", &body, false);
+        assert_eq!(collapsed.len(), 1);
+        let text: String = collapsed[0].spans.iter().map(|s| s.content.as_ref()).collect::<String>();
+        assert!(text.contains("bash: cargo test"));
+        assert!(text.contains("40 dòng"));
+
+        let expanded = tool_block_lines("bash: cargo test", &body, true);
+        // summary + "cắt 10 dòng" marker + 30 tail lines
+        assert_eq!(expanded.len(), 32);
+        let tail: String = expanded.last().unwrap().spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(tail.contains("line 39"));
     }
 }

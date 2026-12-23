@@ -791,9 +791,10 @@ async fn run_turn_owned(
                 for tc in &m.tool_calls {
                     let detail = tool_preview(tc.name.as_str(), tc.arguments.as_str());
                     match results.get(&tc.id) {
-                        Some(out) => {
-                            lines.push(tui::ChatLine::Tool(format!("{detail}\n    → {out}")))
-                        }
+                        Some(out) => lines.push(tui::ChatLine::ToolBlock {
+                            summary: detail,
+                            body: out.lines().map(str::to_string).collect(),
+                        }),
                         None => lines.push(tui::ChatLine::Tool(detail)),
                     }
                 }
