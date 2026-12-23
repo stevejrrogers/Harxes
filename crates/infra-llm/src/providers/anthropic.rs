@@ -1,25 +1,88 @@
 use async_trait::async_trait;
-use harxes_core_domain::domain::value_objects::{Message, ProviderId, Role, ToolSpec};
-use harxes_core_domain::ports::{AgentResponse, LlmError, LlmPort};
+use harxes_core_domain::domain::value_objects::{
+    Message, ProviderId, Role, TokenUsage, ToolCall, ToolSpec,
+};
+use harxes_core_domain::ports::{AgentResponse, LlmError, LlmPort, TextDeltaSink};
 use serde::Serialize;
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
 
 #[derive(Serialize)]
 struct ApiMessage {
-    role: String,
-    content: String,
+    role: &'static str,
+    content: Vec<RequestContentBlock>,
 }
 
-impl From<&Message> for ApiMessage {
-    fn from(m: &Message) -> Self {
-        let role = match m.role {
-            Role::System | Role::User | Role::Tool => "user".to_string(),
-            Role::Assistant => "assistant".to_string(),
-        };
-        Self {
-            role,
-            content: m.content.clone(),
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum RequestContentBlock {
+    Text {
+        text: String,
+    },
+    ToolUse {
+        id: String,
+        name: String,
+        input: Value,
+    },
+    ToolResult {
+        tool_use_id: String,
+        content: String,
+    },
+}
+
+fn to_api_message(message: &Message) -> Result<ApiMessage, String> {
+    let (role, mut content) = match message.role {
+        Role::User => (
+            "user",
+            vec![RequestContentBlock::Text {
+                text: message.content.clone(),
+            }],
+        ),
+        Role::Tool => {
+            let block = match &message.tool_call_id {
+                Some(id) => RequestContentBlock::ToolResult {
+                    tool_use_id: id.clone(),
+                    content: message.content.clone(),
+                },
+                None => RequestContentBlock::Text {
+                    text: message.content.clone(),
+                },
+            };
+            ("user", vec![block])
+        }
+        Role::Assistant => ("assistant", Vec::new()),
+        Role::System => return Err("system messages must be sent separately".into()),
+    };
+
+    if message.role == Role::Assistant {
+        if !message.content.is_empty() {
+            content.push(RequestContentBlock::Text {
+                text: message.content.clone(),
+            });
+        }
+        for call in &message.tool_calls {
+            let input = serde_json::from_str(&call.arguments)
+                .map_err(|error| format!("invalid tool arguments for {}: {error}", call.name))?;
+            content.push(RequestContentBlock::ToolUse {
+                id: call.id.clone(),
+                name: call.name.clone(),
+                input,
+            });
         }
     }
+
+    Ok(ApiMessage { role, content })
+}
+
+#[derive(Serialize)]
+struct RequestTool<'a> {
+    name: &'a str,
+    description: &'a str,
+    input_schema: &'a Value,
 }
 
 #[derive(Serialize)]
@@ -29,6 +92,10 @@ struct RequestBody<'a> {
     system: Option<&'a str>,
     messages: Vec<ApiMessage>,
     temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tools: Vec<RequestTool<'a>>,
+    #[serde(skip_serializing_if = "is_false")]
+    stream: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -42,12 +109,130 @@ struct ContentBlock {
     #[serde(rename = "type")]
     kind: String,
     text: Option<String>,
+    id: Option<String>,
+    name: Option<String>,
+    input: Option<Value>,
 }
 
 #[derive(serde::Deserialize)]
 struct Usage {
     input_tokens: u64,
     output_tokens: u64,
+}
+
+#[derive(Default)]
+struct PendingToolCall {
+    id: Option<String>,
+    name: Option<String>,
+    initial_input: Option<Value>,
+    partial_json: String,
+}
+
+fn estimate_tokens(messages: &[Message], tools: &[ToolSpec]) -> u64 {
+    let message_bytes = messages
+        .iter()
+        .map(|message| {
+            message.content.len()
+                + message
+                    .tool_calls
+                    .iter()
+                    .map(|call| call.name.len() + call.arguments.len())
+                    .sum::<usize>()
+        })
+        .sum::<usize>();
+    let tool_bytes = tools
+        .iter()
+        .map(|tool| tool.id.len() + tool.description.len())
+        .sum::<usize>();
+    ((message_bytes + tool_bytes).saturating_add(2) / 3) as u64
+}
+
+fn process_stream_event(
+    data: &str,
+    content: &mut String,
+    tool_calls: &mut BTreeMap<usize, PendingToolCall>,
+    input_tokens: &mut Option<u64>,
+    output_tokens: &mut Option<u64>,
+    on_delta: &TextDeltaSink,
+) -> Result<(), LlmError> {
+    let value: Value = serde_json::from_str(data)
+        .map_err(|error| LlmError::Request(format!("invalid Anthropic stream event: {error}")))?;
+    match value.get("type").and_then(Value::as_str) {
+        Some("message_start") => {
+            *input_tokens = value
+                .get("message")
+                .and_then(|message| message.get("usage"))
+                .and_then(|usage| usage.get("input_tokens"))
+                .and_then(Value::as_u64);
+        }
+        Some("content_block_start") => {
+            if let (Some(index), Some(block)) = (
+                value
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .and_then(|index| usize::try_from(index).ok()),
+                value.get("content_block"),
+            ) {
+                if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                    let pending = tool_calls.entry(index).or_default();
+                    pending.id = block.get("id").and_then(Value::as_str).map(str::to_string);
+                    pending.name = block
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    pending.initial_input = block.get("input").cloned();
+                }
+            }
+        }
+        Some("content_block_delta") => {
+            let index = value
+                .get("index")
+                .and_then(Value::as_u64)
+                .and_then(|index| usize::try_from(index).ok());
+            if let Some(delta) = value.get("delta") {
+                match delta.get("type").and_then(Value::as_str) {
+                    Some("text_delta") => {
+                        if let Some(text) = delta.get("text").and_then(Value::as_str) {
+                            content.push_str(text);
+                            on_delta(text.to_string());
+                        }
+                    }
+                    Some("input_json_delta") => {
+                        if let Some(index) = index {
+                            if let Some(partial_json) =
+                                delta.get("partial_json").and_then(Value::as_str)
+                            {
+                                tool_calls
+                                    .entry(index)
+                                    .or_default()
+                                    .partial_json
+                                    .push_str(partial_json);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some("message_delta") => {
+            *output_tokens = value
+                .get("usage")
+                .and_then(|usage| usage.get("output_tokens"))
+                .and_then(Value::as_u64);
+        }
+        Some("error") => {
+            let message = value
+                .get("error")
+                .and_then(|error| error.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown streaming error");
+            return Err(LlmError::Request(format!(
+                "Anthropic stream error: {message}"
+            )));
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 const DEFAULT_MAX_TOKENS: u32 = 4096;
@@ -82,18 +267,20 @@ impl LlmPort for AnthropicClient {
         provider: &ProviderId,
         model_id: &str,
         messages: &[Message],
-        _tools: &[ToolSpec],
+        tools: &[ToolSpec],
         temperature: Option<f64>,
     ) -> Result<AgentResponse, LlmError> {
         let system = messages
             .iter()
             .find(|m| m.role == Role::System)
             .map(|m| m.content.as_str());
-        let api_messages: Vec<_> = messages
+        let api_messages: Result<Vec<_>, _> = messages
             .iter()
             .filter(|m| m.role != Role::System)
-            .map(ApiMessage::from)
+            .map(to_api_message)
             .collect();
+        let api_messages = api_messages
+            .map_err(|error| LlmError::Request(format!("invalid message history: {error}")))?;
 
         let body = RequestBody {
             model: model_id,
@@ -101,6 +288,15 @@ impl LlmPort for AnthropicClient {
             system,
             messages: api_messages,
             temperature,
+            tools: tools
+                .iter()
+                .map(|tool| RequestTool {
+                    name: &tool.id,
+                    description: &tool.description,
+                    input_schema: &tool.parameters,
+                })
+                .collect(),
+            stream: false,
         };
 
         let resp = self
@@ -140,20 +336,220 @@ impl LlmPort for AnthropicClient {
             Err(e) => return Err(LlmError::Request(format!("decode error: {e}"))),
         };
 
-        let text = rb
-            .content
-            .into_iter()
-            .filter(|c| c.kind == "text")
-            .filter_map(|c| c.text)
-            .collect::<Vec<_>>()
-            .join("\n");
+        let mut text = Vec::new();
+        let mut tool_calls = Vec::new();
+        for block in rb.content {
+            match block.kind.as_str() {
+                "text" => {
+                    if let Some(value) = block.text {
+                        text.push(value);
+                    }
+                }
+                "tool_use" => {
+                    let (Some(id), Some(name), Some(input)) = (block.id, block.name, block.input)
+                    else {
+                        return Err(LlmError::Request(
+                            "Anthropic returned an incomplete tool call.".into(),
+                        ));
+                    };
+                    tool_calls.push(ToolCall {
+                        id,
+                        name,
+                        arguments: input.to_string(),
+                    });
+                }
+                _ => {}
+            }
+        }
 
-        Ok(AgentResponse::text(
-            text,
-            harxes_core_domain::domain::value_objects::TokenUsage::new(
-                rb.usage.input_tokens,
-                rb.usage.output_tokens,
-            ),
-        ))
+        Ok(AgentResponse {
+            content: text.join("\n"),
+            usage: TokenUsage::new(rb.usage.input_tokens, rb.usage.output_tokens),
+            tool_calls,
+        })
+    }
+
+    async fn generate_stream(
+        &self,
+        provider: &ProviderId,
+        model_id: &str,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        temperature: Option<f64>,
+        on_delta: TextDeltaSink,
+    ) -> Result<AgentResponse, LlmError> {
+        let system = messages
+            .iter()
+            .find(|message| message.role == Role::System)
+            .map(|message| message.content.as_str());
+        let api_messages: Result<Vec<_>, _> = messages
+            .iter()
+            .filter(|message| message.role != Role::System)
+            .map(to_api_message)
+            .collect();
+        let body = RequestBody {
+            model: model_id,
+            max_tokens: DEFAULT_MAX_TOKENS,
+            system,
+            messages: api_messages
+                .map_err(|error| LlmError::Request(format!("invalid message history: {error}")))?,
+            temperature,
+            tools: tools
+                .iter()
+                .map(|tool| RequestTool {
+                    name: &tool.id,
+                    description: &tool.description,
+                    input_schema: &tool.parameters,
+                })
+                .collect(),
+            stream: true,
+        };
+        let response = self
+            .http
+            .post(self.url())
+            .header("x-api-key", &self.api_key)
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .header("accept", "text/event-stream")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|error| LlmError::Request(format!("transport error: {error}")))?;
+
+        if response.status().is_server_error()
+            || response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+        {
+            return Err(LlmError::RateLimited { retry_after: None });
+        }
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED
+            || response.status() == reqwest::StatusCode::FORBIDDEN
+        {
+            return Err(LlmError::Auth {
+                provider: provider.clone(),
+            });
+        }
+        if !response.status().is_success() {
+            return Err(LlmError::Request(format!("HTTP {}", response.status())));
+        }
+
+        let mut content = String::new();
+        let mut pending_tools = BTreeMap::new();
+        let mut input_tokens = None;
+        let mut output_tokens = None;
+        crate::sse::read_data_events(response, |data| {
+            process_stream_event(
+                data,
+                &mut content,
+                &mut pending_tools,
+                &mut input_tokens,
+                &mut output_tokens,
+                &on_delta,
+            )
+        })
+        .await?;
+
+        let tool_calls = pending_tools
+            .into_values()
+            .map(|pending| {
+                let (Some(id), Some(name)) = (pending.id, pending.name) else {
+                    return Err(LlmError::Request(
+                        "Anthropic stream returned an incomplete tool call.".into(),
+                    ));
+                };
+                let arguments = if pending.partial_json.is_empty() {
+                    pending
+                        .initial_input
+                        .unwrap_or_else(|| serde_json::json!({}))
+                        .to_string()
+                } else {
+                    pending.partial_json
+                };
+                Ok(ToolCall {
+                    id,
+                    name,
+                    arguments,
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let input_tokens = input_tokens.unwrap_or_else(|| estimate_tokens(messages, tools));
+        let output_tokens = output_tokens.unwrap_or_else(|| {
+            let tool_bytes = tool_calls
+                .iter()
+                .map(|call| call.name.len() + call.arguments.len())
+                .sum::<usize>();
+            ((content.len() + tool_bytes).div_ceil(3)) as u64
+        });
+
+        Ok(AgentResponse {
+            content,
+            usage: TokenUsage::new(input_tokens, output_tokens),
+            tool_calls,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn serializes_assistant_tool_calls_and_results() {
+        let assistant = Message::assistant_with_tools(vec![ToolCall {
+            id: "call-1".into(),
+            name: "Edit".into(),
+            arguments: json!({"path":"src/lib.rs"}).to_string(),
+        }]);
+        let result = Message::tool_result("call-1", "approved");
+
+        let assistant_json = serde_json::to_value(to_api_message(&assistant).unwrap()).unwrap();
+        let result_json = serde_json::to_value(to_api_message(&result).unwrap()).unwrap();
+
+        assert_eq!(assistant_json["role"], "assistant");
+        assert_eq!(assistant_json["content"][0]["type"], "tool_use");
+        assert_eq!(assistant_json["content"][0]["input"]["path"], "src/lib.rs");
+        assert_eq!(result_json["role"], "user");
+        assert_eq!(result_json["content"][0]["type"], "tool_result");
+        assert_eq!(result_json["content"][0]["tool_use_id"], "call-1");
+    }
+
+    #[test]
+    fn assembles_streamed_text_tool_input_and_usage() {
+        let mut content = String::new();
+        let mut tool_calls = BTreeMap::new();
+        let mut input_tokens = None;
+        let mut output_tokens = None;
+        let deltas = Arc::new(Mutex::new(Vec::new()));
+        let captured = deltas.clone();
+        let on_delta: TextDeltaSink = Arc::new(move |text| captured.lock().unwrap().push(text));
+
+        for event in [
+            json!({"type":"message_start","message":{"usage":{"input_tokens":11}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tool-1","name":"workspace_read","input":{}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"src/lib.rs\"}"}}),
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Reading file"}}),
+            json!({"type":"message_delta","usage":{"output_tokens":5}}),
+        ] {
+            process_stream_event(
+                &event.to_string(),
+                &mut content,
+                &mut tool_calls,
+                &mut input_tokens,
+                &mut output_tokens,
+                &on_delta,
+            )
+            .unwrap();
+        }
+
+        let call = tool_calls.get(&0).unwrap();
+        assert_eq!(content, "Reading file");
+        assert_eq!(call.id.as_deref(), Some("tool-1"));
+        assert_eq!(call.name.as_deref(), Some("workspace_read"));
+        assert_eq!(call.partial_json, r#"{"path":"src/lib.rs"}"#);
+        assert_eq!(input_tokens, Some(11));
+        assert_eq!(output_tokens, Some(5));
+        assert_eq!(*deltas.lock().unwrap(), ["Reading file"]);
     }
 }

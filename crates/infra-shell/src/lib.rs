@@ -1,5 +1,5 @@
 //! Driven-port adapter (hexagonal infrastructure ring): executes shell
-//! commands on the host OS via `/bin/sh -c`, with a configurable timeout.
+//! commands on the host OS with a configurable timeout.
 
 use std::process::Stdio;
 use std::time::Duration;
@@ -7,7 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use harxes_core_domain::ports::{CommandOutput, ShellError, ShellExitStatus, ShellPort};
 
-/// Adapter that spawns `/bin/sh -c <cmd>` subprocesses with a timeout.
+/// Adapter that spawns the host OS command shell with a timeout.
 pub struct TokioCommandShell {
     default_timeout: Duration,
 }
@@ -32,13 +32,25 @@ async fn run_shell(
     working_dir: &str,
     cmd: &str,
 ) -> Result<CommandOutput, ShellError> {
-    let child = tokio::process::Command::new("/bin/sh")
-        .arg("-c")
+    #[cfg(windows)]
+    let mut command = {
+        let mut command = tokio::process::Command::new("cmd.exe");
+        command.arg("/C");
+        command
+    };
+    #[cfg(not(windows))]
+    let mut command = {
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command.arg("-c");
+        command
+    };
+    let child = command
         .arg(cmd)
         .current_dir(working_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .map_err(|e| ShellError::Spawn(e.to_string()))?;
 

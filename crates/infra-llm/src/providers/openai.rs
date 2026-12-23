@@ -5,8 +5,14 @@ use async_trait::async_trait;
 use harxes_core_domain::domain::value_objects::{
     Message, ProviderId, Role, TokenUsage, ToolCall, ToolSpec,
 };
-use harxes_core_domain::ports::{AgentResponse, LlmError, LlmPort};
+use harxes_core_domain::ports::{AgentResponse, LlmError, LlmPort, TextDeltaSink};
 use serde::Serialize;
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+fn is_false(value: &bool) -> bool {
+    !value
+}
 
 #[derive(Serialize)]
 struct FunctionDef<'a> {
@@ -104,14 +110,17 @@ fn to_api_message(m: &Message) -> ApiMessage<'_> {
 }
 
 fn build_tools(tools: &[ToolSpec]) -> Vec<ToolDef<'_>> {
-    tools.iter().map(|t|ToolDef{
-          kind :"function",
-           function :FunctionDef{
-                name :&t.id ,
-                 description :&t.description ,
-                  parameters :serde_json::json!({"type":"object","properties":{},"additionalProperties":true}),
+    tools
+        .iter()
+        .map(|t| ToolDef {
+            kind: "function",
+            function: FunctionDef {
+                name: &t.id,
+                description: &t.description,
+                parameters: t.parameters.clone(),
             },
-      }).collect()
+        })
+        .collect()
 }
 
 #[derive(Serialize)]
@@ -122,6 +131,104 @@ struct RequestBody<'a> {
     temperature: Option<f64>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tools: Vec<ToolDef<'a>>,
+    #[serde(skip_serializing_if = "is_false")]
+    stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<StreamOptions>,
+}
+
+#[derive(Serialize)]
+struct StreamOptions {
+    include_usage: bool,
+}
+
+#[derive(Default)]
+struct PendingToolCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+fn estimate_tokens(messages: &[Message], tools: &[ToolSpec]) -> u64 {
+    let message_bytes = messages
+        .iter()
+        .map(|message| {
+            message.content.len()
+                + message
+                    .tool_calls
+                    .iter()
+                    .map(|call| call.name.len() + call.arguments.len())
+                    .sum::<usize>()
+        })
+        .sum::<usize>();
+    let tool_bytes = tools
+        .iter()
+        .map(|tool| tool.id.len() + tool.description.len())
+        .sum::<usize>();
+    ((message_bytes + tool_bytes).saturating_add(2) / 3) as u64
+}
+
+fn process_stream_event(
+    data: &str,
+    content: &mut String,
+    tool_calls: &mut BTreeMap<usize, PendingToolCall>,
+    usage: &mut Option<(u64, u64)>,
+    on_delta: &TextDeltaSink,
+) -> Result<(), LlmError> {
+    if data == "[DONE]" {
+        return Ok(());
+    }
+    let value: Value = serde_json::from_str(data)
+        .map_err(|error| LlmError::Request(format!("invalid OpenAI stream event: {error}")))?;
+
+    if let Some(tokens) = value.get("usage") {
+        let input = tokens
+            .get("prompt_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let output = tokens
+            .get("completion_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        *usage = Some((input, output));
+    }
+
+    let Some(choice) = value
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+    else {
+        return Ok(());
+    };
+    let Some(delta) = choice.get("delta") else {
+        return Ok(());
+    };
+    if let Some(text) = delta.get("content").and_then(Value::as_str) {
+        content.push_str(text);
+        on_delta(text.to_string());
+    }
+    if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+        for (position, call) in calls.iter().enumerate() {
+            let index = call
+                .get("index")
+                .and_then(Value::as_u64)
+                .and_then(|index| usize::try_from(index).ok())
+                .unwrap_or(position);
+            let pending = tool_calls.entry(index).or_default();
+            if let Some(id) = call.get("id").and_then(Value::as_str) {
+                pending.id.push_str(id);
+            }
+            if let Some(function) = call.get("function") {
+                if let Some(name) = function.get("name").and_then(Value::as_str) {
+                    pending.name.push_str(name);
+                }
+                if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
+                    pending.arguments.push_str(arguments);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(serde::Deserialize)]
@@ -196,6 +303,8 @@ impl LlmPort for OpenAiClient {
             messages: api_messages,
             temperature,
             tools: build_tools(tools),
+            stream: false,
+            stream_options: None,
         };
         let resp = match self
             .http
@@ -249,5 +358,160 @@ impl LlmPort for OpenAiClient {
             }
             None => Ok(AgentResponse::text(String::new(), TokenUsage::default())),
         }
+    }
+
+    async fn generate_stream(
+        &self,
+        provider: &ProviderId,
+        model_id: &str,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        temperature: Option<f64>,
+        on_delta: TextDeltaSink,
+    ) -> Result<AgentResponse, LlmError> {
+        let body = RequestBody {
+            model: model_id,
+            messages: messages.iter().map(to_api_message).collect(),
+            temperature,
+            tools: build_tools(tools),
+            stream: true,
+            stream_options: Some(StreamOptions {
+                include_usage: true,
+            }),
+        };
+        let response = self
+            .http
+            .post(self.url())
+            .bearer_auth(&self.api_key)
+            .header("accept", "text/event-stream")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|error| LlmError::Request(format!("transport error: {error}")))?;
+
+        if response.status().is_server_error()
+            || response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+        {
+            return Err(LlmError::RateLimited { retry_after: None });
+        }
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED
+            || response.status() == reqwest::StatusCode::FORBIDDEN
+        {
+            return Err(LlmError::Auth {
+                provider: provider.clone(),
+            });
+        }
+        if !response.status().is_success() {
+            return Err(LlmError::Request(format!("HTTP {}", response.status())));
+        }
+
+        let mut content = String::new();
+        let mut pending_tools = BTreeMap::new();
+        let mut reported_usage = None;
+        crate::sse::read_data_events(response, |data| {
+            process_stream_event(
+                data,
+                &mut content,
+                &mut pending_tools,
+                &mut reported_usage,
+                &on_delta,
+            )
+        })
+        .await?;
+
+        let tool_calls = pending_tools
+            .into_values()
+            .map(|pending| {
+                if pending.id.is_empty() || pending.name.is_empty() {
+                    return Err(LlmError::Request(
+                        "OpenAI stream returned an incomplete tool call.".into(),
+                    ));
+                }
+                Ok(ToolCall {
+                    id: pending.id,
+                    name: pending.name,
+                    arguments: if pending.arguments.is_empty() {
+                        "{}".into()
+                    } else {
+                        pending.arguments
+                    },
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let (input_tokens, output_tokens) = reported_usage.unwrap_or_else(|| {
+            let output_bytes = content.len()
+                + tool_calls
+                    .iter()
+                    .map(|call| call.name.len() + call.arguments.len())
+                    .sum::<usize>();
+            (
+                estimate_tokens(messages, tools),
+                (output_bytes.div_ceil(3)) as u64,
+            )
+        });
+
+        Ok(AgentResponse {
+            content,
+            usage: TokenUsage::new(input_tokens, output_tokens),
+            tool_calls,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn assembles_streamed_text_tool_calls_and_reported_usage() {
+        let mut content = String::new();
+        let mut tool_calls = BTreeMap::new();
+        let mut usage = None;
+        let deltas = Arc::new(Mutex::new(Vec::new()));
+        let captured = deltas.clone();
+        let on_delta: TextDeltaSink = Arc::new(move |text| captured.lock().unwrap().push(text));
+
+        process_stream_event(
+            &json!({"choices":[{"delta":{"content":"Hello "}}]}).to_string(),
+            &mut content,
+            &mut tool_calls,
+            &mut usage,
+            &on_delta,
+        )
+        .unwrap();
+        process_stream_event(
+            &json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_","function":{"name":"workspace_","arguments":"{\"path\":"}}]}}]}).to_string(),
+            &mut content,
+            &mut tool_calls,
+            &mut usage,
+            &on_delta,
+        )
+        .unwrap();
+        process_stream_event(
+            &json!({"choices":[{"delta":{"content":"world","tool_calls":[{"index":0,"id":"1","function":{"name":"read","arguments":"\"src/lib.rs\"}"}}]}}]}).to_string(),
+            &mut content,
+            &mut tool_calls,
+            &mut usage,
+            &on_delta,
+        )
+        .unwrap();
+        process_stream_event(
+            &json!({"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3}}).to_string(),
+            &mut content,
+            &mut tool_calls,
+            &mut usage,
+            &on_delta,
+        )
+        .unwrap();
+
+        let call = tool_calls.get(&0).unwrap();
+        assert_eq!(content, "Hello world");
+        assert_eq!(call.id, "call_1");
+        assert_eq!(call.name, "workspace_read");
+        assert_eq!(call.arguments, r#"{"path":"src/lib.rs"}"#);
+        assert_eq!(usage, Some((7, 3)));
+        assert_eq!(*deltas.lock().unwrap(), ["Hello ", "world"]);
     }
 }

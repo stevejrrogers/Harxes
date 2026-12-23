@@ -5,3 +5,4 @@ edition.workspace = true
 
 [dependencies]
 harxes-core-domain = { path = "../core-domain" }
+keyring = { version = "3.6.3", default-features = false, features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
