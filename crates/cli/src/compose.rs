@@ -262,13 +262,27 @@ pub fn assemble_with_workspace(
     };
     let approval_gate = Arc::new(ApprovalGate::default());
     let decider = Arc::new(GateDecider::new(approval_gate.clone()));
+    let config = JsonConfigStore::new(default_config_dir()).load();
+    let mut agent_loop = AgentLoop::new(llm, shell, fsys)
+        .with_working_directory(workspace.unwrap_or_else(|| std::path::Path::new(".")))
+        .with_tools_enabled(tools_enabled)
+        .with_bash_approval(require_bash_approval)
+        .with_write_approval(tools_enabled)
+        .with_tool_hooks(config.pre_tool_hook.clone(), config.post_tool_hook.clone());
+    // MCP servers: ~/.harxes/mcp.json (and a project-local .harxes/mcp.json wins).
+    let mcp_path = std::path::Path::new(".harxes").join("mcp.json");
+    let global_mcp = std::path::Path::new(&default_config_dir()).join("mcp.json");
+    let mcp_cfg = harxes_infra_mcp::load_config(&mcp_path)
+        .or_else(|| harxes_infra_mcp::load_config(&global_mcp));
+    if let Some(cfg) = mcp_cfg {
+        if !cfg.servers.is_empty() {
+            let backend = harxes_infra_mcp::McpBackend::connect(cfg);
+            agent_loop = agent_loop.with_tool_backend(Arc::new(backend));
+        }
+    }
     let agent: Arc<dyn AgentPort> = Arc::new(
         AgentLoop::with_session(
-            AgentLoop::new(llm, shell, fsys)
-                .with_working_directory(workspace.unwrap_or_else(|| std::path::Path::new(".")))
-                .with_tools_enabled(tools_enabled)
-                .with_bash_approval(require_bash_approval)
-                .with_write_approval(tools_enabled),
+            agent_loop,
             Arc::new(JsonSessionStore::new(default_config_dir())) as Arc<dyn SessionStorePort>,
             pid.clone(),
         )

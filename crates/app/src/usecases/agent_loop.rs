@@ -57,6 +57,9 @@ pub struct AgentLoop {
     tools_enabled: bool,
     require_bash_approval: bool,
     require_write_approval: bool,
+    backend: Option<Arc<dyn harxes_core_domain::ports::ToolBackendPort>>,
+    pre_tool_hook: Option<String>,
+    post_tool_hook: Option<String>,
 }
 
 impl AgentLoop {
@@ -77,6 +80,9 @@ impl AgentLoop {
             tools_enabled: true,
             require_bash_approval: false,
             require_write_approval: false,
+            backend: None,
+            pre_tool_hook: None,
+            post_tool_hook: None,
         }
     }
 
@@ -134,8 +140,53 @@ impl AgentLoop {
         self
     }
 
-    fn tool_specs() -> Vec<harxes_core_domain::domain::value_objects::ToolSpec> {
-        harxes_core_domain::domain::services::tool_protocol::all_tool_specs()
+    /// Attach an external tool backend (e.g. MCP servers).
+    pub fn with_tool_backend(
+        mut self,
+        backend: Arc<dyn harxes_core_domain::ports::ToolBackendPort>,
+    ) -> Self {
+        self.backend = Some(backend);
+        self
+    }
+
+    /// Shell hooks around every tool call: `pre` blocks the call on non-zero
+    /// exit; `post` is informational.
+    pub fn with_tool_hooks(mut self, pre: Option<String>, post: Option<String>) -> Self {
+        self.pre_tool_hook = pre;
+        self.post_tool_hook = post;
+        self
+    }
+
+    fn tool_specs(&self) -> Vec<harxes_core_domain::domain::value_objects::ToolSpec> {
+        let mut specs = harxes_core_domain::domain::services::tool_protocol::all_tool_specs();
+        if let Some(backend) = &self.backend {
+            specs.extend(backend.tool_specs());
+        }
+        specs
+    }
+
+    /// Run a hook command via the shell with tool metadata in the env. Returns
+    /// Err(output) when the hook exits non-zero.
+    async fn run_hook(&self, hook: &str, tool: &str, args: &str) -> Result<(), String> {
+        use harxes_core_domain::ports::ShellExitStatus;
+        // Env is passed inline so ShellPort needs no new API.
+        let quoted_tool = tool.replace('\'', "'\\''");
+        let quoted_args = args.replace('\'', "'\\''");
+        let cmd = format!(
+            "HARXES_TOOL='{quoted_tool}' HARXES_TOOL_ARGS='{quoted_args}' {hook}"
+        );
+        let working_directory = self.working_directory.display().to_string();
+        match self.shell.run_command(&working_directory, &cmd).await {
+            Ok(out) => match out.exit_status {
+                ShellExitStatus::Success => Ok(()),
+                _ => Err(if out.stderr.trim().is_empty() {
+                    out.stdout.trim().to_string()
+                } else {
+                    out.stderr.trim().to_string()
+                }),
+            },
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     async fn execute_call(&self, call: &ToolCall) -> String {
@@ -145,6 +196,29 @@ impl AgentLoop {
                 call.name.as_str(),
                 &Self::preview(call.arguments.as_str(), 80),
             );
+        }
+        if let Some(hook) = &self.pre_tool_hook {
+            if let Err(output) = self.run_hook(hook, call.name.as_str(), call.arguments.as_str()).await {
+                let blocked = format!("blocked by pre-tool hook: {output}");
+                if let Some(obs) = &self.observer {
+                    obs.on_tool_result(call.name.as_str(), &Self::preview(&blocked, 100));
+                }
+                return blocked;
+            }
+        }
+        if let Some(backend) = &self.backend {
+            if backend.owns(call.name.as_str()) {
+                let result = backend
+                    .call_tool(call.name.as_str(), call.arguments.as_str())
+                    .await;
+                if let Some(hook) = &self.post_tool_hook {
+                    let _ = self.run_hook(hook, call.name.as_str(), call.arguments.as_str()).await;
+                }
+                if let Some(obs) = &self.observer {
+                    obs.on_tool_result(call.name.as_str(), &Self::preview(result.as_str(), 100));
+                }
+                return result;
+            }
         }
         let result = match ToolId::parse(call.name.as_str()) {
             Some(tool) => match parse_args(tool, &call.arguments) {
@@ -167,6 +241,11 @@ impl AgentLoop {
             },
             None => format!("unknown tool '{}'", call.name),
         };
+        if let Some(hook) = &self.post_tool_hook {
+            let _ = self
+                .run_hook(hook, call.name.as_str(), call.arguments.as_str())
+                .await;
+        }
         if let Some(obs) = &self.observer {
             obs.on_tool_result(call.name.as_str(), &Self::preview(result.as_str(), 100));
         }
@@ -360,7 +439,7 @@ impl AgentLoop {
         on_delta: Option<TextDeltaSink>,
     ) -> Result<(LoopOutcome, Vec<Message>), LlmError> {
         let tools = if self.tools_enabled {
-            Self::tool_specs()
+            self.tool_specs()
         } else {
             Vec::new()
         };
@@ -689,6 +768,63 @@ mod tests {
             .unwrap();
         assert_eq!(out.iterations, 2);
         assert_eq!(out.final_text, "all done");
+    }
+
+    #[tokio::test]
+    async fn pre_tool_hook_blocks_the_tool() {
+        struct HookShell;
+        #[async_trait::async_trait]
+        impl harxes_core_domain::ports::ShellPort for HookShell {
+            async fn run_command(
+                &self,
+                _wd: &str,
+                cmd: &str,
+            ) -> Result<CommandOutput, harxes_core_domain::ports::ShellError> {
+                if cmd.contains("block-tools") {
+                    return Ok(CommandOutput {
+                        stdout: String::new(),
+                        stderr: "nope".into(),
+                        exit_status: ShellExitStatus::Failure(1),
+                    });
+                }
+                Ok(CommandOutput {
+                    stdout: format!("out:{cmd}"),
+                    stderr: String::new(),
+                    exit_status: ShellExitStatus::Success,
+                })
+            }
+        }
+        let bash = ToolCall {
+            id: "c1".into(),
+            name: "Bash".into(),
+            arguments: "echo hi".into(),
+        };
+        let script = vec![
+            AgentResponse {
+                content: String::new(),
+                usage: Default::default(),
+                tool_calls: vec![bash],
+            },
+            AgentResponse::text("done", Default::default()),
+        ];
+        let a = AgentLoop::new(
+            Arc::new(FakeLlmScript(Mutex::new(script))),
+            Arc::new(HookShell),
+            Arc::new(FakeFs),
+        )
+        .with_tool_hooks(Some("block-tools".into()), None);
+        let pid = ProviderId::new("x").unwrap();
+        use crate::ports::AgentPort;
+        let res = AgentPort::continue_chat(&a, &pid, "m", &[], "go", &LoopLimits::default())
+            .await
+            .unwrap();
+        let tool_msg = res
+            .transcript
+            .iter()
+            .find(|m| m.role == Role::Tool)
+            .expect("tool result present");
+        assert!(tool_msg.content.contains("blocked by pre-tool hook"));
+        assert!(tool_msg.content.contains("nope"));
     }
 
     #[tokio::test]

@@ -12,6 +12,7 @@ harxes-infra-llm    = { path = "../infra-llm" }
 harxes-infra-session= { path = "../infra-session" }
 harxes-infra-auth   = { path = "../infra-auth" }
 harxes-infra-fs     = { path = "../infra-fs" }
+harxes-infra-mcp    = { path = "../infra-mcp" }
 eframe = { version = "0.33.0", default-features = false, features = ["default_fonts", "glow"] }
 rfd = "0.15"
 async-trait = { workspace = true }

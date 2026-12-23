@@ -7,6 +7,7 @@ mod permission_decider;
 mod secrets_vault;
 mod session;
 mod shell;
+mod tool_backend;
 mod tool_observer;
 
 // Re-exports form the hexagonal "driven interface" surface that infrastructure
@@ -18,4 +19,5 @@ pub use permission_decider::PermissionDecider;
 pub use secrets_vault::{keys, SecretsVaultPort};
 pub use session::{SessionRecord, SessionStoreError, SessionStorePort};
 pub use shell::{CommandOutput, ShellError, ShellExitStatus, ShellPort};
+pub use tool_backend::ToolBackendPort;
 pub use tool_observer::ToolObserver;

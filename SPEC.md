@@ -358,6 +358,22 @@ Mọi phase đều phải đạt chung:
 - Hook shell: trước/sau tool, exit ≠ 0 chặn tool (như Claude Code hooks).
 - **Xong khi:** nối một MCP server thật (filesystem server chuẩn) và agent
   dùng tool của nó; hook chặn được `rm` trong demo.
+- **Trạng thái:** xong phần lõi.
+  - Port mới `ToolBackendPort` (specs/owns/call); AgentLoop merge specs và
+    dispatch tên `mcp__<server>__<tool>` sang backend.
+  - Crate `infra-mcp`: JSON-RPC 2.0 newline-delimited qua stdio (blocking
+    std::process — tool call thưa, không cần reactor), handshake initialize →
+    notifications/initialized → tools/list, tools/call parse content text +
+    isError. Config `.harxes/mcp.json` (project) hoặc `~/.harxes/mcp.json`
+    (global): `{"servers":{"fs":{"command":"npx","args":[...]}}}`. Server
+    hỏng thì skip kèm cảnh báo, không chặn app.
+  - Hooks: `pre_tool_hook`/`post_tool_hook` trong config; pre exit ≠ 0 chặn
+    tool, stderr thành tool result (`blocked by pre-tool hook: ...`); chạy
+    qua ShellPort với HARXES_TOOL/HARXES_TOOL_ARGS inline env.
+  - Test: handshake + tools/list + tools/call với MCP server Python giả lập
+    trong test; hook chặn Bash ở app layer; name round-trip; config parse.
+  - MCP/hook chỉ áp cho đường AgentLoop (như budget) — Copilot SDK tự quản
+    tool riêng.
 
 ### Phase I — Đánh giá đối đầu
 - Checklist 20 tác vụ thật (sửa bug, thêm feature, refactor, giải thích code)

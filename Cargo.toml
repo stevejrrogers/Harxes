@@ -9,6 +9,7 @@ members = [
     "crates/infra-session",
     "crates/infra-auth",
     "crates/infra-fs",
+    "crates/infra-mcp",
 ]
 
 [workspace.package]

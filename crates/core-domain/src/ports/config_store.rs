@@ -23,6 +23,13 @@ pub struct HarxesConfig {
     /// Shell command words the user chose to always allow without asking.
     #[serde(default)]
     pub allowed_commands: Vec<String>,
+    /// Shell command run before every tool call; a non-zero exit blocks the
+    /// tool. Gets HARXES_TOOL and HARXES_TOOL_ARGS in its environment.
+    #[serde(default)]
+    pub pre_tool_hook: Option<String>,
+    /// Shell command run after every tool call (informational; exit ignored).
+    #[serde(default)]
+    pub post_tool_hook: Option<String>,
 }
 
 /// Driven port (hexagonal): persistence of user preferences (which provider is
