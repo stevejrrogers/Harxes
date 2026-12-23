@@ -28,12 +28,20 @@ pub const OPENAI: ProviderDescriptor = ProviderDescriptor {
     api_key_env_var: "OPENAI_API_KEY",
 };
 
+pub const COPILOT: ProviderDescriptor = ProviderDescriptor {
+    id: "copilot",
+    display_name: "GitHub Copilot",
+    base_url: "",
+    default_model: "auto",
+    api_key_env_var: "HARXES_GITHUB_COPILOT_TOKEN",
+};
+
 /// Registry / simple factory over known providers.
 pub struct ProviderRegistry;
 
 impl ProviderRegistry {
     pub fn all() -> Vec<ProviderDescriptor> {
-        vec![ANTHROPIC.clone(), OPENAI.clone()]
+        vec![ANTHROPIC.clone(), OPENAI.clone(), COPILOT.clone()]
     }
 
     pub fn find(id: &str) -> Option<ProviderDescriptor> {

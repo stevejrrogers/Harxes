@@ -5,7 +5,7 @@
 use async_trait::async_trait;
 
 use harxes_core_domain::domain::value_objects::{Message, ProviderId};
-use harxes_core_domain::ports::LlmError;
+use harxes_core_domain::ports::{LlmError, TextDeltaSink};
 
 use crate::usecases::{agent_loop::LoopLimits, agent_loop::LoopOutcome};
 
@@ -39,4 +39,22 @@ pub trait AgentPort: Send + Sync {
         user_prompt: &str,
         limits: &LoopLimits,
     ) -> Result<ConversationResult, LlmError>;
+
+    async fn continue_chat_stream(
+        &self,
+        provider_id: &ProviderId,
+        model_id: &str,
+        history: &[Message],
+        user_prompt: &str,
+        limits: &LoopLimits,
+        on_delta: TextDeltaSink,
+    ) -> Result<ConversationResult, LlmError> {
+        let result = self
+            .continue_chat(provider_id, model_id, history, user_prompt, limits)
+            .await?;
+        if !result.outcome.final_text.is_empty() {
+            on_delta(result.outcome.final_text.clone());
+        }
+        Ok(result)
+    }
 }

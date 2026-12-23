@@ -1,10 +1,11 @@
 //! Multi-turn agent loop orchestrating repeated LLM turns, executing requested
 //! tool calls (bash/read/write) and feeding results back until it stops.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use harxes_core_domain::domain::value_objects::{Message, ProviderId, Role, ToolCall};
-use harxes_core_domain::ports::{FileSystemPort, LlmError, LlmPort};
+use harxes_core_domain::ports::{FileSystemPort, LlmError, LlmPort, TextDeltaSink};
 
 /// Guardrail configuration for the agent loop.
 #[derive(Debug, Clone)]
@@ -45,6 +46,10 @@ pub struct AgentLoop {
     decider: Option<Arc<dyn harxes_core_domain::ports::PermissionDecider>>,
     session: Option<(Arc<dyn harxes_core_domain::ports::SessionStorePort>, String)>,
     observer: Option<Arc<dyn harxes_core_domain::ports::ToolObserver>>,
+    working_directory: PathBuf,
+    tools_enabled: bool,
+    require_bash_approval: bool,
+    require_write_approval: bool,
 }
 
 impl AgentLoop {
@@ -61,7 +66,31 @@ impl AgentLoop {
             decider: None,
             session: None,
             observer: None,
+            working_directory: PathBuf::from("."),
+            tools_enabled: true,
+            require_bash_approval: false,
+            require_write_approval: false,
         }
+    }
+
+    pub fn with_working_directory(mut self, path: impl Into<PathBuf>) -> Self {
+        self.working_directory = path.into();
+        self
+    }
+
+    pub fn with_tools_enabled(mut self, enabled: bool) -> Self {
+        self.tools_enabled = enabled;
+        self
+    }
+
+    pub fn with_bash_approval(mut self, required: bool) -> Self {
+        self.require_bash_approval = required;
+        self
+    }
+
+    pub fn with_write_approval(mut self, required: bool) -> Self {
+        self.require_write_approval = required;
+        self
     }
 
     /// Attach a file-permission policy gating mutating tool operations.
@@ -99,20 +128,7 @@ impl AgentLoop {
     }
 
     fn tool_specs() -> Vec<harxes_core_domain::domain::value_objects::ToolSpec> {
-        vec![
-            harxes_core_domain::domain::value_objects::ToolSpec::new(
-                "Bash",
-                "Run a shell command and return stdout/stderr/exit code.",
-            ),
-            harxes_core_domain::domain::value_objects::ToolSpec::new(
-                "Read",
-                "Read a file from disk and return its contents.",
-            ),
-            harxes_core_domain::domain::value_objects::ToolSpec::new(
-                "Write",
-                "Write content to a file on disk.",
-            ),
-        ]
+        harxes_core_domain::domain::services::tool_protocol::all_tool_specs()
     }
 
     async fn execute_call(&self, call: &ToolCall) -> String {
@@ -128,6 +144,19 @@ impl AgentLoop {
                 ParsedArgs::Bash { command } => self.run_bash(&command).await,
                 ParsedArgs::Read { path } => self.read_file(&path).await,
                 ParsedArgs::Write { path, content } => self.write_file_parts(&path, &content).await,
+                ParsedArgs::Search {
+                    query,
+                    path,
+                    max_results,
+                } => {
+                    self.search_files(&query, path.as_deref(), max_results)
+                        .await
+                }
+                ParsedArgs::Edit {
+                    path,
+                    old_string,
+                    new_string,
+                } => self.edit_file(&path, &old_string, &new_string).await,
             },
             None => format!("unknown tool '{}'", call.name),
         };
@@ -147,14 +176,15 @@ impl AgentLoop {
 
     async fn run_bash(&self, cmd: &str) -> String {
         use harxes_core_domain::ports::ShellExitStatus;
-        if Self::is_dangerous(cmd) {
+        if self.require_bash_approval || Self::is_dangerous(cmd) {
             if let Some(d) = &self.decider {
                 if !d.decide_bash(cmd) {
                     return format!("permission denied: '{cmd}' was not approved");
                 }
             }
         }
-        match self.shell.run_command(".", cmd).await {
+        let working_directory = self.working_directory.to_string_lossy();
+        match self.shell.run_command(&working_directory, cmd).await {
             Ok(o) => {
                 let code = match o.exit_status {
                     ShellExitStatus::Success => 0,
@@ -194,29 +224,120 @@ impl AgentLoop {
     }
 
     async fn write_file_parts(&self, path: &str, content: &str) -> String {
+        let path = path.trim();
         if path.is_empty() {
             return "write error: empty path".to_string();
         }
+        let original = match self.read_optional_file(path).await {
+            Ok(original) => original,
+            Err(error) => return format!("write error: {error}"),
+        };
+        self.write_candidate(path, original, content.to_string(), "write")
+            .await
+    }
+
+    async fn search_files(&self, query: &str, path: Option<&str>, max_results: usize) -> String {
+        match self.fsys.search_text(query, path, max_results).await {
+            Ok(result) if result.matches.is_empty() => {
+                if result.truncated {
+                    "No matches found before the search limit was reached; narrow the search path."
+                        .into()
+                } else {
+                    "No matches found.".into()
+                }
+            }
+            Ok(result) => {
+                let mut output = result
+                    .matches
+                    .into_iter()
+                    .map(|found| format!("{}:{}: {}", found.path, found.line_number, found.line))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if result.truncated {
+                    output.push_str(
+                        "\nSearch was incomplete or reached its result limit; narrow the query or path for more.",
+                    );
+                }
+                output
+            }
+            Err(error) => format!("search error: {error}"),
+        }
+    }
+
+    async fn edit_file(&self, path: &str, old: &str, new: &str) -> String {
+        let path = path.trim();
+        if path.is_empty() {
+            return "edit error: empty path".into();
+        }
+        let original = match self.read_optional_file(path).await {
+            Ok(Some(original)) => original,
+            Ok(None) => return format!("edit error: file not found: {path}"),
+            Err(error) => return format!("edit error: {error}"),
+        };
+        let updated = match crate::services::file_edit::apply_exact_patch(&original, old, new) {
+            Ok(updated) => updated,
+            Err(error) => return format!("edit error: {error}"),
+        };
+        self.write_candidate(path, Some(original), updated, "edit")
+            .await
+    }
+
+    async fn read_optional_file(
+        &self,
+        path: &str,
+    ) -> Result<Option<String>, harxes_core_domain::ports::FsError> {
+        match self.fsys.read(path).await {
+            Ok(content) => Ok(Some(content)),
+            Err(harxes_core_domain::ports::FsError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn write_candidate(
+        &self,
+        path: &str,
+        original: Option<String>,
+        updated: String,
+        operation: &str,
+    ) -> String {
+        if let Err(error) = self.fsys.validate_write(path).await {
+            return format!("{operation} error: {error}");
+        }
+        if original.as_deref() == Some(updated.as_str()) {
+            return format!("{operation}: no changes for {path}");
+        }
+
+        let preview =
+            crate::services::file_edit::unified_preview(path, original.as_deref(), &updated);
         use harxes_core_domain::domain::value_objects::FsOp;
-        let allowed = match &self.policy {
+        let policy_allows = match &self.policy {
             Some(p) => p.permits(FsOp::Write, path),
             None => true,
         };
-        if !allowed {
-            if let Some(d) = &self.decider {
-                if !d.decide_write(path) {
-                    return format!("permission denied: writing {} was not approved", path);
-                }
-            } else {
+        if self.require_write_approval || !policy_allows {
+            let Some(decider) = &self.decider else {
                 return format!(
-                    "permission required: writing {} is not in the allow list; no action taken",
-                    path
+                    "permission required: {operation} {path} has no approval handler; no changes were made"
                 );
+            };
+            if !decider.decide_write_with_preview(path, &preview) {
+                return format!("permission denied: {operation} of {path} was not approved");
             }
         }
-        match self.fsys.write(path, content).await {
-            Ok(()) => format!("wrote {} bytes to {}", content.len(), path),
-            Err(e) => format!("write error {e}"),
+
+        let current = match self.read_optional_file(path).await {
+            Ok(current) => current,
+            Err(error) => return format!("{operation} error after approval: {error}"),
+        };
+        if current != original {
+            return format!(
+                "{operation} cancelled: {path} changed after the preview; review the new contents and try again"
+            );
+        }
+
+        match self.fsys.write(path, &updated).await {
+            Ok(()) => format!("{operation} applied to {path} ({} bytes)", updated.len()),
+            Err(error) => format!("{operation} error: {error}"),
         }
     }
 
@@ -229,8 +350,13 @@ impl AgentLoop {
         model_id: &str,
         mut transcript: Vec<Message>,
         limits: &LoopLimits,
+        on_delta: Option<TextDeltaSink>,
     ) -> Result<(LoopOutcome, Vec<Message>), LlmError> {
-        let tools = Self::tool_specs();
+        let tools = if self.tools_enabled {
+            Self::tool_specs()
+        } else {
+            Vec::new()
+        };
         let mut iterations = 0usize;
         let mut total_tokens = 0u64;
         let mut total_input = 0u64;
@@ -250,10 +376,30 @@ impl AgentLoop {
                     limits.context_window_tokens,
                 );
             }
-            let resp = self
-                .llm
-                .generate(provider_id, model_id, &transcript, &tools, None)
-                .await?;
+            let resp = match &on_delta {
+                Some(on_delta) => {
+                    self.llm
+                        .generate_stream(
+                            provider_id,
+                            model_id,
+                            &transcript,
+                            &tools,
+                            None,
+                            on_delta.clone(),
+                        )
+                        .await?
+                }
+                None => {
+                    self.llm
+                        .generate(provider_id, model_id, &transcript, &tools, None)
+                        .await?
+                }
+            };
+            if !self.tools_enabled && !resp.tool_calls.is_empty() {
+                return Err(LlmError::Request(
+                    "the provider requested tool use while Chat mode has tools disabled".into(),
+                ));
+            }
             total_tokens += resp.usage.total_tokens;
             total_input += resp.usage.input_tokens;
             total_output += resp.usage.output_tokens;
@@ -311,7 +457,7 @@ impl AgentLoop {
             Message::new(Role::System, system_prompt.to_string()),
             Message::new(Role::User, user_prompt.to_string()),
         ];
-        self.run_loop(provider_id, model_id, transcript, limits)
+        self.run_loop(provider_id, model_id, transcript, limits, None)
             .await
             .map(|(o, _)| o)
     }
@@ -354,7 +500,27 @@ impl crate::ports::AgentPort for AgentLoop {
         let mut transcript = history.to_vec();
         transcript.push(Message::new(Role::User, user_prompt.to_string()));
         let (outcome, final_transcript) = self
-            .run_loop(provider_id, model_id, transcript, limits)
+            .run_loop(provider_id, model_id, transcript, limits, None)
+            .await?;
+        Ok(crate::ports::ConversationResult {
+            outcome,
+            transcript: final_transcript,
+        })
+    }
+
+    async fn continue_chat_stream(
+        &self,
+        provider_id: &ProviderId,
+        model_id: &str,
+        history: &[Message],
+        user_prompt: &str,
+        limits: &LoopLimits,
+        on_delta: TextDeltaSink,
+    ) -> Result<crate::ports::ConversationResult, LlmError> {
+        let mut transcript = history.to_vec();
+        transcript.push(Message::new(Role::User, user_prompt.to_string()));
+        let (outcome, final_transcript) = self
+            .run_loop(provider_id, model_id, transcript, limits, Some(on_delta))
             .await?;
         Ok(crate::ports::ConversationResult {
             outcome,
@@ -419,6 +585,21 @@ mod tests {
             let _ = (p, c);
             Ok(())
         }
+        async fn search_text(
+            &self,
+            query: &str,
+            _path: Option<&str>,
+            _max_results: usize,
+        ) -> Result<harxes_core_domain::ports::TextSearchResult, FsError> {
+            Ok(harxes_core_domain::ports::TextSearchResult {
+                matches: vec![harxes_core_domain::ports::TextMatch {
+                    path: "src/lib.rs".into(),
+                    line_number: 7,
+                    line: format!("found {query}"),
+                }],
+                truncated: false,
+            })
+        }
     }
 
     fn agent(script: Vec<AgentResponse>) -> AgentLoop {
@@ -478,6 +659,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disabled_tools_reject_model_tool_calls() {
+        let response = AgentResponse {
+            content: String::new(),
+            usage: Default::default(),
+            tool_calls: vec![ToolCall {
+                id: "c1".into(),
+                name: "Read".into(),
+                arguments: "secret.txt".into(),
+            }],
+        };
+        let a = agent(vec![response]).with_tools_enabled(false);
+        let pid = ProviderId::new("x").unwrap();
+
+        let result = a
+            .run(&pid, "m", "sys", "read a file", &LoopLimits::default())
+            .await;
+
+        assert!(matches!(result, Err(LlmError::Request(_))));
+    }
+
+    #[tokio::test]
     async fn loop_truncates_on_iteration_limit() {
         // always returns a tool call -> never stops by itself
         let tc = || ToolCall {
@@ -517,6 +719,134 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn search_tool_returns_workspace_matches() {
+        let a = agent(vec![]);
+        let output = a
+            .execute_call(&ToolCall {
+                id: "search-1".into(),
+                name: "Search".into(),
+                arguments: r#"{"query":"needle","path":"src"}"#.into(),
+            })
+            .await;
+
+        assert_eq!(output, "src/lib.rs:7: found needle");
+    }
+
+    struct MemoryFileSystem(Mutex<String>);
+
+    #[async_trait::async_trait]
+    impl FileSystemPort for MemoryFileSystem {
+        async fn read(&self, path: &str) -> Result<String, FsError> {
+            if path != "src/lib.rs" {
+                return Err(FsError::NotFound(path.into()));
+            }
+            Ok(self.0.lock().unwrap().clone())
+        }
+
+        async fn write(&self, path: &str, content: &str) -> Result<(), FsError> {
+            if path != "src/lib.rs" {
+                return Err(FsError::NotFound(path.into()));
+            }
+            *self.0.lock().unwrap() = content.into();
+            Ok(())
+        }
+    }
+
+    struct PreviewDecider {
+        allow: bool,
+        previews: Mutex<Vec<String>>,
+    }
+
+    impl harxes_core_domain::ports::PermissionDecider for PreviewDecider {
+        fn decide_write(&self, _path: &str) -> bool {
+            self.allow
+        }
+
+        fn decide_write_with_preview(&self, _path: &str, preview: &str) -> bool {
+            self.previews.lock().unwrap().push(preview.into());
+            self.allow
+        }
+
+        fn decide_bash(&self, _command: &str) -> bool {
+            false
+        }
+    }
+
+    fn memory_agent(
+        fs: Arc<MemoryFileSystem>,
+        decider: Arc<dyn harxes_core_domain::ports::PermissionDecider>,
+    ) -> AgentLoop {
+        AgentLoop::new(
+            Arc::new(FakeLlmScript(Mutex::new(vec![]))),
+            Arc::new(FakeShell),
+            fs,
+        )
+        .with_write_approval(true)
+        .with_decider(decider)
+    }
+
+    #[tokio::test]
+    async fn edit_requires_approval_and_shows_diff() {
+        let fs = Arc::new(MemoryFileSystem(Mutex::new(
+            "fn main() { old(); }\n".into(),
+        )));
+        let denied = Arc::new(PreviewDecider {
+            allow: false,
+            previews: Mutex::new(Vec::new()),
+        });
+        let denied_agent = memory_agent(fs.clone(), denied.clone());
+
+        let denied_result = denied_agent.edit_file("src/lib.rs", "old()", "new()").await;
+
+        assert!(denied_result.contains("was not approved"));
+        assert_eq!(*fs.0.lock().unwrap(), "fn main() { old(); }\n");
+        {
+            let preview = denied.previews.lock().unwrap();
+            assert!(preview[0].contains("-fn main() { old(); }"));
+            assert!(preview[0].contains("+fn main() { new(); }"));
+        }
+
+        let approved = Arc::new(PreviewDecider {
+            allow: true,
+            previews: Mutex::new(Vec::new()),
+        });
+        let approved_agent = memory_agent(fs.clone(), approved);
+        let approved_result = approved_agent
+            .edit_file("src/lib.rs", "old()", "new()")
+            .await;
+
+        assert!(approved_result.starts_with("edit applied"));
+        assert_eq!(*fs.0.lock().unwrap(), "fn main() { new(); }\n");
+    }
+
+    #[tokio::test]
+    async fn edit_does_not_overwrite_changes_made_during_review() {
+        struct MutatingDecider(Arc<MemoryFileSystem>);
+        impl harxes_core_domain::ports::PermissionDecider for MutatingDecider {
+            fn decide_write(&self, _path: &str) -> bool {
+                true
+            }
+
+            fn decide_write_with_preview(&self, _path: &str, _preview: &str) -> bool {
+                *self.0 .0.lock().unwrap() = "external change\n".into();
+                true
+            }
+
+            fn decide_bash(&self, _command: &str) -> bool {
+                false
+            }
+        }
+
+        let fs = Arc::new(MemoryFileSystem(Mutex::new("old\n".into())));
+        let agent = memory_agent(fs.clone(), Arc::new(MutatingDecider(fs.clone())));
+
+        let result = agent.edit_file("src/lib.rs", "old", "new").await;
+
+        assert!(result.contains("changed after the preview"));
+        assert_eq!(*fs.0.lock().unwrap(), "external change\n");
+    }
+
+    #[tokio::test]
     async fn write_blocked_by_policy() {
         use harxes_core_domain::domain::value_objects::PermissionPolicy;
         let shell = Arc::new(FakeShell);
@@ -531,7 +861,7 @@ mod tests {
         assert!(out.contains("permission required"));
 
         let ok = a.write_file_parts("/ok/a.txt", "hi").await;
-        assert!(ok.starts_with("wrote"));
+        assert!(ok.starts_with("write applied"));
     }
 
     // E2E: a dangerous bash command is gated by the decider (returns denied).
@@ -563,6 +893,17 @@ mod tests {
         // Safe command runs without consulting the decider.
         let ran = a.run_bash("echo hi").await;
         assert!(ran.contains("exit=0"));
+
+        let gate = Arc::new(DenyAll(AtomicBool::new(true)));
+        let requires_approval = AgentLoop::new(
+            Arc::new(FakeLlmScript(Mutex::new(vec![]))),
+            Arc::new(FakeShell),
+            Arc::new(FakeFs),
+        )
+        .with_decider(gate)
+        .with_bash_approval(true);
+        let denied = requires_approval.run_bash("echo hi").await;
+        assert!(denied.contains("permission denied"));
     }
 
     #[tokio::test]
@@ -612,5 +953,23 @@ mod tests {
         assert_eq!(res.outcome.iterations, 1);
         // transcript should include system + first user + second user + assistant reply
         assert!(res.transcript.iter().any(|m| m.content == "second"));
+    }
+
+    #[tokio::test]
+    async fn continue_chat_stream_forwards_text_deltas() {
+        use crate::ports::AgentPort;
+        let a = agent(vec![]);
+        let pid = ProviderId::new("x").unwrap();
+        let deltas = Arc::new(Mutex::new(Vec::new()));
+        let captured = deltas.clone();
+        let on_delta: TextDeltaSink = Arc::new(move |text| captured.lock().unwrap().push(text));
+
+        let result = a
+            .continue_chat_stream(&pid, "m", &[], "hello", &LoopLimits::default(), on_delta)
+            .await
+            .unwrap();
+
+        assert_eq!(result.outcome.final_text, "done");
+        assert_eq!(*deltas.lock().unwrap(), ["done"]);
     }
 }
