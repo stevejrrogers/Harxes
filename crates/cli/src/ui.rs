@@ -44,7 +44,14 @@ impl ToolObserver for LiveToolObserver {
             C::dim(args_preview)
         );
     }
-    fn on_tool_result(&self, _name: &str, _result_preview: &str) {}
+    fn on_tool_result(&self, name: &str, _result_preview: &str) {
+        if let Ok(mut active) = self.active.lock() {
+            let prefix = format!("{name} ");
+            if let Some(index) = active.iter().rposition(|entry| entry.starts_with(&prefix)) {
+                active.remove(index);
+            }
+        }
+    }
 }
 
 fn ctx() -> (

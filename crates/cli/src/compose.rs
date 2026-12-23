@@ -10,7 +10,7 @@ use harxes_app::usecases::agent_loop::{AgentLoop, LoopLimits};
 use harxes_core_domain::ports::ProviderConfig;
 use harxes_core_domain::ports::{ConfigStorePort, LlmPort, SecretsVaultPort, SessionStorePort};
 use harxes_infra_auth::EnvSecretsVault;
-use harxes_infra_fs::HostFileSystem;
+use harxes_infra_fs::{HostFileSystem, WorkspaceFileSystem};
 use harxes_infra_llm::providers::{anthropic::AnthropicClient, openai::OpenAiClient};
 use harxes_infra_session::{JsonConfigStore, JsonSessionStore};
 use harxes_infra_shell::TokioCommandShell;
@@ -34,7 +34,28 @@ impl ResolvedProvider {
 
 /// Default location of the user configuration file directory.
 pub fn default_config_dir() -> String {
-    std::env::var("HARXES_HOME").unwrap_or_else(|_| format!("{}/.harxes", std::env!("HOME")))
+    if let Some(path) = std::env::var_os("HARXES_HOME") {
+        return std::path::PathBuf::from(path)
+            .to_string_lossy()
+            .into_owned();
+    }
+
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let home = home
+        .or_else(|| {
+            let drive = std::env::var_os("HOMEDRIVE")?;
+            let path = std::env::var_os("HOMEPATH")?;
+            Some(std::path::PathBuf::from(drive).join(path).into_os_string())
+        })
+        .expect("could not determine the user home directory");
+
+    std::path::PathBuf::from(home)
+        .join(".harxes")
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Default AGENTS.md content, written only when the project has none.
@@ -134,6 +155,9 @@ pub fn build_llm(rp: &ResolvedProvider) -> Result<Arc<dyn LlmPort>, String> {
     let vault = EnvSecretsVault;
     match rp {
         ResolvedProvider::Native(d) => {
+            if d.id == "copilot" {
+                return Err("GitHub Copilot uses the official Copilot SDK agent.".into());
+            }
             let key = vault
                 .get_secret(d.api_key_env_var)
                 .ok_or_else(|| format!("missing API key env var {}", d.api_key_env_var))?;
@@ -173,17 +197,60 @@ pub struct Wiring {
 /// Assemble a fully-wired agent for the given (optional) provider id. The CLI
 /// receives the agent through the [`AgentPort`] abstraction, not a concrete type.
 pub fn assemble(cli_provider: Option<&str>, cli_base_url: Option<&str>) -> Result<Wiring, String> {
+    assemble_with_workspace(cli_provider, cli_base_url, None, true, false)
+}
+
+/// Assemble an agent with optional workspace scoping and tool permissions.
+pub fn assemble_with_workspace(
+    cli_provider: Option<&str>,
+    cli_base_url: Option<&str>,
+    workspace: Option<&std::path::Path>,
+    tools_enabled: bool,
+    require_bash_approval: bool,
+) -> Result<Wiring, String> {
     let pid = match cli_provider {
         Some(p) => p.to_string(),
         None => default_provider_id(),
     };
     let mut rp = resolve_provider(&pid)?;
+    if pid == "copilot" {
+        if cli_base_url.is_some() {
+            return Err("GitHub Copilot does not support a custom API endpoint.".into());
+        }
+        let token = EnvSecretsVault.get_stored_secret(crate::copilot::TOKEN_KEY);
+        let workspace = if tools_enabled {
+            Some(match workspace {
+                Some(path) => path.to_path_buf(),
+                None => std::env::current_dir()
+                    .map_err(|error| format!("Could not determine workspace: {error}"))?,
+            })
+        } else {
+            None
+        };
+        let approval_gate = Arc::new(ApprovalGate::default());
+        let active_tools = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let agent: Arc<dyn AgentPort> = Arc::new(crate::copilot::CopilotAgent::new(
+            token,
+            workspace,
+            approval_gate.clone(),
+        ));
+        return Ok(Wiring {
+            agent,
+            provider_id: pid,
+            limits: LoopLimits::default(),
+            active_tools,
+            approval_gate,
+        });
+    }
     if let Some(url) = cli_base_url {
         rp = override_url(rp, url);
     }
     let llm = build_llm(&rp)?;
     let shell = Arc::new(TokioCommandShell::new(120));
-    let fsys = Arc::new(HostFileSystem);
+    let fsys: Arc<dyn harxes_core_domain::ports::FileSystemPort> = match workspace {
+        Some(path) => Arc::new(WorkspaceFileSystem::new(path).map_err(|error| error.to_string())?),
+        None => Arc::new(HostFileSystem),
+    };
     let active_tools: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let observer = crate::ui::LiveToolObserver {
@@ -193,7 +260,11 @@ pub fn assemble(cli_provider: Option<&str>, cli_base_url: Option<&str>) -> Resul
     let decider = Arc::new(GateDecider(approval_gate.clone()));
     let agent: Arc<dyn AgentPort> = Arc::new(
         AgentLoop::with_session(
-            AgentLoop::new(llm, shell, fsys),
+            AgentLoop::new(llm, shell, fsys)
+                .with_working_directory(workspace.unwrap_or_else(|| std::path::Path::new(".")))
+                .with_tools_enabled(tools_enabled)
+                .with_bash_approval(require_bash_approval)
+                .with_write_approval(tools_enabled),
             Arc::new(JsonSessionStore::new(default_config_dir())) as Arc<dyn SessionStorePort>,
             pid.clone(),
         )
@@ -233,10 +304,12 @@ pub fn available_providers() -> Vec<String> {
 pub struct ApprovalGate {
     inner: std::sync::Mutex<Vec<Request>>,
     wake: std::sync::Condvar,
+    next_id: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Debug, Default)]
 struct Request {
+    id: u64,
     description: String,
     allowed: Option<bool>,
 }
@@ -245,16 +318,23 @@ impl ApprovalGate {
     /// Request approval for `description`; blocks the caller thread until a
     /// decision is made (or auto-denies if the process is shutting down).
     pub fn request(&self, description: &str) -> bool {
+        let id = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut q = self.inner.lock().unwrap();
         q.push(Request {
+            id,
             description: description.to_string(),
             allowed: None,
         });
         loop {
-            if let Some(r) = q.last_mut() {
-                if let Some(v) = r.allowed {
-                    return v;
-                }
+            let index = q
+                .iter()
+                .position(|request| request.id == id)
+                .expect("approval request remains queued until its caller consumes it");
+            if let Some(allowed) = q[index].allowed {
+                q.remove(index);
+                return allowed;
             }
             q = self.wake.wait(q).unwrap();
         }
@@ -301,6 +381,10 @@ impl harxes_core_domain::ports::PermissionDecider for GateDecider {
     fn decide_write(&self, path: &str) -> bool {
         self.0.request(&format!("write {path}"))
     }
+    fn decide_write_with_preview(&self, path: &str, preview: &str) -> bool {
+        self.0
+            .request(&format!("Review proposed change to {path}:\n{preview}"))
+    }
     fn decide_bash(&self, command: &str) -> bool {
         self.0.request(&format!("run bash \"{command}\""))
     }
@@ -332,5 +416,43 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(100));
         g2.resolve(false);
         assert!(!worker.join().unwrap());
+    }
+
+    #[test]
+    fn write_decider_includes_diff_preview() {
+        let gate = Arc::new(ApprovalGate::default());
+        let decider = GateDecider(gate.clone());
+        let worker = std::thread::spawn(move || {
+            decider.decide_write_with_preview("src/lib.rs", "-old\n+new")
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let preview = gate.has_pending().unwrap();
+        assert!(preview.contains("src/lib.rs"));
+        assert!(preview.contains("-old"));
+        assert!(preview.contains("+new"));
+        assert!(gate.resolve(true));
+        assert!(worker.join().unwrap());
+    }
+
+    #[test]
+    fn concurrent_approvals_resolve_the_matching_request() {
+        let gate = Arc::new(ApprovalGate::default());
+        let first_gate = gate.clone();
+        let first = std::thread::spawn(move || first_gate.request("first change"));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        let second_gate = gate.clone();
+        let second = std::thread::spawn(move || second_gate.request("second change"));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(gate.has_pending().as_deref(), Some("second change"));
+
+        assert!(gate.resolve(true));
+        assert!(second.join().unwrap());
+        assert_eq!(gate.has_pending().as_deref(), Some("first change"));
+
+        assert!(gate.resolve(false));
+        assert!(!first.join().unwrap());
+        assert!(gate.has_pending().is_none());
     }
 }

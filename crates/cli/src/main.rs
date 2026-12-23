@@ -6,15 +6,17 @@
 //! resumed later via a persisted session.
 
 mod compose;
+#[allow(dead_code)]
+mod copilot;
 mod tui;
 mod ui;
 
 use clap::Parser;
 use harxes_app::ports::agent::AgentPort;
 use harxes_core_domain::domain::value_objects::{Message, ProviderId, Role};
-use harxes_core_domain::ports::{SessionRecord, SessionStorePort};
+use harxes_core_domain::ports::{ConfigStorePort, SessionRecord, SessionStorePort};
 use harxes_infra_fs::context::ContextStore;
-use harxes_infra_session::JsonSessionStore;
+use harxes_infra_session::{JsonConfigStore, JsonSessionStore};
 use std::sync::Arc;
 
 /// Harxes — a Rust coding agent harness.
@@ -25,7 +27,7 @@ struct Cli {
     #[arg(value_name = "PROMPT")]
     prompt: Option<String>,
 
-    /// Provider id to use (e.g. anthropic|openai|litellm).
+    /// Provider id to use (e.g. anthropic|openai|litellm|copilot).
     #[arg(long)]
     provider: Option<String>,
 
@@ -90,8 +92,17 @@ fn main() {
 }
 
 fn resolve_model(wiring: &compose::Wiring, cli: &Cli) -> String {
+    if let Some(model) = &cli.model {
+        return model.clone();
+    }
+    let config = JsonConfigStore::new(compose::default_config_dir()).load();
+    if config.active_provider.as_deref() == Some(wiring.provider_id.as_str()) {
+        if let Some(model) = config.active_model {
+            return model;
+        }
+    }
     match compose::resolve_provider(&wiring.provider_id) {
-        Ok(rp) => compose::effective_model(&rp, cli.model.as_deref()),
+        Ok(rp) => compose::effective_model(&rp, None),
         Err(_) => "claude-sonnet-4-5".to_string(),
     }
 }

@@ -375,7 +375,9 @@ fn status_panel(frame: &mut Frame, state: &AppState, area: Rect) {
         Span::raw(format!("${:.4}", state.status.total_cost)),
     ]));
     frame.render_widget(
-        Paragraph::new(text).style(Style::default().bg(state.theme.bg_status).fg(Color::White)),
+        Paragraph::new(text)
+            .wrap(ratatui::widgets::Wrap { trim: false })
+            .style(Style::default().bg(state.theme.bg_status).fg(Color::White)),
         area,
     );
 }
@@ -498,7 +500,11 @@ pub fn draw(frame: &mut Frame, state: &mut AppState) {
         .split(cols[0]);
     // Right column: status sized to its content at top; tasks fill the rest.
     let r = cols[1];
-    let sh = r.height.min(9);
+    let sh = if state.approval_prompt.is_some() {
+        r.height.min(9).max(r.height.saturating_mul(2) / 3)
+    } else {
+        r.height.min(9)
+    };
     let status_area = Rect::new(r.x, r.y, r.width, sh);
     let ty = r.y.saturating_add(sh);
     let th = r.height.saturating_sub(sh);
