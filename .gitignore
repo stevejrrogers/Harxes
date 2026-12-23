@@ -16,3 +16,4 @@
 
 # generated artifacts
 *.log
+.harxes/sessions/

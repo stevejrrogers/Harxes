@@ -1,0 +1,316 @@
+# Harxes — SPEC
+
+CLI coding agent viết bằng Rust, chạy trong terminal (TUI) và desktop (egui).
+Mục tiêu: **xịn hơn Claude Code** ở những chỗ Claude Code bị trói — provider,
+chi phí token, replay phiên — và **ngang Claude Code** ở trải nghiệm tương tác.
+
+Tài liệu này là nguồn sự thật cho mọi phase. Khi code và SPEC lệch nhau, sửa
+SPEC trước rồi mới sửa code. `docs/HARXES-PLAN.md` và `docs/ROADMAP.md` là
+lịch sử; SPEC này thay thế chúng khi mâu thuẫn.
+
+---
+
+## 1. Định vị và phạm vi
+
+### 1.1 Điểm bán hàng (phải hơn Claude Code)
+- **Provider-agnostic:** Anthropic, OpenAI, GitHub Copilot, LiteLLM proxy —
+  một config đổi được, không khoá vendor. Claude Code chỉ chạy Claude.
+- **Token manager:** đếm và hiện chi phí realtime theo provider-pricing, ngân
+  sách trần mỗi phiên, cảnh báo trước khi vượt. Claude Code chỉ có `/cost` thô.
+- **Session replay:** ghi mọi lượt (prompt, tool call, kết quả, usage) thành
+  file replay; xem lại từng bước, fork từ giữa phiên. Claude Code chỉ resume.
+- **Hai UI một lõi:** TUI ratatui + desktop egui dùng chung `app` usecase.
+  Claude Code không có desktop GUI thuần (chỉ web/Electron wrapper).
+- **Nhẹ và nhanh:** binary Rust tĩnh, khởi động < 100 ms, không Node runtime.
+- **Guardrails cục bộ:** permission decider nằm trong domain, kiểm soát được
+  bằng test; quy tắc an toàn là code, không phải prompt.
+
+### 1.2 Ngang hàng (phải đạt, không cần hơn)
+- Tool-calling loop nhiều vòng (shell, đọc/ghi/sửa file, tìm kiếm).
+- Diff preview + phê duyệt từng edit trước khi áp.
+- Streaming token, markdown render, syntax highlight trong chat.
+- Plan mode, todo, compact, undo, resume phiên.
+- `AGENTS.md` / project scaffold tự đọc khi vào repo.
+
+### 1.3 Ngoài phạm vi (v1)
+- MCP client/server (sau khi tool-loop ổn định — Phase 8).
+- Subagent song song (cần loop + permission vững trước).
+- Hooks người dùng tự viết (shell hook chạy trước/sau tool).
+- Web UI, IDE extension.
+- Fine-tune, local model serving (chỉ nói chuyện qua HTTP API; llama.cpp
+  server dùng được ngay qua đường OpenAI-compatible của LiteLLM descriptor).
+
+### 1.4 Quyền riêng tư và an toàn
+- API key chỉ nằm trong env var hoặc OS keychain qua `SecretsVaultPort`.
+  Không bao giờ ghi vào config JSON, log, session file hay replay.
+- Session/replay lưu cục bộ `~/.harxes/sessions/`; không telemetry, không
+  máy chủ riêng.
+- Lệnh shell nguy hiểm (rm -rf, sudo, curl | sh, ghi ngoài workspace) phải
+  qua `PermissionDecider`; mặc định hỏi, danh sách deny cứng không hỏi vẫn chặn.
+- Edit file ngoài workspace root: luôn hỏi, không có chế độ tự duyệt.
+
+---
+
+## 2. Provider và giao thức
+
+| # | Provider | Giao thức | Streaming | Tool use | Ghi chú |
+|---|----------|-----------|-----------|----------|---------|
+| 1 | Anthropic | `POST /v1/messages`, SSE | ✅ | ✅ native | nguồn chuẩn cho tool schema |
+| 2 | OpenAI | `POST /v1/chat/completions`, SSE | ✅ | ✅ function calling | map `tool_calls` |
+| 3 | GitHub Copilot | copilot_sdk (session riêng) | ✅ | ✅ qua SDK | token qua `gh` CLI login |
+| 4 | LiteLLM proxy | OpenAI-compatible, base_url tuỳ ý | ✅ | tuỳ model | mở đường cho mọi model khác |
+
+**Chuẩn đã chốt:** registry/descriptor chứa **full endpoint URL**; adapter
+dùng thẳng, không tự nối `/v1/...`. Vi phạm = bug.
+
+Khác biệt tool-format giữa provider nằm **trọn trong adapter** (`infra-llm`),
+qua `tool_protocol.rs` của domain. `app` và UI không biết provider nào đang chạy.
+
+---
+
+## 3. Kiến trúc: hexagonal qua Cargo workspace
+
+### 3.1 Tầng và quy tắc phụ thuộc
+
+```
+cli (TUI + desktop)  ──►  app  ──►  core-domain
+infra-llm / infra-shell / infra-fs / infra-auth / infra-session
+                     ──►  app, core-domain
+```
+
+- Mũi tên là "được phép phụ thuộc". **Không bao giờ ngược lại.**
+- `core-domain` không import gì ngoài std + serde + thiserror + async-trait.
+  Không tokio, không reqwest, không ratatui.
+- `app` chỉ phụ thuộc `core-domain`; định nghĩa usecase + service, nhận port.
+- `infra-*` hiện thực port; không import lẫn nhau, không import `cli`.
+- `cli` là composition root duy nhất (`compose.rs`): chỗ duy nhất biết danh
+  sách adapter thật.
+- Kiểm tra tự động: Cargo dependency graph đã chặn phần lớn; thêm test
+  `tool/check_layers.rs` (hoặc `cargo deny`/script) quét `Cargo.toml` các crate
+  khớp bảng trên — chạy trong CI.
+
+### 3.2 Domain (đã có, giữ sạch)
+
+Port hiện hành: `LlmPort`, `ShellPort`, `FileSystemPort`, `ConfigStorePort`,
+`SecretsVaultPort`, `SessionStorePort`, `PermissionDecider`, `ToolObserver`,
+`TextDeltaSink`. Value objects: `Message`, `Role`, `ProviderId`, `ModelId`,
+`TokenUsage`, `ToolCall`.
+
+Bổ sung cho SPEC này:
+
+```rust
+// Ngân sách token mỗi phiên — logic thuần, test không cần LLM.
+pub struct TokenBudget {
+    pub max_cost_usd: Option<f64>,
+    pub max_tokens: Option<u64>,
+}
+pub enum BudgetVerdict { Ok, Warn(String), Exceeded(String) }
+// pure fn: check(usage_so_far, pricing, budget) -> BudgetVerdict
+
+// Replay: mỗi phiên là chuỗi event append-only.
+pub enum SessionEvent {
+    UserPrompt { text: String, at: Timestamp },
+    AssistantDelta { text: String },
+    ToolCallStarted { call: ToolCall },
+    ToolCallFinished { id: String, result: ToolResultSummary },
+    EditProposed { diff: UnifiedDiff },
+    EditDecision { approved: bool },
+    Usage { usage: TokenUsage, model: ModelId },
+}
+```
+
+Lỗi domain đã có (`LlmError`, `ShellError`, `FsError`…); mọi lỗi mới là
+variant, không phải `anyhow` xuyên tầng.
+
+### 3.3 Application
+
+Usecase trung tâm: `agent_loop` —
+
+```
+user_prompt -> llm(tools declared) -> parse tool_use ->
+  PermissionDecider hỏi/duyệt -> execute qua port ->
+  append tool_result -> llm tiếp ... (LoopLimits: max vòng, max cost)
+  dừng khi stop reason text-only hoặc budget Exceeded
+```
+
+Service:
+- `ProviderRegistry`: descriptor tĩnh + LiteLLM descriptor động từ config.
+- `FileEditService`: tạo `UnifiedDiff` trước, áp sau khi có `EditDecision`.
+  **Không bao giờ ghi file trước khi duyệt** (trừ chế độ auto do người dùng bật).
+- `TokenAccountant` (mới): cộng dồn `TokenUsage` × bảng giá → chi phí; phát
+  `BudgetVerdict` cho UI.
+- `SessionRecorder` (mới): nhận `SessionEvent`, ghi qua `SessionStorePort`.
+
+### 3.4 Infrastructure
+- `infra-llm`: adapter Anthropic/OpenAI (+ SSE chung `sse.rs`), Copilot adapter
+  ở `cli/copilot.rs` hiện tại — **di chuyển về infra-llm** khi Phase 2 (nó là
+  adapter, không phải UI).
+- `infra-shell`: tokio process, stream stdout/stderr realtime, timeout, kill.
+- `infra-fs`: workspace-rooted; đường dẫn ngoài root trả lỗi riêng để
+  PermissionDecider phân biệt.
+- `infra-session`: JSON config + JSONL event log (mỗi dòng một `SessionEvent`
+  — append nhanh, replay đọc tuần tự, crash giữa chừng không hỏng file).
+- `infra-auth`: env vault + OS keychain (macOS Security.framework trước).
+
+### 3.5 Presentation — TUI là mặt trận chính
+
+Nguyên tắc: **mọi thứ thấy được, mọi thứ huỷ được.** Người dùng luôn biết
+agent đang làm gì, tốn bao nhiêu, và Esc luôn dừng được.
+
+Phải đạt (so trực tiếp với Claude Code):
+
+- **Status bar thường trực:** model, provider, context đã dùng (% + tokens),
+  chi phí phiên (USD), trạng thái loop (idle / thinking / tool). Claude Code
+  giấu context %; Harxes hiện luôn.
+- **Diff viewer trong TUI:** edit hiện unified diff có màu (syntect), phím
+  `y`/`n`/`a` (duyệt / từ chối / duyệt hết lượt). Chưa duyệt chưa chạm disk.
+- **Permission prompt theo loại:** lệnh shell lạ hiện nguyên văn + thư mục
+  chạy; chọn "cho phép lần này / phiên này / luôn (ghi config)".
+- **Markdown render:** heading, list, bảng, `code` inline; code block có
+  syntax highlight + số dòng; copy block bằng phím.
+- **`@file` picker:** gõ `@` mở fuzzy finder (tên file trong workspace, tôn
+  trọng .gitignore); chọn xong chèn nội dung làm context attachment, hiện chip
+  đính kèm trên ô nhập.
+- **Tool block gọn, mở được:** mỗi tool call một block gập/mở (Enter), hiện
+  1 dòng tóm tắt khi gập; stdout dài stream vào block, không tràn chat.
+- **Esc = dừng loop** (huỷ request đang bay, kill process shell con);
+  Ctrl+C hai lần = thoát.
+- **Multi-line input** (đã có), history ↑/↓, Alt/Shift+Enter xuống dòng.
+- Slash commands hiện có giữ nguyên: `/clear /compact /cost /exit /help
+  /plan /sessions /theme /todo /undo`; thêm `/replay`, `/budget`, `/provider`,
+  `/model`.
+
+Desktop egui: cùng usecase, cùng event stream; không viết lại logic nào —
+chỉ render. Tính năng mới vào TUI trước, desktop bám theo sau một phase.
+
+### 3.6 Khi lỗi
+
+| Lỗi | Người dùng thấy |
+|-----|-----------------|
+| API key thiếu/sai | "Chưa có key cho <provider>" + hướng dẫn env var / `harxes auth` |
+| 429 / rate limit | Đếm ngược retry tự động (backoff), nút Esc để huỷ |
+| 5xx / timeout | Thử lại tối đa 2 lần, rồi báo + gợi ý đổi provider bằng `/provider` |
+| Tool lỗi (shell exit ≠ 0) | Không phải lỗi app: kết quả đưa lại cho model như dữ liệu |
+| Budget Exceeded | Loop dừng giữa vòng, báo chi phí, hỏi nâng trần hay dừng |
+| Session file hỏng | Đọc được tới dòng JSONL hỏng thì dừng ở đó, báo rõ, không mất cả phiên |
+
+---
+
+## 4. Cách thêm một provider mới
+
+Thêm provider = thêm descriptor + (nếu format mới) adapter. **Không sửa
+adapter khác, không sửa UI, không sửa app.**
+
+1. Thêm descriptor vào `provider_registry.rs`: id, **full endpoint URL**,
+   env var của key, bảng giá (input/output per 1M tokens), capability flags
+   (tool use? streaming?).
+2. Format OpenAI-compatible (đa số): xong — adapter OpenAI dùng lại.
+3. Format mới: tạo `crates/infra-llm/src/providers/<ten>.rs` — map Message/
+   Role/ToolCall hai chiều, parse usage, dùng `sse.rs` cho streaming.
+4. Test: vector request/response cố định (ghi từ API thật hoặc docs chính
+   thức), map role, parse tool_use, parse usage, lỗi 4xx/5xx.
+5. Cập nhật bảng mục 2 của SPEC.
+
+Tiêu chí: `git diff` chỉ chạm registry, thư mục provider mới, test, SPEC.
+
+---
+
+## 5. Phase và tiêu chí hoàn thành
+
+Mọi phase đều phải đạt chung:
+- `cargo build` + `cargo clippy --all-targets` không warning.
+- `cargo test --workspace` xanh toàn bộ.
+- SPEC cập nhật nếu có quyết định mới (ghi vào **Trạng thái** của phase).
+
+### Phase A — Chốt nền đang dở (commit được khối 6000 dòng)
+- Tool-loop + SSE + file edit + permission + Copilot hiện tại chạy ổn.
+- Dọn: Copilot adapter rời `cli/` về `infra-llm` hoặc ghi rõ lý do ở lại.
+- Thêm `tool/check_layers` chạy trong CI (GitHub Actions có sẵn `.github/`).
+- **Xong khi:** working tree sạch, commit theo nhóm logic; trên repo thật gõ
+  "sửa bug X trong file Y" → agent đọc file, đề xuất edit, duyệt, áp, test xanh.
+- **Trạng thái:** build xanh, 68 test pass; chưa commit.
+
+### Phase B — Diff viewer + permission UI trong TUI
+- Unified diff màu, `y/n/a`, chưa duyệt chưa ghi disk (FileEditService).
+- Permission prompt 3 mức (lần này / phiên / luôn), ghi "luôn" vào config.
+- Esc huỷ loop: cancel token xuyên agent_loop, kill shell con.
+- **Xong khi:** demo trên repo thật — agent đề xuất 3 edit, từ chối 1, file
+  bị từ chối không đổi byte nào; Esc giữa stream dừng trong < 500 ms.
+
+### Phase C — Markdown + syntax highlight + tool block
+- Render markdown trong chat (bảng, list, heading); syntect cho code block.
+- Tool block gập/mở, stream stdout realtime vào block.
+- Status bar: model, context %, cost, trạng thái loop.
+- **Xong khi:** trả lời có bảng + code Rust hiển thị đúng màu theo theme
+  sáng/tối; lệnh `cargo test` dài stream từng dòng vào block đang mở.
+
+### Phase D — Token manager (điểm hơn Claude Code #1)
+- Bảng giá per-model trong registry; `TokenAccountant` cộng realtime.
+- `/budget 2usd` đặt trần; `BudgetVerdict::Warn` ở 80 %, `Exceeded` dừng loop.
+- `/cost` chi tiết: theo lượt, theo tool, theo model; context % trên status bar.
+- **Xong khi:** test thuần cho check(usage, pricing, budget); phiên thật vượt
+  trần giả (0.01 USD) dừng đúng giữa loop và hỏi.
+
+### Phase E — Session replay (điểm hơn Claude Code #2)
+- `SessionRecorder` ghi JSONL event; `harxes replay <id>` mở TUI chế độ xem:
+  bước tới/lui bằng phím, thấy từng tool call + diff + usage.
+- Fork: từ một bước bất kỳ, `f` tạo phiên mới với context tới bước đó.
+- `/sessions` liệt kê kèm chi phí tổng từng phiên.
+- **Xong khi:** phiên 10 lượt replay đủ 10; fork từ bước 5 chạy tiếp được;
+  file replay không chứa API key (test grep).
+
+### Phase F — `@file` picker + context manager
+- `@` mở fuzzy finder (tôn trọng .gitignore); chip đính kèm; `@dir/` đính cây.
+- Auto-compact: context chạm 80 % cửa sổ model → tóm tắt lượt cũ (gọi model
+  rẻ nếu config có), giữ system + đính kèm + N lượt cuối.
+- **Xong khi:** gõ `@src/ma` ra gợi ý đúng; phiên dài qua ngưỡng tự compact,
+  usage giảm thấy được trên status bar, agent vẫn nhớ việc đang làm.
+
+### Phase G — LiteLLM + đổi provider giữa phiên
+- Descriptor động từ `~/.harxes/config.json` (base_url, key env, giá, flags).
+- `/provider` và `/model` đổi ngay giữa phiên, lượt sau dùng model mới,
+  cost tính theo giá mới.
+- **Xong khi:** cùng một phiên chạy lượt 1 Anthropic, lượt 2 qua LiteLLM
+  (model local), cost hiển thị đúng hai bảng giá.
+
+### Phase H — MCP client + hooks (rời khỏi "ngoài phạm vi")
+- MCP stdio client: đọc `~/.harxes/mcp.json`, tool MCP vào chung tool list.
+- Hook shell: trước/sau tool, exit ≠ 0 chặn tool (như Claude Code hooks).
+- **Xong khi:** nối một MCP server thật (filesystem server chuẩn) và agent
+  dùng tool của nó; hook chặn được `rm` trong demo.
+
+### Phase I — Đánh giá đối đầu
+- Checklist 20 tác vụ thật (sửa bug, thêm feature, refactor, giải thích code)
+  chạy song song Harxes vs Claude Code trên cùng repo; ghi `docs/versus.md`:
+  thời gian, chi phí, số lần phải can thiệp.
+- **Xong khi:** ≥ 15/20 tác vụ Harxes hoàn thành không thua về kết quả; chi
+  phí đo được thấp hơn nhờ budget/compact; các mục thua có issue rõ.
+
+---
+
+## 6. Kiểm thử
+
+- **Domain/app:** unit test thuần với `FakeLlmPort`, `FakeShellPort`,
+  `InMemoryConfigStore` — mọi usecase test không cần mạng.
+- **Adapter LLM:** vector request/response cố định mỗi provider; test SSE
+  parser bằng stream cắt khúc ác ý (chunk giữa `\n\n`, giữa UTF-8).
+- **TUI:** test render bằng `ratatui::backend::TestBackend` cho các màn
+  chính (diff viewer, permission prompt, status bar).
+- **E2E decider gate** (đã có) giữ xanh; thêm E2E "đề xuất edit → từ chối →
+  file không đổi".
+- **Kiến trúc:** `tool/check_layers` trong CI.
+- **Review sau mỗi phase** bằng phiên agent mới: vi phạm tầng, key lọt ra
+  file/log, file bị ghi trước khi duyệt.
+
+---
+
+## 7. Rủi ro
+
+| Rủi ro | Giảm thiểu |
+|--------|-----------|
+| Provider đổi API/giá | Bảng giá trong registry dễ sửa; test vector tách khỏi mạng; LiteLLM làm lớp đệm |
+| TUI phình to khó giữ (tui.rs đã 29 K) | Tách widget theo file ở Phase B–C; test TestBackend chặn regression |
+| Copilot SDK thay đổi | Adapter cô lập sau port; hỏng thì tắt provider, không hỏng app |
+| So sánh "ngang Claude Code" chủ quan | Phase I đo bằng checklist việc thật, có số |
+| Một người làm, scope rộng | Mỗi phase ra binary dùng được; thứ tự A→I là thứ tự giá trị, dừng ở đâu cũng có sản phẩm |
+| Key lọt vào replay/log | Test grep tự động trong CI (Phase E), SecretsVault là đường duy nhất đọc key |

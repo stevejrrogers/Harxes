@@ -147,4 +147,46 @@ Tiếp tục theo ROADMAP Phase 4+5 cho retry/cancel/diff-review/TUI rich render
 - AgentLoop: multi-turn tool-loop (Bash/Read/Write), guardrails (iteration 25 / token 128k),
   context manager trim turn cũ, permission policy gate write ops, session persist.
 
+---
 
+## Product roadmap — triển khai tuần tự
+
+Ưu tiên hoàn thiện trải nghiệm desktop hiện tại trước, mỗi hạng mục xong mới chuyển
+sang hạng mục kế tiếp.
+
+1. **Kết nối provider rõ ràng**
+   - Copilot: dùng GitHub CLI Device Flow (`gh auth login`) và để SDK đọc credential đã lưu;
+     không cần OAuth Client ID riêng của Harxes.
+   - Anthropic/OpenAI: nhập và lưu API key an toàn.
+   - LiteLLM/custom endpoint: nhập endpoint, model và key nếu server yêu cầu.
+   - Trạng thái: hoàn tất. Harxes khởi chạy GitHub CLI Device Flow, hiển thị one-time code,
+     mở trang đăng nhập và tự nhận trạng thái sau khi GitHub xác nhận; SDK đọc credential GitHub;
+     người dùng không cần nhập OAuth Client ID.
+
+2. **Tìm kiếm và sửa code có review** — hoàn tất
+   - Search literal text trong workspace, giới hạn kết quả và bỏ qua thư mục build/dependency.
+   - Công cụ Edit thay thế đúng một đoạn; hiện unified diff, yêu cầu xác nhận trước khi ghi.
+   - Kiểm tra workspace path và phát hiện file bị đổi trong lúc chờ duyệt.
+   - Search/Edit hoạt động với OpenAI-compatible, Anthropic và Copilot; mọi thao tác ghi qua tool
+     đều có diff và yêu cầu duyệt trong Code mode.
+
+3. **Phản hồi trực tiếp và điều khiển lượt chạy**
+   - Stream token/tool progress; thêm Stop/Cancel và xử lý lỗi mạng có thể thử lại.
+   - Done khi người dùng thấy agent đang làm gì và có thể dừng an toàn.
+   - Trạng thái: streaming thật cho OpenAI-compatible, Anthropic và Copilot; Stop hủy lượt,
+     từ chối approval đang chờ và giữ lại phần trả lời đã nhận. Retry lỗi mạng chưa làm.
+
+4. **Quản lý phiên hội thoại**
+   - Sidebar phiên gần đây, đổi tên/xóa, tiếp tục phiên sau khi khởi động lại.
+   - Done khi transcript có thể tìm và tiếp tục mà không mất lịch sử.
+
+5. **Context và chi phí dễ hiểu**
+   - Hiển thị token/usage khi provider cung cấp; quản lý context dài có thể dự đoán.
+   - Cho phép project instructions và tóm tắt lịch sử cũ trước khi cắt context.
+
+6. **Mở rộng tích hợp**
+   - MCP/tools mở rộng, nhiều endpoint/model, cấu hình routing/fallback.
+   - Done khi thêm tích hợp không làm yếu quyền workspace hay luồng xác nhận.
+
+**Thứ tự làm:** 1 → 2 → 3 → 4 → 5 → 6. Không bắt đầu hạng mục kế tiếp khi
+hạng mục hiện tại còn blocker hoặc chưa có kiểm chứng phù hợp.
