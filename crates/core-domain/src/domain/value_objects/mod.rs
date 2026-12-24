@@ -7,7 +7,9 @@ mod token_usage;
 mod tool_call;
 
 pub use budget::{check_budget, model_pricing, usage_cost, BudgetVerdict, ModelPricing, TokenBudget};
-pub use context_window::{estimate_tokens, message_tokens, transcript_tokens, trim_to_budget};
+pub use context_window::{
+    estimate_tokens, message_tokens, shorten_old_results, transcript_tokens, trim_to_budget,
+};
 pub use message::{Message, Role};
 pub use permission::{FsOp, PermissionPolicy};
 pub use provider_id::{InvalidProviderId, ProviderId};

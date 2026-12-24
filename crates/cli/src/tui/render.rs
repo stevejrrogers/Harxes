@@ -220,7 +220,7 @@ pub fn reply(text: &str, view: View) -> Vec<Line<'static>> {
 /// Name and subject of a call, as in `Read(src/main.rs)`.
 fn describe(call: &ToolCall) -> (String, String) {
     let args: serde_json::Value = serde_json::from_str(&call.arguments).unwrap_or_default();
-    let subject = ["command", "path", "query", "description", "url"]
+    let subject = ["command", "path", "query", "description", "url", "pattern"]
         .iter()
         .find_map(|key| args.get(key).and_then(|value| value.as_str()))
         .map(clean)

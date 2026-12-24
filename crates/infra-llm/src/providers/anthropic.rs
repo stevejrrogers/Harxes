@@ -366,10 +366,8 @@ impl LlmPort for AnthropicClient {
             Err(e) => return Err(LlmError::Request(format!("transport error: {e}"))),
         };
 
-        if resp.status().is_server_error()
-            || resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
-        {
-            return Err(LlmError::RateLimited { retry_after: None });
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(super::rate_limited(&resp));
         }
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED
             || resp.status() == reqwest::StatusCode::FORBIDDEN
@@ -481,10 +479,8 @@ impl LlmPort for AnthropicClient {
             .await
             .map_err(|error| LlmError::Request(format!("transport error: {error}")))?;
 
-        if response.status().is_server_error()
-            || response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
-        {
-            return Err(LlmError::RateLimited { retry_after: None });
+        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Err(super::rate_limited(&response));
         }
         if response.status() == reqwest::StatusCode::UNAUTHORIZED
             || response.status() == reqwest::StatusCode::FORBIDDEN
@@ -494,7 +490,9 @@ impl LlmPort for AnthropicClient {
             });
         }
         if !response.status().is_success() {
-            return Err(LlmError::Request(format!("HTTP {}", response.status())));
+            return Err(LlmError::Http {
+                status: response.status().as_u16(),
+            });
         }
 
         let mut content = String::new();

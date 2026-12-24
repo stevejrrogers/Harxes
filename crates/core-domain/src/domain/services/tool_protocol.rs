@@ -12,6 +12,7 @@ pub enum ToolId {
     Read,
     Write,
     Search,
+    Glob,
     Edit,
     Agent,
     Todo,
@@ -24,6 +25,7 @@ impl ToolId {
             ToolId::Read => "Read",
             ToolId::Write => "Write",
             ToolId::Search => "Search",
+            ToolId::Glob => "Glob",
             ToolId::Edit => "Edit",
             ToolId::Agent => "Agent",
             ToolId::Todo => "Todo",
@@ -35,6 +37,7 @@ impl ToolId {
             "Read" | "read" => Some(ToolId::Read),
             "Write" | "write" => Some(ToolId::Write),
             "Search" | "search" => Some(ToolId::Search),
+            "Glob" | "glob" => Some(ToolId::Glob),
             "Edit" | "edit" => Some(ToolId::Edit),
             "Agent" | "agent" | "Task" => Some(ToolId::Agent),
             "Todo" | "todo" | "TodoWrite" => Some(ToolId::Todo),
@@ -63,6 +66,9 @@ pub enum ParsedArgs {
         query: String,
         path: Option<String>,
         max_results: usize,
+    },
+    Glob {
+        pattern: String,
     },
     Edit {
         path: String,
@@ -144,7 +150,20 @@ pub fn parse_todo(raw: &str) -> Option<Vec<TodoItem>> {
 }
 
 /// Lines `Read` returns when the model gives no limit.
-const READ_LINES: usize = 2_000;
+pub const READ_LINES: usize = 2_000;
+
+pub const GLOB_DESCRIPTION: &str = "Find files by name pattern, such as '*.rs' or 'src/**/*.{ts,tsx}'. Returns workspace-relative paths, most recently changed first.";
+
+pub fn glob_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "pattern": { "type": "string", "description": "Workspace-relative pattern with *, **, ? and {a,b}. A bare name matches in any folder." }
+        },
+        "required": ["pattern"],
+        "additionalProperties": false
+    })
+}
 
 /// Longest tool output handed to the model, in characters.
 const MAX_TOOL_OUTPUT: usize = 30_000;
@@ -212,6 +231,7 @@ pub fn all_tool_specs() -> Vec<ToolSpec> {
             "required": ["query"],
             "additionalProperties": false
         })),
+        ToolSpec::new("Glob", GLOB_DESCRIPTION).with_parameters(glob_parameters()),
         ToolSpec::new(
             "Edit",
             "Apply a unique exact text patch to a workspace file. The proposed diff will be shown for approval before writing.",
@@ -317,6 +337,16 @@ pub fn parse_args(tool: ToolId, raw: &str) -> ParsedArgs {
                         max_results,
                     };
                 }
+                ToolId::Glob => {
+                    return match obj.get("pattern").and_then(|x| x.as_str()) {
+                        Some(pattern) => ParsedArgs::Glob {
+                            pattern: pattern.to_string(),
+                        },
+                        None => ParsedArgs::Invalid {
+                            reason: "Glob requires a string 'pattern' argument".into(),
+                        },
+                    };
+                }
                 ToolId::Edit => {
                     let path = obj.get("path").and_then(|x| x.as_str());
                     let old_string = obj.get("old_string").and_then(|x| x.as_str());
@@ -372,6 +402,9 @@ pub fn parse_args(tool: ToolId, raw: &str) -> ParsedArgs {
         ToolId::Agent => ParsedArgs::Agent {
             description: "subtask".to_string(),
             prompt: raw.trim().to_string(),
+        },
+        ToolId::Glob => ParsedArgs::Glob {
+            pattern: raw.trim().to_string(),
         },
         ToolId::Edit => ParsedArgs::Edit {
             path: raw.trim().to_string(),

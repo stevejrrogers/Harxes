@@ -20,6 +20,10 @@ pub struct HarxesConfig {
     /// provider_id -> config
     #[serde(default)]
     pub providers: std::collections::BTreeMap<String, ProviderConfig>,
+    /// Models of the active provider to try, in order, when the chosen one
+    /// keeps failing.
+    #[serde(default)]
+    pub fallback_models: Vec<String>,
     /// Shell command words the user chose to always allow without asking.
     #[serde(default)]
     pub allowed_commands: Vec<String>,

@@ -2,9 +2,10 @@
 //! on the host filesystem for the [`FileSystemPort`].
 
 pub mod context;
+mod glob;
 
 use async_trait::async_trait;
-use harxes_core_domain::ports::{FileSystemPort, FsError, TextMatch, TextSearchResult};
+use harxes_core_domain::ports::{FileList, FileSystemPort, FsError, TextMatch, TextSearchResult};
 use std::path::{Path, PathBuf};
 
 const MAX_SEARCH_RESULTS: usize = 200;
@@ -209,6 +210,13 @@ async fn search_tree(
     Ok(TextSearchResult { matches, truncated })
 }
 
+async fn find_files(root: PathBuf, pattern: &str) -> Result<FileList, FsError> {
+    let pattern = pattern.to_string();
+    tokio::task::spawn_blocking(move || glob::find_files(&root, &pattern))
+        .await
+        .map_err(|error| FsError::Io(error.to_string()))?
+}
+
 /// Simple host-filesystem implementation of [`FileSystemPort`].
 #[derive(Debug, Clone, Default)]
 pub struct HostFileSystem;
@@ -245,6 +253,10 @@ impl FileSystemPort for HostFileSystem {
             .map_err(|error| map_io_error(Path::new("."), error))?;
         let start = path.map(PathBuf::from).unwrap_or_else(|| root.clone());
         search_tree(&root, &start, query, max_results).await
+    }
+
+    async fn find_files(&self, pattern: &str) -> Result<FileList, FsError> {
+        find_files(PathBuf::from("."), pattern).await
     }
 }
 
@@ -489,6 +501,10 @@ impl FileSystemPort for WorkspaceFileSystem {
             None => self.root.clone(),
         };
         search_tree(&self.root, &start, query, max_results).await
+    }
+
+    async fn find_files(&self, pattern: &str) -> Result<FileList, FsError> {
+        find_files(self.root.clone(), pattern).await
     }
 
     async fn validate_write(&self, path: &str) -> Result<(), FsError> {

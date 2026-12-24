@@ -46,8 +46,9 @@ pub struct LoopOutcome {
     pub truncated_by_guardrail: bool,
     /// Set when the loop stopped because a budget cap was spent.
     pub stopped_by_budget: Option<String>,
-    /// Set when spend crossed 80% of a cap (loop continued).
-    pub budget_warning: Option<String>,
+    /// Something the user should know about this run, such as a budget running
+    /// low or another model taking over.
+    pub notice: Option<String>,
 }
 
 /// Application service driving the tool-calling agent loop.
@@ -65,15 +66,34 @@ fn is_transient(e: &LlmError) -> bool {
     }
 }
 
-/// Backoff: honor Retry-After when given, else 2s/4s.
-fn retry_delay_secs(e: &LlmError, attempt: u32) -> u64 {
-    if let LlmError::RateLimited {
-        retry_after: Some(s),
-    } = e
-    {
-        return (*s).clamp(1, 30);
+/// Seconds to wait before trying again, or None to give up. A limit on
+/// requests passes with time, so it is given more chances than other failures.
+fn retry_delay_secs(e: &LlmError, attempt: u32) -> Option<u64> {
+    const LONGEST_WAIT: u64 = 120;
+    let limited = matches!(
+        e,
+        LlmError::RateLimited { .. } | LlmError::Http { status: 429 }
+    );
+    if !is_transient(e) || attempt > if limited { 5 } else { 2 } {
+        return None;
     }
-    2u64 << (attempt - 1).min(4)
+    match e {
+        LlmError::RateLimited {
+            retry_after: Some(seconds),
+        } => (*seconds <= LONGEST_WAIT).then_some((*seconds).max(1)),
+        _ => Some(1 << attempt),
+    }
+}
+
+/// Wait without holding the worker thread, so stopping the turn takes effect
+/// at once. This layer has no async runtime to borrow a timer from.
+async fn pause(seconds: u64) {
+    let (done, waiting) = futures_util::future::abortable(std::future::pending::<()>());
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(seconds));
+        waiting.abort();
+    });
+    let _ = done.await;
 }
 
 /// Shared between a parent loop and its subagents: child token usage drains
@@ -97,6 +117,7 @@ pub struct AgentLoop {
     tools_enabled: bool,
     require_bash_approval: bool,
     require_write_approval: bool,
+    fallback_models: Vec<String>,
     backends: Vec<Arc<dyn harxes_core_domain::ports::ToolBackendPort>>,
     pre_tool_hook: Option<String>,
     post_tool_hook: Option<String>,
@@ -123,6 +144,7 @@ impl AgentLoop {
             tools_enabled: true,
             require_bash_approval: false,
             require_write_approval: false,
+            fallback_models: Vec::new(),
             backends: Vec::new(),
             pre_tool_hook: None,
             post_tool_hook: None,
@@ -185,6 +207,12 @@ impl AgentLoop {
         self
     }
 
+    /// Models to try, in order, when the chosen one keeps failing.
+    pub fn with_fallback_models(mut self, models: Vec<String>) -> Self {
+        self.fallback_models = models;
+        self
+    }
+
     /// Add an external tool backend (e.g. MCP servers, the web).
     pub fn with_tool_backend(
         mut self,
@@ -240,6 +268,7 @@ impl AgentLoop {
             tools_enabled: self.tools_enabled,
             require_bash_approval: self.require_bash_approval,
             require_write_approval: self.require_write_approval,
+            fallback_models: self.fallback_models.clone(),
             backends: self.backends.clone(),
             pre_tool_hook: self.pre_tool_hook.clone(),
             post_tool_hook: self.post_tool_hook.clone(),
@@ -371,6 +400,10 @@ impl AgentLoop {
                     self.search_files(&query, path.as_deref(), max_results)
                         .await
                 }
+                ParsedArgs::Glob { pattern } => match self.fsys.find_files(&pattern).await {
+                    Ok(list) => crate::services::listing::file_list(list),
+                    Err(error) => format!("glob error: {error}"),
+                },
                 ParsedArgs::Edit {
                     path,
                     old_string,
@@ -488,22 +521,7 @@ impl AgentLoop {
             Ok(content) => content,
             Err(e) => return format!("read error {e}"),
         };
-        let total = content.lines().count();
-        if offset == 1 && total <= limit {
-            return content;
-        }
-        if offset > total {
-            return format!("read error: line {offset} is past the end ({total} lines)");
-        }
-        let part: Vec<&str> = content.lines().skip(offset - 1).take(limit).collect();
-        let last = offset - 1 + part.len();
-        let mut out = format!("[lines {offset}-{last} of {total}");
-        if last < total {
-            out.push_str(&format!("; continue with offset {}", last + 1));
-        }
-        out.push_str("]\n");
-        out.push_str(&part.join("\n"));
-        out
+        crate::services::listing::file_part(content, offset, limit)
     }
 
     /// Run an external tool once the user allows it.
@@ -668,8 +686,14 @@ impl AgentLoop {
         let mut context_tokens = 0u64;
         let mut truncated = false;
         let mut stopped_by_budget: Option<String> = None;
-        let mut budget_warning: Option<String> = None;
-        let pricing = harxes_core_domain::domain::value_objects::model_pricing(model_id);
+        let mut notice: Option<String> = None;
+        let mut model = model_id;
+        let mut fallbacks = self
+            .fallback_models
+            .iter()
+            .map(String::as_str)
+            .filter(|other| *other != model_id);
+        let mut pricing = harxes_core_domain::domain::value_objects::model_pricing(model_id);
 
         loop {
             if iterations >= limits.max_iterations {
@@ -679,14 +703,17 @@ impl AgentLoop {
             // Keep the transcript within the per-call window budget.
             // Trim only the view sent to the provider; the real transcript
             // (and what gets persisted/returned) keeps full history.
-            use harxes_core_domain::domain::value_objects::trim_to_budget;
-            let mut window = trim_to_budget(transcript.clone(), limits.context_window_tokens);
+            use harxes_core_domain::domain::value_objects::{shorten_old_results, trim_to_budget};
+            let mut window = transcript.clone();
+            shorten_old_results(&mut window);
+            let mut window = trim_to_budget(window, limits.context_window_tokens);
             if let Some(note) = steps_left_note(iterations, limits.max_iterations) {
                 window.push(Message::new(Role::User, note));
             }
             // Transient provider failures (timeout / rate limit / 5xx) are
             // retried with backoff before giving up.
             let mut attempt = 0u32;
+            let mut first_error = None;
             let resp = loop {
                 // Count deltas: once partial text reached the UI, a retry
                 // would replay it duplicated, so we stop retrying then.
@@ -701,35 +728,60 @@ impl AgentLoop {
                                 inner(text);
                             });
                         self.llm
-                            .generate_stream(provider_id, model_id, &window, &tools, None, counting)
+                            .generate_stream(provider_id, model, &window, &tools, None, counting)
                             .await
                     }
                     None => {
                         self.llm
-                            .generate(provider_id, model_id, &window, &tools, None)
+                            .generate(provider_id, model, &window, &tools, None)
                             .await
                     }
                 };
-                match result {
+                let error = match result {
                     Ok(resp) => break resp,
-                    Err(e)
-                        if attempt < 2
-                            && is_transient(&e)
-                            && streamed.load(std::sync::atomic::Ordering::Relaxed) == 0 =>
-                    {
-                        attempt += 1;
-                        let wait = retry_delay_secs(&e, attempt);
-                        if let Some(obs) = &self.observer {
-                            obs.on_tool_start(
-                                "retry",
-                                &format!("provider error ({e}); retry {attempt}/2 in {wait}s"),
-                            );
-                        }
-                        // app layer is runtime-agnostic (no tokio): a blocking
-                        // sleep here only parks the agent's worker thread.
-                        std::thread::sleep(std::time::Duration::from_secs(wait));
-                    }
-                    Err(e) => return Err(e),
+                    Err(error) => error,
+                };
+                if streamed.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                    return Err(first_error.unwrap_or(error));
+                }
+                attempt += 1;
+                let (note, wait) = if let Some(wait) = retry_delay_secs(&error, attempt) {
+                    let reason = match error {
+                        LlmError::RateLimited { .. } => "rate limited".to_string(),
+                        _ => error.to_string(),
+                    };
+                    (format!("{reason}, trying again in {wait}s"), wait)
+                } else {
+                    // Another model does not help with a rejected key.
+                    let next = match error {
+                        LlmError::Auth { .. } => None,
+                        _ => fallbacks.next(),
+                    };
+                    let Some(next) = next else {
+                        return Err(first_error.unwrap_or(error));
+                    };
+                    let note = format!("{model} failed ({error}), switching to {next}");
+                    // The model the user chose explains the failure best.
+                    first_error.get_or_insert(error);
+                    notice = Some(format!("{model_id} kept failing, so {next} took over."));
+                    model = next;
+                    let price = harxes_core_domain::domain::value_objects::model_pricing(model);
+                    // One price covers the whole run: never underestimate.
+                    pricing.input_usd_per_mtok =
+                        pricing.input_usd_per_mtok.max(price.input_usd_per_mtok);
+                    pricing.output_usd_per_mtok =
+                        pricing.output_usd_per_mtok.max(price.output_usd_per_mtok);
+                    attempt = 0;
+                    (note, 0)
+                };
+                if let Some(obs) = &self.observer {
+                    obs.on_tool_start("retry", &note);
+                }
+                if wait > 0 {
+                    pause(wait).await;
+                }
+                if let Some(obs) = &self.observer {
+                    obs.on_tool_result("retry", "");
                 }
             };
             if !self.tools_enabled && !resp.tool_calls.is_empty() {
@@ -758,7 +810,7 @@ impl AgentLoop {
                         stopped_by_budget = Some(reason);
                         cap_hit = true;
                     }
-                    BudgetVerdict::Warn(reason) => budget_warning = Some(reason),
+                    BudgetVerdict::Warn(reason) => notice = Some(reason),
                     BudgetVerdict::Ok => {}
                 }
             }
@@ -777,7 +829,7 @@ impl AgentLoop {
                         context_window: None,
                         truncated_by_guardrail: stopped_by_budget.is_none(),
                         stopped_by_budget,
-                        budget_warning,
+                        notice,
                     };
                     return Ok((out, transcript));
                 }
@@ -798,7 +850,7 @@ impl AgentLoop {
                     context_window: None,
                     truncated_by_guardrail: truncated,
                     stopped_by_budget: stopped_by_budget.clone(),
-                    budget_warning: budget_warning.clone(),
+                    notice: notice.clone(),
                 };
                 return Ok((out, transcript));
             }
@@ -826,7 +878,7 @@ impl AgentLoop {
             let outputs =
                 futures_util::future::join_all(resp.tool_calls.iter().map(|call| async move {
                     let output = harxes_core_domain::domain::services::tool_protocol::clip_output(
-                        self.execute_call(provider_id, model_id, call).await,
+                        self.execute_call(provider_id, model, call).await,
                     );
                     self.publish(&Message::tool_result(call.id.clone(), output.clone()));
                     output
@@ -861,7 +913,7 @@ impl AgentLoop {
                 context_window: None,
                 truncated_by_guardrail: truncated,
                 stopped_by_budget,
-                budget_warning,
+                notice,
             },
             transcript,
         ))
@@ -1140,6 +1192,83 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.outcome.final_text, "recovered");
+    }
+
+    #[tokio::test]
+    async fn a_failing_model_is_replaced_by_a_fallback() {
+        struct Picky(Mutex<Vec<String>>);
+        #[async_trait::async_trait]
+        impl LlmPort for Picky {
+            async fn generate(
+                &self,
+                provider: &ProviderId,
+                model: &str,
+                _: &[Message],
+                _: &[ToolSpec],
+                _: Option<f64>,
+            ) -> Result<AgentResponse, LlmError> {
+                self.0.lock().unwrap().push(model.into());
+                match model {
+                    "good" => Ok(AgentResponse::text("rescued", Default::default())),
+                    "locked" => Err(LlmError::Auth {
+                        provider: provider.clone(),
+                    }),
+                    _ => Err(LlmError::Http { status: 404 }),
+                }
+            }
+        }
+        let run = |first: &'static str, fallbacks: &[&str]| {
+            let llm = Arc::new(Picky(Mutex::new(Vec::new())));
+            let agent = AgentLoop::new(llm.clone(), Arc::new(FakeShell), Arc::new(FakeFs))
+                .with_fallback_models(fallbacks.iter().map(|m| m.to_string()).collect());
+            async move {
+                let provider = ProviderId::new("x").unwrap();
+                let result = agent
+                    .run(&provider, first, "sys", "hi", &LoopLimits::default())
+                    .await;
+                let tried = llm.0.lock().unwrap().join(" ");
+                (result, tried)
+            }
+        };
+        let (result, tried) = run("bad", &["bad", "worse", "good"]).await;
+        let outcome = result.unwrap();
+        assert_eq!(outcome.final_text, "rescued");
+        assert_eq!(
+            outcome.notice.as_deref(),
+            Some("bad kept failing, so good took over.")
+        );
+        assert_eq!(tried, "bad worse good");
+        // With nothing left, the chosen model's own error is reported.
+        let (result, _) = run("bad", &["locked"]).await;
+        assert!(matches!(result, Err(LlmError::Http { status: 404 })));
+        let (result, tried) = run("locked", &["good"]).await;
+        assert!(matches!(result, Err(LlmError::Auth { .. })));
+        assert_eq!(tried, "locked");
+    }
+
+    #[test]
+    fn a_wait_leaves_the_thread_free() {
+        let started = std::time::Instant::now();
+        let (stopped, stop) = futures_util::future::abortable(pause(30));
+        std::thread::spawn(move || stop.abort());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        assert!(runtime.block_on(stopped).is_err());
+        assert!(started.elapsed().as_secs() < 10);
+    }
+
+    #[test]
+    fn waits_follow_the_provider_and_have_an_end() {
+        let limited = |retry_after| LlmError::RateLimited { retry_after };
+        assert_eq!(retry_delay_secs(&limited(Some(45)), 1), Some(45));
+        assert_eq!(retry_delay_secs(&limited(Some(3_600)), 1), None);
+        assert_eq!(retry_delay_secs(&limited(None), 5), Some(32));
+        assert_eq!(retry_delay_secs(&limited(None), 6), None);
+        let down = LlmError::Http { status: 503 };
+        assert_eq!(retry_delay_secs(&down, 2), Some(4));
+        assert_eq!(retry_delay_secs(&down, 3), None);
+        assert_eq!(retry_delay_secs(&LlmError::Http { status: 400 }, 1), None);
     }
 
     #[test]

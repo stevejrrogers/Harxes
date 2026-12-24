@@ -22,7 +22,11 @@ pub fn apply_exact_patch(original: &str, old: &str, new: &str) -> Result<String,
         search_from = start + next_character_bytes;
     }
     let Some(start) = first else {
-        return Err("old_string was not found; no changes were made".into());
+        let mut error = "old_string was not found; no changes were made".to_string();
+        if let Some(close) = closest_lines(original, old) {
+            error.push_str(&format!(". The closest text in the file is:\n{close}"));
+        }
+        return Err(error);
     };
 
     let mut updated = String::with_capacity(original.len() + new.len());
@@ -30,6 +34,45 @@ pub fn apply_exact_patch(original: &str, old: &str, new: &str) -> Result<String,
     updated.push_str(new);
     updated.push_str(&original[start + old.len()..]);
     Ok(updated)
+}
+
+/// The part of `content` most like the first line of `wanted`, with line
+/// numbers, so a missed edit can be corrected without reading the file again.
+fn closest_lines(content: &str, wanted: &str) -> Option<String> {
+    let pairs = |text: &str| -> std::collections::HashSet<(char, char)> {
+        text.chars().zip(text.chars().skip(1)).collect()
+    };
+    let first = wanted
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let target = pairs(first);
+    if target.len() < 3 {
+        return None;
+    }
+    let lines: Vec<&str> = content.lines().collect();
+    let score = |line: &str| {
+        let line = pairs(line.trim());
+        let shared = target.intersection(&line).count();
+        shared * 100 / target.len().max(line.len())
+    };
+    let (best, likeness) = lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| (index, score(line)))
+        // The first of several equally close lines.
+        .max_by_key(|(index, score)| (*score, std::cmp::Reverse(*index)))?;
+    if likeness < 40 {
+        return None;
+    }
+    let height = wanted.lines().count().clamp(1, 20);
+    let start = best.saturating_sub(2);
+    let end = (best + height + 2).min(lines.len());
+    let numbered = (start..end).map(|index| {
+        let line: String = lines[index].chars().take(300).collect();
+        format!("{}: {line}", index + 1)
+    });
+    Some(numbered.collect::<Vec<_>>().join("\n"))
 }
 
 pub fn unified_preview(path: &str, original: Option<&str>, updated: &str) -> String {
@@ -143,6 +186,15 @@ pub fn line_diff<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<(char, &'a str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missed_edit_points_at_the_closest_lines() {
+        let file = "fn main() {\n    let total = compute();\n    print(total);\n}\n";
+        let error = super::apply_exact_patch(file, "let total = compute_all();", "x").unwrap_err();
+        assert!(error.contains("2:     let total = compute();"), "{error}");
+        let error = super::apply_exact_patch(file, "zzzz qqqq wwww", "x").unwrap_err();
+        assert!(!error.contains("closest"), "{error}");
+    }
 
     #[test]
     fn only_changed_lines_are_marked() {

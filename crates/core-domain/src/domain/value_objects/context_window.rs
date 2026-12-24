@@ -25,6 +25,35 @@ pub fn transcript_tokens(messages: &[Message]) -> u64 {
     messages.iter().map(message_tokens).sum()
 }
 
+/// Shorten old tool results once a transcript is long: the model has already
+/// used them, and every step sends them again. Only the view sent to the model
+/// changes. Results are shortened in groups, so the start of the transcript
+/// stays the same between steps and prompt caches keep working.
+pub fn shorten_old_results(messages: &mut [Message]) {
+    const LONG: u64 = 40_000;
+    const KEEP: usize = 8;
+    const GROUP: usize = 8;
+    const MIN_CHARS: usize = 600;
+    const HEAD_CHARS: usize = 200;
+    if transcript_tokens(messages) <= LONG {
+        return;
+    }
+    let results = messages.iter().filter(|m| m.role == Role::Tool).count();
+    let old = results.saturating_sub(KEEP) / GROUP * GROUP;
+    for message in messages
+        .iter_mut()
+        .filter(|m| m.role == Role::Tool)
+        .take(old)
+    {
+        if message.content.chars().nth(MIN_CHARS).is_none() {
+            continue;
+        }
+        let head: String = message.content.chars().take(HEAD_CHARS).collect();
+        message.content =
+            format!("{head}\n[older output removed to save space; run the tool again if needed]");
+    }
+}
+
 /// Trim a transcript to fit within `max_tokens`. Leading System messages are
 /// always kept; newest messages preserved, oldest interior turns dropped first.
 pub fn trim_to_budget(messages: Vec<Message>, max_tokens: u64) -> Vec<Message> {
@@ -75,6 +104,27 @@ pub fn trim_to_budget(messages: Vec<Message>, max_tokens: u64) -> Vec<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_old_long_results_are_shortened() {
+        let result = |n: usize| Message::tool_result(n.to_string(), "é".repeat(20_000));
+        let mut few: Vec<Message> = (0..15).map(result).collect();
+        let before = few.clone();
+        shorten_old_results(&mut few);
+        assert!(few.iter().zip(&before).all(|(a, b)| a.content == b.content));
+
+        let shortened = |count: usize| {
+            let mut all: Vec<Message> = (0..count).map(result).collect();
+            all.insert(0, Message::tool_result("short", "ok"));
+            shorten_old_results(&mut all);
+            assert_eq!(all[0].content, "ok");
+            all.iter().filter(|m| m.content.contains("removed")).count()
+        };
+        // The same results stay shortened until a whole group is due.
+        assert_eq!(shortened(16), 7);
+        assert_eq!(shortened(22), 7);
+        assert_eq!(shortened(23), 15);
+    }
 
     #[test]
     fn fits_within_budget_returns_unchanged() {

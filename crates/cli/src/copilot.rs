@@ -12,11 +12,13 @@ use copilot_sdk::{Client, ClientMode, ClientOptions, OwnedRuntimeOptions, Runtim
 use harxes_app::ports::{AgentPort, ConversationResult};
 use harxes_app::usecases::agent_loop::{LoopLimits, LoopOutcome};
 use harxes_core_domain::domain::services::tool_protocol::{
-    clip_output, parse_todo, todo_parameters, TODO_DESCRIPTION,
+    clip_output, glob_parameters, parse_args, parse_todo, todo_parameters, ParsedArgs, ToolId,
+    GLOB_DESCRIPTION, TODO_DESCRIPTION,
 };
 use harxes_core_domain::domain::value_objects::{Message, ProviderId, Role, ToolCall};
 use harxes_core_domain::ports::{
-    CommandOutput, FileSystemPort, ShellExitStatus, ShellPort, TextDeltaSink, ToolObserver,
+    CommandOutput, FileSystemPort, ShellExitStatus, ShellPort, TextDeltaSink, ToolBackendPort,
+    ToolObserver,
 };
 use harxes_infra_fs::WorkspaceFileSystem;
 use harxes_infra_shell::TokioCommandShell;
@@ -231,13 +233,21 @@ struct WorkspaceTools {
     workspace: PathBuf,
     fs: WorkspaceFileSystem,
     shell: TokioCommandShell,
+    web: harxes_infra_web::WebBackend,
     approval_gate: Arc<crate::compose::ApprovalGate>,
     decider: Arc<crate::compose::GateDecider>,
 }
 
 impl WorkspaceTools {
     fn definitions(self: &Arc<Self>) -> Vec<Tool> {
-        vec![
+        let web = self.web.tool_specs().into_iter().map(|spec| {
+            Tool::new(format!("workspace_{}", spec.id.to_lowercase()))
+                .with_description(spec.description)
+                .with_parameters(spec.parameters)
+                .with_skip_permission(true)
+                .with_handler(self.clone())
+        });
+        let mut tools = vec![
             Tool::new("workspace_bash")
                 .with_description("Run a shell command in the selected workspace.")
                 .with_parameters(json!({
@@ -251,11 +261,13 @@ impl WorkspaceTools {
                 .with_skip_permission(true)
                 .with_handler(self.clone()),
             Tool::new("workspace_read")
-                .with_description("Read a UTF-8 file inside the selected workspace.")
+                .with_description("Read a UTF-8 file inside the selected workspace. Long files come in parts: pass offset and limit to read a given range of lines.")
                 .with_parameters(json!({
                     "type": "object",
                     "properties": {
-                        "path": { "type": "string", "description": "Workspace-relative file path." }
+                        "path": { "type": "string", "description": "Workspace-relative file path." },
+                        "offset": { "type": "integer", "minimum": 1, "description": "First line to read, counting from 1." },
+                        "limit": { "type": "integer", "minimum": 1, "description": "Most lines to return; 2000 when left out." }
                     },
                     "required": ["path"],
                     "additionalProperties": false
@@ -308,7 +320,14 @@ impl WorkspaceTools {
                 .with_parameters(todo_parameters())
                 .with_skip_permission(true)
                 .with_handler(self.clone()),
-        ]
+            Tool::new("workspace_glob")
+                .with_description(GLOB_DESCRIPTION)
+                .with_parameters(glob_parameters())
+                .with_skip_permission(true)
+                .with_handler(self.clone()),
+        ];
+        tools.extend(web);
+        tools
     }
 
     async fn call_tool(
@@ -353,14 +372,53 @@ impl WorkspaceTools {
                 Ok(ToolResult::Text(format_command_output(result)))
             }
             "workspace_read" => {
-                let Some(path) = invocation.arguments.get("path").and_then(Value::as_str) else {
+                let arguments = invocation.arguments.to_string();
+                let ParsedArgs::Read {
+                    path,
+                    offset,
+                    limit,
+                } = parse_args(ToolId::Read, &arguments)
+                else {
                     return Ok(ToolResult::Text("tool error: path must be a string".into()));
                 };
-                let result = self.fs.read(path).await;
+                let result = self.fs.read(&path).await;
                 Ok(ToolResult::Text(match result {
-                    Ok(contents) => contents,
+                    Ok(contents) => {
+                        harxes_app::services::listing::file_part(contents, offset, limit)
+                    }
                     Err(error) => format!("read error: {error}"),
                 }))
+            }
+            "workspace_glob" => {
+                let Some(pattern) = invocation.arguments.get("pattern").and_then(Value::as_str)
+                else {
+                    return Ok(ToolResult::Text(
+                        "tool error: pattern must be a string".into(),
+                    ));
+                };
+                Ok(ToolResult::Text(match self.fs.find_files(pattern).await {
+                    Ok(list) => harxes_app::services::listing::file_list(list),
+                    Err(error) => format!("glob error: {error}"),
+                }))
+            }
+            "workspace_fetch" | "workspace_websearch" => {
+                let name = tool_label(&invocation.tool_name);
+                let arguments = invocation.arguments.to_string();
+                if let Some(approval) = self.web.approval(&name, &arguments) {
+                    let decider = self.decider.clone();
+                    let approved = tokio::task::spawn_blocking(move || {
+                        use harxes_core_domain::ports::PermissionDecider;
+                        decider.decide_tool(&approval)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if !approved {
+                        return Ok(ToolResult::Text(format!(
+                            "permission denied: {name} was not approved"
+                        )));
+                    }
+                }
+                Ok(ToolResult::Text(self.web.call_tool(&name, &arguments).await))
             }
             "workspace_search" => {
                 let Some(query) = invocation.arguments.get("query").and_then(Value::as_str) else {
@@ -690,7 +748,7 @@ impl TurnLog {
                 context_window: self.context_window,
                 truncated_by_guardrail: false,
                 stopped_by_budget: None,
-                budget_warning: None,
+                notice: None,
             },
             transcript,
         }
@@ -706,6 +764,9 @@ fn tool_label(name: &str) -> String {
         "workspace_edit" => "Edit",
         "workspace_search" => "Search",
         "workspace_todo" => "Todo",
+        "workspace_glob" => "Glob",
+        "workspace_fetch" => "Fetch",
+        "workspace_websearch" => "WebSearch",
         other => other,
     }
     .to_string()
@@ -921,6 +982,7 @@ impl CopilotAgent {
                     copilot_request_error(format!("could not open workspace: {error}"))
                 })?,
                 shell: TokioCommandShell::new(120),
+                web: Default::default(),
                 approval_gate: self.approval_gate.clone(),
                 decider: self.decider.clone(),
             });
@@ -935,6 +997,9 @@ impl CopilotAgent {
                         "custom:workspace_write",
                         "custom:workspace_edit",
                         "custom:workspace_todo",
+                        "custom:workspace_glob",
+                        "custom:workspace_fetch",
+                        "custom:workspace_websearch",
                         "mcp:*",
                     ])
                 });

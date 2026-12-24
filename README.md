@@ -19,7 +19,7 @@ cargo build --release
 | Hard budget | `--budget 2` / `/budget 2`: real per-model pricing, the loop stops mid-run at the cap, warns at 80%. Unknown models priced at the highest tier. |
 | Session replay & fork | `harxes --replay <id>` steps through a session; `f` forks at any step into a resumable session. |
 | Parallel tools & subagents | Tool calls in one turn run concurrently; the `Agent` tool spawns isolated subagents that inherit the remaining budget. |
-| Web | `Fetch` reads a page as text and `WebSearch` searches without a key. Both ask first; allow a site once or always. API-key providers only for now. |
+| Web | `Fetch` reads a page as text and `WebSearch` searches without a key. Both ask first; allow a site once or always. |
 | MCP | `.harxes/mcp.json` (or `~/.harxes/mcp.json`) plugs stdio MCP servers into every provider path, Copilot included. Each tool asks before it runs. |
 | Hooks | `pre_tool_hook` / `post_tool_hook` in config; a non-zero pre-hook exit blocks the tool. |
 | Skills & commands | `.harxes/skills/<name>/SKILL.md` (progressive disclosure) and `.harxes/commands/<name>.md` → `/name args`. |
@@ -46,7 +46,9 @@ The terminal and the desktop app share chats, settings and behaviour.
 
 ## Configuration
 
-`~/.harxes/config.json` — providers, `allowed_commands`, hooks, themes.
+`~/.harxes/config.json` — providers, `allowed_commands`, hooks, themes, and
+`fallback_models` (models of the same provider to try when the chosen one keeps
+failing; not used with Copilot).
 API keys come from env vars (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`) or the OS
 keychain; Copilot uses `gh auth login`.
 

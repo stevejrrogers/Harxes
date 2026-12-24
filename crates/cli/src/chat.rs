@@ -397,7 +397,7 @@ impl Chat {
                 } else if outcome.truncated_by_guardrail {
                     Some("Stopped at the step limit. Send \"continue\" to go on.".into())
                 } else {
-                    outcome.budget_warning.clone()
+                    outcome.notice.clone()
                 };
                 self.context_tokens = outcome.context_tokens;
                 self.context_window = outcome.context_window;
@@ -565,7 +565,7 @@ mod tests {
                 context_window: None,
                 truncated_by_guardrail: false,
                 stopped_by_budget: None,
-                budget_warning: None,
+                notice: None,
             },
         };
         let mut chat = Chat::new();

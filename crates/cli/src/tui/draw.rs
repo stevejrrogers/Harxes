@@ -232,12 +232,13 @@ impl App {
             .chat
             .engine
             .as_ref()
-            .and_then(|engine| engine.active_tools.lock().ok().map(|tools| tools.len()))
-            .unwrap_or(0);
-        let doing = match running {
-            _ if turn.compacting => "Summarizing",
-            0 => "Thinking",
-            _ => "Working",
+            .and_then(|engine| engine.active_tools.lock().ok().map(|tools| tools.clone()))
+            .unwrap_or_default();
+        let doing = match steps::retry_note(&running) {
+            Some(note) => elide(&note, view.width.saturating_sub(28)),
+            None if turn.compacting => "Summarizing".into(),
+            None if running.is_empty() => "Thinking".into(),
+            None => "Working".into(),
         };
         const FRAMES: [&str; 6] = ["·", "✢", "✳", "✻", "✳", "✢"];
         let elapsed = turn.started.elapsed();

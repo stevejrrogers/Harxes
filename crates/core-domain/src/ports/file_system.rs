@@ -32,6 +32,13 @@ pub struct TextSearchResult {
     pub truncated: bool,
 }
 
+/// Files whose path matches a pattern, newest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileList {
+    pub paths: Vec<String>,
+    pub truncated: bool,
+}
+
 /// Driven port (hexagonal): filesystem abstraction so domain logic can be
 /// tested with in-memory or virtual filesystems.
 #[async_trait]
@@ -47,6 +54,12 @@ pub trait FileSystemPort: Send + Sync {
     ) -> Result<TextSearchResult, FsError> {
         Err(FsError::Io(
             "text search is not supported by this filesystem".into(),
+        ))
+    }
+
+    async fn find_files(&self, _pattern: &str) -> Result<FileList, FsError> {
+        Err(FsError::Io(
+            "finding files is not supported by this filesystem".into(),
         ))
     }
 

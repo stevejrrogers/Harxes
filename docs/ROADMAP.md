@@ -117,12 +117,12 @@ GitHub `main` có 58 commit phát triển riêng từ 09/08. Chuyển từng tí
 - [x] Cache prompt của Anthropic, đếm đúng token đã cache.
 - [x] Bốn commit của Kyro.PM.BOT: lấy ngắt luồng im 150 giây, giữ câu trả lời nằm trong phần suy luận, báo model khi sắp hết bước. Bỏ phần gửi trích đoạn code theo sự kiện, vì giao diện mới đã hiện diff đầy đủ.
 - [ ] Tính giá token cache theo đúng đơn giá (hiện tính như token thường, nên báo cao hơn thật).
-- [ ] Glob; gợi ý đoạn gần giống khi Edit không khớp.
-- [ ] Model dự phòng; chờ 429 theo `retry-after`; lỗi 5xx báo sớm.
-- [ ] Rút gọn kết quả công cụ cũ khi gửi lại.
+- [x] Glob; gợi ý đoạn gần giống khi Edit không khớp.
+- [x] Model dự phòng (trừ Copilot); chờ 429 theo `retry-after`; lỗi 5xx báo sớm.
+- [x] Rút gọn kết quả công cụ cũ khi gửi lại.
 - [ ] Mức suy luận (thấp, vừa, cao); ảnh đầu vào.
 - [x] Skills theo yêu cầu: bản trong máy đã có sẵn.
-- [ ] Đưa Fetch và WebSearch sang đường Copilot.
+- [x] Đưa Fetch và WebSearch sang đường Copilot.
 - [ ] Hooks theo tên công cụ; mẫu lệnh cho phép và cấm.
 - [ ] Quyết định giữ hay bỏ `harxes-core` (lõi nhúng).
 

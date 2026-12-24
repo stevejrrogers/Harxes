@@ -72,6 +72,14 @@ pub fn allow_subject(key: &str) -> String {
     }
 }
 
+/// Why the model is being waited for, when a request failed and is retried.
+pub fn retry_note(active: &[String]) -> Option<String> {
+    let note = active.iter().find_map(|tool| tool.strip_prefix("retry "))?;
+    let mut letters = note.chars();
+    let first = letters.next()?;
+    Some(first.to_uppercase().chain(letters).collect())
+}
+
 /// How far along a checklist is.
 #[allow(dead_code)] // Only the desktop app shows a count.
 pub fn progress(items: &[TodoItem]) -> String {
@@ -147,6 +155,9 @@ mod tests {
         );
         assert_eq!(allow_subject("web:docs.rs"), "pages on docs.rs");
         assert_eq!(allow_subject("cargo"), "cargo");
+        let active = ["Read a".to_string(), "retry rate limited".to_string()];
+        assert_eq!(retry_note(&active).as_deref(), Some("Rate limited"));
+        assert_eq!(retry_note(&active[..1]), None);
         let page = format!("{}Hi", harxes_core_domain::ports::WEB_NOTICE);
         assert_eq!(shown_output(&page), "Hi");
     }

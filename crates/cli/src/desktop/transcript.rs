@@ -92,13 +92,14 @@ impl DesktopApp {
             .chat
             .engine
             .as_ref()
-            .and_then(|engine| engine.active_tools.lock().ok().map(|active| active.len()))
-            .unwrap_or(0);
-        let doing = match running {
-            _ if turn.compacting => "Summarizing this chat",
-            0 if writing => "Writing",
-            0 => "Thinking",
-            _ => "Working",
+            .and_then(|engine| engine.active_tools.lock().ok().map(|active| active.clone()))
+            .unwrap_or_default();
+        let doing = match steps::retry_note(&running) {
+            Some(note) => note,
+            None if turn.compacting => "Summarizing this chat".into(),
+            None if !running.is_empty() => "Working".into(),
+            None if writing => "Writing".into(),
+            None => "Thinking".into(),
         };
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -356,6 +357,7 @@ fn describe_tool(name: &str, arguments: &str) -> (Icon, String, String) {
         "Write" => (Icon::Pencil, "Wrote".into(), arg(&["path"])),
         "Edit" => (Icon::Pencil, "Edited".into(), arg(&["path"])),
         "Search" => (Icon::Search, "Searched".into(), arg(&["query"])),
+        "Glob" => (Icon::Search, "Found files".into(), arg(&["pattern"])),
         "Fetch" => (Icon::File, "Fetched".into(), arg(&["url"])),
         "WebSearch" => (Icon::Search, "Searched the web".into(), arg(&["query"])),
         "Todo" => {
@@ -381,6 +383,7 @@ fn tool_card(ui: &mut egui::Ui, call: &ToolCall, output: Option<&str>, live: boo
         // Nothing has changed yet, or it did not work.
         "Bash" => "Run".into(),
         "Search" => "Search".into(),
+        "Glob" => "Find files".into(),
         "WebSearch" => "Search the web".into(),
         "Fetch" => "Fetch".into(),
         "Edit" | "Write" => call.name.clone(),
@@ -501,7 +504,7 @@ fn tool_details(ui: &mut egui::Ui, call: &ToolCall, output: &str) {
                 .map_or("text", |(_, extension)| extension);
             markdown::code_block(ui, language, content);
         }
-        ("Read" | "Search" | "Fetch" | "WebSearch", ..) => {}
+        ("Read" | "Search" | "Glob" | "Fetch" | "WebSearch", ..) => {}
         _ => {
             let pretty = serde_json::to_string_pretty(&args).unwrap_or_default();
             markdown::code_block(ui, "json", &pretty);

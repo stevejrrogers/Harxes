@@ -291,6 +291,7 @@ pub fn assemble_with_workspace(
     let mut agent_loop = AgentLoop::new(llm, shell, fsys)
         .with_working_directory(workspace.unwrap_or_else(|| std::path::Path::new(".")))
         .with_tools_enabled(tools_enabled)
+        .with_fallback_models(config.fallback_models.clone())
         .with_bash_approval(require_bash_approval)
         .with_write_approval(tools_enabled)
         .with_tool_hooks(config.pre_tool_hook.clone(), config.post_tool_hook.clone());
