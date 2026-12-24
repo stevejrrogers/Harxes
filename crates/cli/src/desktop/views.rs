@@ -215,6 +215,7 @@ impl DesktopApp {
 
     pub(crate) fn render_header(&mut self, ctx: &egui::Context) {
         let mut next_mode = None;
+        let mut rename = None;
         egui::TopBottomPanel::top("header")
             .exact_height(HEADER_HEIGHT)
             .show_separator_line(false)
@@ -245,8 +246,14 @@ impl DesktopApp {
                 if let Some(title) = self.title(&self.chat.id) {
                     let width = left.available_width();
                     let galley =
-                        widgets::elided(&left, title, theme::medium(13.5), pal().text_dim, width);
-                    left.label(galley);
+                        widgets::elided(&left, title, theme::semibold(14.0), pal().text, width);
+                    let label = left
+                        .add(egui::Label::new(galley).sense(egui::Sense::click()))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(format!("{title}\nClick to rename"));
+                    if label.clicked() {
+                        rename = Some(title.to_string());
+                    }
                 }
 
                 let mut center = ui.new_child(
@@ -290,6 +297,10 @@ impl DesktopApp {
                     }
                 });
             });
+        if let Some(title) = rename {
+            self.sidebar_open = true;
+            self.renaming = Some((self.chat.id.clone(), title));
+        }
         if let Some(coding) = next_mode {
             self.set_coding(coding);
         }

@@ -159,7 +159,11 @@ impl SessionStorePort for JsonSessionStore {
             .map_err(|e| SessionStoreError::Io(e.to_string()))?;
         // Atomic: write a temp file, then rename, so a crash mid-write can't
         // leave a truncated session that load() would treat as absent.
-        let tmp = path.with_extension("json.tmp");
+        // Each save has its own temp file: a finished reply can be stored from
+        // a worker while the window stores the same chat.
+        static SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let number = SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("{}-{number}.tmp", std::process::id()));
         fs::write(&tmp, raw).map_err(|e| SessionStoreError::Io(e.to_string()))?;
         fs::rename(&tmp, &path).map_err(|e| SessionStoreError::Io(e.to_string()))
     }

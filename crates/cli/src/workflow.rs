@@ -357,12 +357,37 @@ pub fn session_title(record: &SessionRecord) -> String {
 }
 
 pub fn title_from_message(message: &str) -> String {
-    let length = message.chars().count();
-    let title: String = message.chars().take(36).collect();
-    if length > 36 {
-        format!("{title}...")
-    } else {
-        title
+    const LONGEST: usize = 48;
+    let line = message.lines().find(|line| !line.trim().is_empty());
+    let line = line.unwrap_or_default().trim_start_matches(['#', '>', ' ']);
+    let text = line.replace('`', "");
+    let mut title = String::new();
+    let mut length = 0;
+    for word in text.split_whitespace() {
+        let count = word.chars().count();
+        if length > 0 && length + 1 + count > LONGEST {
+            let kept = title.trim_end_matches([',', ';', ':', '-']).len();
+            title.truncate(kept);
+            title.push('…');
+            break;
+        }
+        if length > 0 {
+            title.push(' ');
+            length += 1;
+        }
+        // Only a single endless word, such as a link, is cut inside.
+        title.extend(word.chars().take(LONGEST));
+        length += count.min(LONGEST);
+        // One sentence says what the chat is about.
+        if word.ends_with(['.', '?', '!']) && length >= 12 {
+            break;
+        }
+    }
+    let title = title.trim_end_matches('.');
+    let mut chars = title.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => "New chat".into(),
     }
 }
 
@@ -494,17 +519,18 @@ mod tests {
     }
 
     #[test]
-    fn title_uses_the_first_36_characters() {
-        assert_eq!(title_from_message("A short question"), "A short question");
+    fn titles_are_whole_words_from_the_first_sentence() {
+        let title = title_from_message;
+        assert_eq!(title("sửa lỗi đăng nhập"), "Sửa lỗi đăng nhập");
         assert_eq!(
-            title_from_message("This is a longer question that should be shortened"),
-            "This is a longer question that shoul..."
+            title("Fix the `login` page. Then run the tests."),
+            "Fix the login page"
         );
-    }
-
-    #[test]
-    fn title_truncation_respects_unicode_characters() {
-        let title = title_from_message(&"é".repeat(38));
-        assert_eq!(title, format!("{}...", "é".repeat(36)));
+        assert_eq!(
+            title("Make a 3-step checklist, then in src/main.rs add a farewell function"),
+            "Make a 3-step checklist, then in src/main.rs add…"
+        );
+        assert_eq!(title(&"é".repeat(80)).chars().count(), 48);
+        assert_eq!(title("  \n"), "New chat");
     }
 }

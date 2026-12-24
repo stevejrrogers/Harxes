@@ -321,14 +321,17 @@ impl Chat {
             }
         });
         let model = self.model.clone();
+        let (store, id, usage) = (env.store.clone(), self.id.clone(), self.usage.clone());
         self.spawn(env, false, async move {
-            TurnOutcome::Reply(
-                agent
-                    .continue_chat_stream(&provider, &model, &history, &message, &limits, on_delta)
-                    .await
-                    .map(Box::new)
-                    .map_err(|error| error.to_string()),
-            )
+            let result = agent
+                .continue_chat_stream(&provider, &model, &history, &message, &limits, on_delta)
+                .await;
+            if let Ok(result) = &result {
+                // Saved here too: the window may be stalled or closed before
+                // it gets to handle the reply. It reports any error itself.
+                let _ = store.save(&finished_record(id, &model, usage, result));
+            }
+            TurnOutcome::Reply(result.map(Box::new).map_err(|error| error.to_string()))
         });
         Ok(())
     }
@@ -504,6 +507,24 @@ impl Chat {
     }
 }
 
+/// The chat as it should be stored once a reply is finished.
+fn finished_record(
+    id: String,
+    model: &str,
+    mut usage: Vec<(String, u64, u64)>,
+    result: &ConversationResult,
+) -> SessionRecord {
+    let outcome = &result.outcome;
+    usage.push((model.into(), outcome.input_tokens, outcome.output_tokens));
+    SessionRecord {
+        id,
+        created_at: String::new(),
+        transcript: with_final_response(result.transcript.clone(), outcome.final_text.clone()),
+        turn_usage: usage,
+        title: None,
+    }
+}
+
 pub fn with_final_response(mut transcript: Vec<Message>, final_text: String) -> Vec<Message> {
     let already_recorded = transcript
         .last()
@@ -529,6 +550,41 @@ mod tests {
     }
 
     #[test]
+    fn the_worker_stores_the_same_chat_as_the_window() {
+        let dir = std::env::temp_dir().join(format!("hx-worker-{}", std::process::id()));
+        let store = JsonSessionStore::new(&dir);
+        let result = ConversationResult {
+            transcript: vec![Message::new(Role::User, "hi")],
+            outcome: harxes_app::usecases::agent_loop::LoopOutcome {
+                final_text: "hello".into(),
+                input_tokens: 5,
+                output_tokens: 2,
+                iterations: 1,
+                usage_total_tokens: 7,
+                context_tokens: 5,
+                context_window: None,
+                truncated_by_guardrail: false,
+                stopped_by_budget: None,
+                budget_warning: None,
+            },
+        };
+        let mut chat = Chat::new();
+        chat.model = "m".into();
+        let stored = finished_record(chat.id.clone(), "m", Vec::new(), &result);
+        chat.finish(TurnOutcome::Reply(Ok(Box::new(result))), &store)
+            .unwrap();
+        let record = store.load(&chat.id).unwrap();
+        let text = |record: &SessionRecord| -> Vec<String> {
+            let messages = record.transcript.iter();
+            messages.map(|m| m.content.clone()).collect()
+        };
+        assert_eq!(text(&record), ["hi", "hello"]);
+        assert_eq!(text(&stored), text(&record));
+        assert_eq!(record.turn_usage, stored.turn_usage);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn compacting_keeps_the_name_of_the_chat() {
         let dir = std::env::temp_dir().join(format!("hx-chat-{}", std::process::id()));
         let store = JsonSessionStore::new(&dir);
@@ -538,7 +594,7 @@ mod tests {
         let summary = TurnOutcome::Compacted(Ok("Login was fixed.".into()));
         chat.finish(summary, &store).unwrap();
         let record = store.load(&chat.id).unwrap();
-        assert_eq!(workflow::session_title(&record), "fix the login page");
+        assert_eq!(workflow::session_title(&record), "Fix the login page");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
