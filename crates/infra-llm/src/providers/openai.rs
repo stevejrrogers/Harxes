@@ -236,7 +236,7 @@ fn process_stream_event(
     content: &mut String,
     reasoning: &mut String,
     tool_calls: &mut BTreeMap<usize, PendingToolCall>,
-    usage: &mut Option<(u64, u64)>,
+    usage: &mut Option<TokenUsage>,
     on_delta: &TextDeltaSink,
 ) -> Result<(), LlmError> {
     if data == "[DONE]" {
@@ -254,7 +254,11 @@ fn process_stream_event(
             .get("completion_tokens")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        *usage = Some((input, output));
+        let cached = tokens
+            .pointer("/prompt_tokens_details/cached_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        *usage = Some(TokenUsage::new(input, output).with_cache(cached, 0));
     }
 
     let Some(choice) = value
@@ -357,6 +361,14 @@ struct Usage {
     prompt_tokens: u64,
     #[serde(default)]
     completion_tokens: u64,
+    #[serde(default)]
+    prompt_tokens_details: PromptDetails,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct PromptDetails {
+    #[serde(default)]
+    cached_tokens: u64,
 }
 
 /// OpenAI Chat Completions API driven adapter with native tool-calling.
@@ -364,6 +376,7 @@ pub struct OpenAiClient {
     http: reqwest::Client,
     base_url: String,
     api_key: String,
+    effort: super::Effort,
 }
 
 impl OpenAiClient {
@@ -378,10 +391,52 @@ impl OpenAiClient {
             // `base_url` is a FULL endpoint URL; do not append path.
             base_url: base_url.into().trim_end_matches('/').to_string(),
             api_key: api_key.into(),
+            effort: Default::default(),
         }
     }
-    fn url(&self) -> String {
-        self.base_url.clone()
+    pub fn with_effort(mut self, level: Option<String>) -> Self {
+        // Chat Completions has no level above `xhigh`.
+        let level = level.map(|level| match level.as_str() {
+            "max" => "xhigh".to_string(),
+            _ => level,
+        });
+        self.effort = super::Effort::new(level);
+        self
+    }
+
+    async fn send(
+        &self,
+        provider: &ProviderId,
+        body: &RequestBody<'_>,
+    ) -> Result<reqwest::Response, LlmError> {
+        let mut request = serde_json::to_value(body)
+            .map_err(|error| LlmError::Request(format!("invalid request: {error}")))?;
+        if let Some(level) = self.effort.for_model(body.model) {
+            request["reasoning_effort"] = level.into();
+        }
+        loop {
+            let response = self
+                .http
+                .post(&self.base_url)
+                .bearer_auth(&self.api_key)
+                .json(&request)
+                .send()
+                .await
+                .map_err(|error| LlmError::Request(format!("transport error: {error}")))?;
+            let error = match super::checked(provider, response).await {
+                Ok(response) => return Ok(response),
+                Err(error) => error,
+            };
+            // Leave out an effort the model does not know, rather than fail.
+            let sent = request.get("reasoning_effort").is_some();
+            if !sent || !super::blames(&error, "effort") {
+                return Err(error);
+            }
+            self.effort.forget_for(body.model);
+            if let Some(request) = request.as_object_mut() {
+                request.remove("reasoning_effort");
+            }
+        }
     }
 }
 
@@ -404,32 +459,7 @@ impl LlmPort for OpenAiClient {
             stream: false,
             stream_options: None,
         };
-        let resp = match self
-            .http
-            .post(self.url())
-            .bearer_auth(&self.api_key)
-            .json(&body)
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => return Err(LlmError::Request(format!("transport error : {e}"))),
-        };
-        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return Err(super::rate_limited(&resp));
-        }
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED
-            || resp.status() == reqwest::StatusCode::FORBIDDEN
-        {
-            return Err(LlmError::Auth {
-                provider: provider.clone(),
-            });
-        }
-        if !resp.status().is_success() {
-            return Err(LlmError::Http {
-                status: resp.status().as_u16(),
-            });
-        }
+        let resp = self.send(provider, &body).await?;
         let rb: ResponseBody = resp
             .json()
             .await
@@ -465,7 +495,9 @@ impl LlmPort for OpenAiClient {
                     .collect();
                 Ok(AgentResponse {
                     content,
-                    usage: TokenUsage::new(rb.usage.prompt_tokens, rb.usage.completion_tokens),
+                    usage: TokenUsage::new(rb.usage.prompt_tokens, rb.usage.completion_tokens)
+                        .with_cache(rb.usage.prompt_tokens_details.cached_tokens, 0),
+                    reasoning: None,
                     tool_calls,
                 })
             }
@@ -494,31 +526,7 @@ impl LlmPort for OpenAiClient {
                 include_usage: true,
             }),
         };
-        let response = self
-            .http
-            .post(self.url())
-            .bearer_auth(&self.api_key)
-            .header("accept", "text/event-stream")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|error| LlmError::Request(format!("transport error: {error}")))?;
-
-        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return Err(super::rate_limited(&response));
-        }
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED
-            || response.status() == reqwest::StatusCode::FORBIDDEN
-        {
-            return Err(LlmError::Auth {
-                provider: provider.clone(),
-            });
-        }
-        if !response.status().is_success() {
-            return Err(LlmError::Http {
-                status: response.status().as_u16(),
-            });
-        }
+        let response = self.send(provider, &body).await?;
 
         let mut content = String::new();
         let mut reasoning = String::new();
@@ -559,13 +567,13 @@ impl LlmPort for OpenAiClient {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let (input_tokens, output_tokens) = reported_usage.unwrap_or_else(|| {
+        let usage = reported_usage.unwrap_or_else(|| {
             let output_bytes = content.len()
                 + tool_calls
                     .iter()
                     .map(|call| call.name.len() + call.arguments.len())
                     .sum::<usize>();
-            (
+            TokenUsage::new(
                 estimate_tokens(messages, tools),
                 (output_bytes.div_ceil(3)) as u64,
             )
@@ -573,8 +581,9 @@ impl LlmPort for OpenAiClient {
 
         Ok(AgentResponse {
             content,
-            usage: TokenUsage::new(input_tokens, output_tokens),
+            usage,
             tool_calls,
+            reasoning: None,
         })
     }
 }
@@ -708,7 +717,7 @@ mod tests {
         assert_eq!(call.id, "call_1");
         assert_eq!(call.name, "workspace_read");
         assert_eq!(call.arguments, r#"{"path":"src/lib.rs"}"#);
-        assert_eq!(usage, Some((7, 3)));
+        assert_eq!(usage, Some(TokenUsage::new(7, 3)));
         assert_eq!(*deltas.lock().unwrap(), ["Hello ", "world"]);
     }
 }

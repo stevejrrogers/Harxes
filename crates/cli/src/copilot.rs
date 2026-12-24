@@ -12,6 +12,7 @@ use copilot_sdk::types::{
 };
 use copilot_sdk::{Client, ClientMode, ClientOptions, OwnedRuntimeOptions, RuntimeConnection};
 use harxes_app::ports::{AgentPort, ConversationResult};
+use harxes_app::services::hooks::ToolHooks;
 use harxes_app::usecases::agent_loop::{LoopLimits, LoopOutcome};
 use harxes_core_domain::domain::services::tool_protocol::{
     clip_output, glob_parameters, parse_args, parse_todo, todo_parameters, ParsedArgs, ToolId,
@@ -19,11 +20,12 @@ use harxes_core_domain::domain::services::tool_protocol::{
 };
 use harxes_core_domain::domain::value_objects::{ImageRef, Message, ProviderId, Role, ToolCall};
 use harxes_core_domain::ports::{
-    CommandOutput, FileSystemPort, ImageStorePort, ShellExitStatus, ShellPort, TextDeltaSink,
-    ToolBackendPort, ToolObserver,
+    CommandOutput, ConfigStorePort, FileSystemPort, ImageStorePort, ShellExitStatus, ShellPort,
+    TextDeltaSink, ToolBackendPort, ToolObserver,
 };
 use harxes_infra_fs::images::ImageStore;
 use harxes_infra_fs::WorkspaceFileSystem;
+use harxes_infra_session::JsonConfigStore;
 use harxes_infra_shell::TokioCommandShell;
 use serde_json::{json, Value};
 use tokio::process::Command as TokioCommand;
@@ -238,6 +240,7 @@ struct WorkspaceTools {
     shell: TokioCommandShell,
     web: harxes_infra_web::WebBackend,
     images: ImageStore,
+    hooks: ToolHooks,
     approval_gate: Arc<crate::compose::ApprovalGate>,
     decider: Arc<crate::compose::GateDecider>,
 }
@@ -616,8 +619,21 @@ impl WorkspaceTools {
 #[async_trait]
 impl ToolHandler for WorkspaceTools {
     async fn call(&self, invocation: ToolInvocation) -> Result<ToolResult, copilot_sdk::Error> {
-        Ok(match self.call_tool(invocation).await? {
-            ToolResult::Text(text) => ToolResult::Text(clip_output(text)),
+        let name = tool_label(&invocation.tool_name);
+        let arguments = invocation.arguments.to_string();
+        if let Some(blocked) = self.hooks.before(&name, &arguments).await {
+            return Ok(ToolResult::Text(blocked));
+        }
+        let result = self.call_tool(invocation).await?;
+        let failure = self.hooks.after(&name, &arguments).await;
+        Ok(match result {
+            ToolResult::Text(mut text) => {
+                if let Some(failure) = failure {
+                    text.push('\n');
+                    text.push_str(&failure);
+                }
+                ToolResult::Text(clip_output(text))
+            }
             other => other,
         })
     }
@@ -647,6 +663,7 @@ pub struct CopilotAgent {
     /// The session of the previous turn. A follow-up in the same conversation
     /// continues it, so the model keeps real turns instead of a pasted log.
     warm: std::sync::Mutex<Option<WarmSession>>,
+    config: harxes_core_domain::ports::HarxesConfig,
 }
 
 struct WarmSession {
@@ -769,6 +786,7 @@ impl TurnLog {
         transcript.push(Message::new(Role::Assistant, self.final_text.clone()));
         ConversationResult {
             outcome: LoopOutcome {
+                cost_usd: None,
                 final_text: self.final_text,
                 iterations,
                 usage_total_tokens: self.input_tokens + self.output_tokens,
@@ -871,6 +889,7 @@ impl CopilotAgent {
             client: tokio::sync::Mutex::new(None),
             observer,
             warm: std::sync::Mutex::new(None),
+            config: JsonConfigStore::new(crate::compose::default_config_dir()).load(),
         }
     }
 
@@ -1002,6 +1021,12 @@ impl CopilotAgent {
                 permissions.with_on_request(Arc::new(GatePermissions(self.approval_gate.clone())))
             });
 
+        // "auto" picks a model itself, which may not know the effort.
+        let named = !matches!(model_id.trim(), "" | "auto");
+        if let Some(effort) = self.config.reasoning_effort.as_deref().filter(|_| named) {
+            config.inference.reasoning_effort = Some(effort.to_string());
+        }
+
         // MCP servers from .harxes/mcp.json (project) or ~/.harxes/mcp.json:
         // the Copilot runtime manages them natively.
         {
@@ -1034,6 +1059,11 @@ impl CopilotAgent {
                 shell: TokioCommandShell::new(120),
                 web: Default::default(),
                 images: ImageStore::new(crate::compose::default_config_dir()),
+                hooks: ToolHooks::new(
+                    Arc::new(TokioCommandShell::new(120)),
+                    workspace.clone(),
+                    self.config.all_hooks(),
+                ),
                 approval_gate: self.approval_gate.clone(),
                 decider: self.decider.clone(),
             });

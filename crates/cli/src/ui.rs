@@ -208,9 +208,3 @@ pub fn context_window(model: &str) -> u64 {
         128_000
     }
 }
-
-/// Cost in USD from real per-direction list prices.
-pub fn cost_usd(model: &str, input_tokens: u64, output_tokens: u64) -> f64 {
-    use harxes_core_domain::domain::value_objects::{model_pricing, usage_cost};
-    usage_cost(model_pricing(model), input_tokens, output_tokens)
-}

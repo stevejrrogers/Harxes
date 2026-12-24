@@ -39,6 +39,8 @@ pub struct LoopOutcome {
     pub usage_total_tokens: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// At list prices, when the provider reports enough to tell.
+    pub cost_usd: Option<f64>,
     /// Prompt size of the last model call: how full the context is now.
     pub context_tokens: u64,
     /// Context limit reported by the provider, when it reports one.
@@ -118,6 +120,7 @@ struct SubShared {
     input_tokens: std::sync::atomic::AtomicU64,
     output_tokens: std::sync::atomic::AtomicU64,
     remaining_budget: std::sync::Mutex<harxes_core_domain::domain::value_objects::TokenBudget>,
+    cost_usd: std::sync::Mutex<f64>,
 }
 
 pub struct AgentLoop {
@@ -135,8 +138,7 @@ pub struct AgentLoop {
     fallback_models: Vec<String>,
     images: Option<Arc<dyn harxes_core_domain::ports::ImageStorePort>>,
     backends: Vec<Arc<dyn harxes_core_domain::ports::ToolBackendPort>>,
-    pre_tool_hook: Option<String>,
-    post_tool_hook: Option<String>,
+    hooks: Option<crate::services::hooks::ToolHooks>,
     /// Subagent nesting depth: 0 = top-level; subagents may not spawn more.
     depth: u8,
     sub_shared: Arc<SubShared>,
@@ -163,8 +165,7 @@ impl AgentLoop {
             fallback_models: Vec::new(),
             images: None,
             backends: Vec::new(),
-            pre_tool_hook: None,
-            post_tool_hook: None,
+            hooks: None,
             depth: 0,
             sub_shared: Arc::new(SubShared::default()),
         }
@@ -250,9 +251,12 @@ impl AgentLoop {
 
     /// Shell hooks around every tool call: `pre` blocks the call on non-zero
     /// exit; `post` is informational.
-    pub fn with_tool_hooks(mut self, pre: Option<String>, post: Option<String>) -> Self {
-        self.pre_tool_hook = pre;
-        self.post_tool_hook = post;
+    pub fn with_tool_hooks(mut self, hooks: harxes_core_domain::ports::HooksConfig) -> Self {
+        let directory = self.working_directory.clone();
+        let shell = self.shell.clone();
+        self.hooks = Some(crate::services::hooks::ToolHooks::new(
+            shell, directory, hooks,
+        ));
         self
     }
 
@@ -297,8 +301,7 @@ impl AgentLoop {
             fallback_models: self.fallback_models.clone(),
             images: self.images.clone(),
             backends: self.backends.clone(),
-            pre_tool_hook: self.pre_tool_hook.clone(),
-            post_tool_hook: self.post_tool_hook.clone(),
+            hooks: self.hooks.clone(),
             depth: self.depth + 1,
             sub_shared: Arc::new(SubShared::default()),
         };
@@ -336,35 +339,12 @@ impl AgentLoop {
                 self.sub_shared
                     .output_tokens
                     .fetch_add(outcome.output_tokens, Ordering::Relaxed);
+                if let Ok(mut spent) = self.sub_shared.cost_usd.lock() {
+                    *spent += outcome.cost_usd.unwrap_or_default();
+                }
                 outcome.final_text
             }
             Err(e) => format!("subagent failed: {e}"),
-        }
-    }
-
-    /// Run a hook command via the shell with tool metadata in the env. Returns
-    /// Err(output) when the hook exits non-zero.
-    async fn run_hook(&self, hook: &str, tool: &str, args: &str) -> Result<(), String> {
-        use harxes_core_domain::ports::ShellExitStatus;
-        let env = [
-            ("HARXES_TOOL".to_string(), tool.to_string()),
-            ("HARXES_TOOL_ARGS".to_string(), args.to_string()),
-        ];
-        let working_directory = self.working_directory.display().to_string();
-        match self
-            .shell
-            .run_command_with_env(&working_directory, hook, &env)
-            .await
-        {
-            Ok(out) => match out.exit_status {
-                ShellExitStatus::Success => Ok(()),
-                _ => Err(if out.stderr.trim().is_empty() {
-                    out.stdout.trim().to_string()
-                } else {
-                    out.stderr.trim().to_string()
-                }),
-            },
-            Err(e) => Err(e.to_string()),
         }
     }
 
@@ -381,12 +361,8 @@ impl AgentLoop {
                 &Self::preview(call.arguments.as_str(), 80),
             );
         }
-        if let Some(hook) = &self.pre_tool_hook {
-            if let Err(output) = self
-                .run_hook(hook, call.name.as_str(), call.arguments.as_str())
-                .await
-            {
-                let blocked = format!("blocked by pre-tool hook: {output}");
+        if let Some(hooks) = &self.hooks {
+            if let Some(blocked) = hooks.before(&call.name, &call.arguments).await {
                 if let Some(obs) = &self.observer {
                     obs.on_tool_result(call.name.as_str(), &Self::preview(&blocked, 100));
                 }
@@ -398,12 +374,8 @@ impl AgentLoop {
                 .is_some();
         if !is_builtin {
             if let Some(backend) = self.backends.iter().find(|b| b.owns(&call.name)) {
-                let result = self.call_backend(backend.as_ref(), call).await;
-                if let Some(hook) = &self.post_tool_hook {
-                    let _ = self
-                        .run_hook(hook, call.name.as_str(), call.arguments.as_str())
-                        .await;
-                }
+                let mut result = self.call_backend(backend.as_ref(), call).await;
+                self.add_hook_output(call, &mut result).await;
                 if let Some(obs) = &self.observer {
                     obs.on_tool_result(call.name.as_str(), &Self::preview(&result.text, 100));
                 }
@@ -457,16 +429,22 @@ impl AgentLoop {
             },
             None => format!("unknown tool '{}'", call.name),
         };
-        let result = ToolOutput { text, images };
-        if let Some(hook) = &self.post_tool_hook {
-            let _ = self
-                .run_hook(hook, call.name.as_str(), call.arguments.as_str())
-                .await;
-        }
+        let mut result = ToolOutput { text, images };
+        self.add_hook_output(call, &mut result).await;
         if let Some(obs) = &self.observer {
             obs.on_tool_result(call.name.as_str(), &Self::preview(&result.text, 100));
         }
         result
+    }
+
+    async fn add_hook_output(&self, call: &ToolCall, result: &mut ToolOutput) {
+        let Some(hooks) = &self.hooks else {
+            return;
+        };
+        if let Some(output) = hooks.after(&call.name, &call.arguments).await {
+            result.text.push('\n');
+            result.text.push_str(&output);
+        }
     }
 
     /// Report a finished step. A subagent's steps stay private to it.
@@ -768,7 +746,7 @@ impl AgentLoop {
             .iter()
             .map(String::as_str)
             .filter(|other| *other != model_id);
-        let mut pricing = harxes_core_domain::domain::value_objects::model_pricing(model_id);
+        let mut cost = 0f64;
 
         loop {
             if iterations >= limits.max_iterations {
@@ -840,12 +818,6 @@ impl AgentLoop {
                     first_error.get_or_insert(error);
                     notice = Some(format!("{model_id} kept failing, so {next} took over."));
                     model = next;
-                    let price = harxes_core_domain::domain::value_objects::model_pricing(model);
-                    // One price covers the whole run: never underestimate.
-                    pricing.input_usd_per_mtok =
-                        pricing.input_usd_per_mtok.max(price.input_usd_per_mtok);
-                    pricing.output_usd_per_mtok =
-                        pricing.output_usd_per_mtok.max(price.output_usd_per_mtok);
                     attempt = 0;
                     (note, 0)
                 };
@@ -867,6 +839,7 @@ impl AgentLoop {
             total_tokens += resp.usage.total_tokens;
             total_input += resp.usage.input_tokens;
             total_output += resp.usage.output_tokens;
+            cost += harxes_core_domain::domain::value_objects::usage_cost(model, &resp.usage);
             context_tokens = resp.usage.input_tokens;
             // Cap checks: the response is already paid for, so when the model
             // answered with text only, keep that answer and just mark why we
@@ -876,10 +849,7 @@ impl AgentLoop {
                 cap_hit = true;
             }
             {
-                use harxes_core_domain::domain::value_objects::{
-                    check_budget, usage_cost, BudgetVerdict,
-                };
-                let cost = usage_cost(pricing, total_input, total_output);
+                use harxes_core_domain::domain::value_objects::{check_budget, BudgetVerdict};
                 match check_budget(cost, total_tokens, &limits.budget) {
                     BudgetVerdict::Exceeded(reason) => {
                         stopped_by_budget = Some(reason);
@@ -892,7 +862,10 @@ impl AgentLoop {
             if cap_hit {
                 iterations += 1;
                 if resp.tool_calls.is_empty() && !resp.content.is_empty() {
-                    transcript.push(Message::new(Role::Assistant, resp.content.clone()));
+                    transcript.push(
+                        Message::new(Role::Assistant, resp.content.clone())
+                            .with_reasoning(resp.reasoning),
+                    );
                     self.persist_session(&transcript);
                     let out = LoopOutcome {
                         final_text: resp.content,
@@ -900,6 +873,7 @@ impl AgentLoop {
                         usage_total_tokens: total_tokens,
                         input_tokens: total_input,
                         output_tokens: total_output,
+                        cost_usd: Some(cost),
                         context_tokens,
                         context_window: None,
                         truncated_by_guardrail: stopped_by_budget.is_none(),
@@ -914,6 +888,12 @@ impl AgentLoop {
             iterations += 1;
 
             if resp.tool_calls.is_empty() {
+                if !resp.content.trim().is_empty() {
+                    transcript.push(
+                        Message::new(Role::Assistant, resp.content.clone())
+                            .with_reasoning(resp.reasoning),
+                    );
+                }
                 self.persist_session(&transcript);
                 let out = LoopOutcome {
                     final_text: resp.content.clone(),
@@ -921,6 +901,7 @@ impl AgentLoop {
                     usage_total_tokens: total_tokens,
                     input_tokens: total_input,
                     output_tokens: total_output,
+                    cost_usd: Some(cost),
                     context_tokens,
                     context_window: None,
                     truncated_by_guardrail: truncated,
@@ -932,11 +913,10 @@ impl AgentLoop {
 
             // Publish the remaining budget for any subagents spawned below.
             {
-                use harxes_core_domain::domain::value_objects::{usage_cost, TokenBudget};
-                let spent = usage_cost(pricing, total_input, total_output);
+                use harxes_core_domain::domain::value_objects::TokenBudget;
                 if let Ok(mut b) = self.sub_shared.remaining_budget.lock() {
                     *b = TokenBudget {
-                        max_cost_usd: limits.budget.max_cost_usd.map(|c| (c - spent).max(0.0)),
+                        max_cost_usd: limits.budget.max_cost_usd.map(|c| (c - cost).max(0.0)),
                         max_tokens: limits
                             .budget
                             .max_tokens
@@ -948,6 +928,7 @@ impl AgentLoop {
             // calls in one turn run concurrently (results keep call order).
             let mut step = Message::assistant_with_tools(resp.tool_calls.clone());
             step.content = resp.content.clone();
+            step.reasoning = resp.reasoning.clone();
             self.publish(&step);
             transcript.push(step);
             let outputs =
@@ -971,6 +952,9 @@ impl AgentLoop {
                 total_input += si;
                 total_output += so;
                 total_tokens += si + so;
+                if let Ok(mut spent) = self.sub_shared.cost_usd.lock() {
+                    cost += std::mem::take(&mut *spent);
+                }
             }
         }
 
@@ -985,6 +969,7 @@ impl AgentLoop {
                 usage_total_tokens: total_tokens,
                 input_tokens: total_input,
                 output_tokens: total_output,
+                cost_usd: Some(cost),
                 context_tokens,
                 context_window: None,
                 truncated_by_guardrail: truncated,
@@ -1209,6 +1194,7 @@ mod tests {
             AgentResponse {
                 content: String::new(),
                 usage: Default::default(),
+                reasoning: None,
                 tool_calls: vec![bash],
             },
             AgentResponse::text("all done", Default::default()),
@@ -1380,6 +1366,7 @@ mod tests {
             AgentResponse {
                 content: String::new(),
                 usage: Default::default(),
+                reasoning: None,
                 tool_calls: vec![spawn],
             },
             // subagent turn: final report (no tools)
@@ -1442,6 +1429,7 @@ mod tests {
             AgentResponse {
                 content: String::new(),
                 usage: Default::default(),
+                reasoning: None,
                 tool_calls: vec![bash],
             },
             AgentResponse::text("done", Default::default()),
@@ -1451,7 +1439,13 @@ mod tests {
             Arc::new(HookShell),
             Arc::new(FakeFs),
         )
-        .with_tool_hooks(Some("block-tools".into()), None);
+        .with_tool_hooks(harxes_core_domain::ports::HooksConfig {
+            pre_tool: vec![harxes_core_domain::ports::HookRule {
+                matcher: "Bash|Read|Write|Edit".into(),
+                command: "block-tools".into(),
+            }],
+            post_tool: vec![],
+        });
         let pid = ProviderId::new("x").unwrap();
         use crate::ports::AgentPort;
         let res = AgentPort::continue_chat(
@@ -1486,6 +1480,7 @@ mod tests {
             AgentResponse {
                 content: String::new(),
                 usage: TokenUsage::new(1_000, 1_000),
+                reasoning: None,
                 tool_calls: vec![bash],
             },
             AgentResponse::text("should never be reached", Default::default()),
@@ -1520,6 +1515,7 @@ mod tests {
         let response = AgentResponse {
             content: String::new(),
             usage: Default::default(),
+            reasoning: None,
             tool_calls: vec![ToolCall {
                 id: "c1".into(),
                 name: "Read".into(),
@@ -1547,6 +1543,7 @@ mod tests {
         let resp = AgentResponse {
             content: String::new(),
             usage: Default::default(),
+            reasoning: None,
             tool_calls: vec![tc()],
         };
         // script returns the same response regardless by being long; instead use empty queue => but empty returns text.
@@ -1781,6 +1778,7 @@ mod tests {
         let step = AgentResponse {
             content: String::new(),
             usage: Default::default(),
+            reasoning: None,
             tool_calls: vec![read("1", "ok.PNG"), read("2", "bad.png")],
         };
         let llm = Arc::new(FakeLlmScript(Mutex::new(vec![step])));
@@ -1872,6 +1870,7 @@ mod tests {
         let step = |id: &str| AgentResponse {
             content: String::new(),
             usage: Default::default(),
+            reasoning: None,
             tool_calls: vec![ToolCall {
                 id: id.into(),
                 name: "Read".into(),

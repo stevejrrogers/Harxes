@@ -35,6 +35,9 @@ enum RequestContentBlock {
     Image {
         source: ImageSource,
     },
+    /// Thinking, exactly as it was received.
+    #[serde(untagged)]
+    Raw(Value),
 }
 
 #[derive(Serialize)]
@@ -99,6 +102,15 @@ fn to_api_message(message: &Message) -> Result<ApiMessage, String> {
     };
 
     if message.role == Role::Assistant {
+        // None of it when another provider wrote this message.
+        let thinking = message.reasoning.as_deref().unwrap_or_default();
+        let thinking: Vec<Value> = serde_json::from_str(thinking).unwrap_or_default();
+        content.extend(
+            thinking
+                .into_iter()
+                .filter(is_thinking)
+                .map(RequestContentBlock::Raw),
+        );
         if !message.content.is_empty() {
             content.push(RequestContentBlock::Text {
                 text: message.content.clone(),
@@ -140,7 +152,7 @@ struct RequestBody<'a> {
 
 #[derive(serde::Deserialize)]
 struct ResponseBody {
-    content: Vec<ContentBlock>,
+    content: Vec<Value>,
     usage: Usage,
     #[serde(default)]
     stop_reason: Option<String>,
@@ -159,11 +171,22 @@ struct ContentBlock {
 #[derive(serde::Deserialize)]
 struct Usage {
     input_tokens: u64,
+    #[serde(default)]
     output_tokens: u64,
     #[serde(default)]
     cache_creation_input_tokens: Option<u64>,
     #[serde(default)]
     cache_read_input_tokens: Option<u64>,
+}
+
+impl Usage {
+    /// `input_tokens` leaves out what the cache handled; the total does not.
+    fn total(&self) -> TokenUsage {
+        let read = self.cache_read_input_tokens.unwrap_or(0);
+        let written = self.cache_creation_input_tokens.unwrap_or(0);
+        TokenUsage::new(self.input_tokens + read + written, self.output_tokens)
+            .with_cache(read, written)
+    }
 }
 
 /// Mark the end of the system prompt and of the conversation as cacheable, so
@@ -222,7 +245,8 @@ fn process_stream_event(
     data: &str,
     content: &mut String,
     tool_calls: &mut BTreeMap<usize, PendingToolCall>,
-    input_tokens: &mut Option<u64>,
+    thinking: &mut BTreeMap<usize, Value>,
+    input: &mut Option<TokenUsage>,
     output_tokens: &mut Option<u64>,
     on_delta: &TextDeltaSink,
 ) -> Result<(), LlmError> {
@@ -230,18 +254,10 @@ fn process_stream_event(
         .map_err(|error| LlmError::Request(format!("invalid Anthropic stream event: {error}")))?;
     match value.get("type").and_then(Value::as_str) {
         Some("message_start") => {
-            *input_tokens = value
-                .get("message")
-                .and_then(|message| message.get("usage"))
-                .and_then(|usage| {
-                    // `input_tokens` leaves out what the cache handled.
-                    let count = |key: &str| usage.get(key).and_then(Value::as_u64);
-                    Some(
-                        count("input_tokens")?
-                            + count("cache_creation_input_tokens").unwrap_or(0)
-                            + count("cache_read_input_tokens").unwrap_or(0),
-                    )
-                });
+            let reported = value.pointer("/message/usage").cloned();
+            let reported: Option<Usage> =
+                reported.and_then(|usage| serde_json::from_value(usage).ok());
+            *input = reported.map(|usage| usage.total());
         }
         Some("content_block_start") => {
             if let (Some(index), Some(block)) = (
@@ -251,6 +267,9 @@ fn process_stream_event(
                     .and_then(|index| usize::try_from(index).ok()),
                 value.get("content_block"),
             ) {
+                if is_thinking(block) {
+                    thinking.insert(index, block.clone());
+                }
                 if block.get("type").and_then(Value::as_str) == Some("tool_use") {
                     let pending = tool_calls.entry(index).or_default();
                     pending.id = block.get("id").and_then(Value::as_str).map(str::to_string);
@@ -273,6 +292,14 @@ fn process_stream_event(
                         if let Some(text) = delta.get("text").and_then(Value::as_str) {
                             content.push_str(text);
                             on_delta(text.to_string());
+                        }
+                    }
+                    Some(kind @ ("thinking_delta" | "signature_delta")) => {
+                        let field = kind.trim_end_matches("_delta");
+                        let block = index.and_then(|index| thinking.get_mut(&index));
+                        if let (Some(block), Some(more)) = (block, delta[field].as_str()) {
+                            let so_far = block[field].as_str().unwrap_or_default();
+                            block[field] = format!("{so_far}{more}").into();
                         }
                     }
                     Some("input_json_delta") => {
@@ -323,12 +350,15 @@ fn process_stream_event(
 
 /// Enough for a large file in one `Write`; every current model allows it.
 const DEFAULT_MAX_TOKENS: u32 = 32_000;
+/// Thinking counts toward the limit, so hard thinking needs more room.
+const HARD_THINKING_MAX_TOKENS: u32 = 64_000;
 
 /// Anthropic Messages API driven adapter.
 pub struct AnthropicClient {
     http: reqwest::Client,
     base_url: String,
     api_key: String,
+    effort: super::Effort,
 }
 
 impl AnthropicClient {
@@ -344,12 +374,76 @@ impl AnthropicClient {
             // Do NOT append any path here to avoid double-path bugs.
             base_url: base_url.into().trim_end_matches('/').to_string(),
             api_key: api_key.into(),
+            effort: Default::default(),
         }
     }
 
-    fn url(&self) -> String {
-        self.base_url.clone()
+    pub fn with_effort(mut self, level: Option<String>) -> Self {
+        self.effort = super::Effort::new(level);
+        self
     }
+
+    /// Send a request. What the model does not accept is left out once, rather
+    /// than failing the whole chat.
+    async fn send(
+        &self,
+        provider: &ProviderId,
+        body: &RequestBody<'_>,
+    ) -> Result<reqwest::Response, LlmError> {
+        let mut request = with_cache_marks(body)?;
+        if let Some(level) = self.effort.for_model(body.model) {
+            request["output_config"] = serde_json::json!({ "effort": level });
+            if matches!(level, "xhigh" | "max") {
+                request["max_tokens"] = HARD_THINKING_MAX_TOKENS.into();
+            }
+        }
+        loop {
+            let response = self
+                .http
+                .post(&self.base_url)
+                .header("x-api-key", &self.api_key)
+                .header("anthropic-version", "2023-06-01")
+                .json(&request)
+                .send()
+                .await
+                .map_err(|error| LlmError::Request(format!("transport error: {error}")))?;
+            let error = match super::checked(provider, response).await {
+                Ok(response) => return Ok(response),
+                Err(error) => error,
+            };
+            if super::blames(&error, "effort") && request.get("output_config").is_some() {
+                self.effort.forget_for(body.model);
+                if let Some(request) = request.as_object_mut() {
+                    request.remove("output_config");
+                }
+            } else if !(super::blames(&error, "thinking") && drop_thinking(&mut request)) {
+                return Err(error);
+            }
+        }
+    }
+}
+
+/// Take all earlier thinking out of a request. Leaving out only some of it is
+/// refused; leaving out all of it is not. False when there was none.
+fn drop_thinking(request: &mut Value) -> bool {
+    let mut dropped = false;
+    for message in request["messages"].as_array_mut().into_iter().flatten() {
+        if let Some(content) = message["content"].as_array_mut() {
+            let before = content.len();
+            content.retain(|block| !is_thinking(block));
+            dropped |= content.len() < before;
+        }
+    }
+    dropped
+}
+
+fn is_thinking(block: &Value) -> bool {
+    let kind = block["type"].as_str().unwrap_or_default();
+    matches!(kind, "thinking" | "redacted_thinking")
+}
+
+fn thinking_json(blocks: Vec<Value>) -> Option<String> {
+    (!blocks.is_empty()).then(|| Value::Array(blocks).to_string())
 }
 
 #[async_trait]
@@ -391,36 +485,7 @@ impl LlmPort for AnthropicClient {
             stream: false,
         };
 
-        let resp = self
-            .http
-            .post(self.url())
-            .header("x-api-key", &self.api_key)
-            .header("anthropic-version", "2023-06-01")
-            .header("content-type", "application/json")
-            .json(&with_cache_marks(&body)?)
-            .send()
-            .await;
-
-        let resp = match resp {
-            Ok(r) => r,
-            Err(e) => return Err(LlmError::Request(format!("transport error: {e}"))),
-        };
-
-        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return Err(super::rate_limited(&resp));
-        }
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED
-            || resp.status() == reqwest::StatusCode::FORBIDDEN
-        {
-            return Err(LlmError::Auth {
-                provider: provider.clone(),
-            });
-        }
-        if !resp.status().is_success() {
-            return Err(LlmError::Http {
-                status: resp.status().as_u16(),
-            });
-        }
+        let resp = self.send(provider, &body).await?;
 
         let parsed: Result<ResponseBody, _> = resp.json().await;
         let rb = match parsed {
@@ -430,7 +495,14 @@ impl LlmPort for AnthropicClient {
 
         let mut text = Vec::new();
         let mut tool_calls = Vec::new();
+        let mut thinking = Vec::new();
         for block in rb.content {
+            if is_thinking(&block) {
+                thinking.push(block);
+                continue;
+            }
+            let block: ContentBlock = serde_json::from_value(block)
+                .map_err(|error| LlmError::Request(format!("decode error: {error}")))?;
             match block.kind.as_str() {
                 "text" => {
                     if let Some(value) = block.text {
@@ -462,13 +534,9 @@ impl LlmPort for AnthropicClient {
         }
         Ok(AgentResponse {
             content: text.join("\n"),
-            usage: TokenUsage::new(
-                rb.usage.input_tokens
-                    + rb.usage.cache_creation_input_tokens.unwrap_or(0)
-                    + rb.usage.cache_read_input_tokens.unwrap_or(0),
-                rb.usage.output_tokens,
-            ),
+            usage: rb.usage.total(),
             tool_calls,
+            reasoning: thinking_json(thinking),
         })
     }
 
@@ -507,44 +575,20 @@ impl LlmPort for AnthropicClient {
                 .collect(),
             stream: true,
         };
-        let response = self
-            .http
-            .post(self.url())
-            .header("x-api-key", &self.api_key)
-            .header("anthropic-version", "2023-06-01")
-            .header("content-type", "application/json")
-            .header("accept", "text/event-stream")
-            .json(&with_cache_marks(&body)?)
-            .send()
-            .await
-            .map_err(|error| LlmError::Request(format!("transport error: {error}")))?;
-
-        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return Err(super::rate_limited(&response));
-        }
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED
-            || response.status() == reqwest::StatusCode::FORBIDDEN
-        {
-            return Err(LlmError::Auth {
-                provider: provider.clone(),
-            });
-        }
-        if !response.status().is_success() {
-            return Err(LlmError::Http {
-                status: response.status().as_u16(),
-            });
-        }
+        let response = self.send(provider, &body).await?;
 
         let mut content = String::new();
         let mut pending_tools = BTreeMap::new();
-        let mut input_tokens = None;
+        let mut thinking = BTreeMap::new();
+        let mut input = None;
         let mut output_tokens = None;
         crate::sse::read_data_events(response, |data| {
             process_stream_event(
                 data,
                 &mut content,
                 &mut pending_tools,
-                &mut input_tokens,
+                &mut thinking,
+                &mut input,
                 &mut output_tokens,
                 &on_delta,
             )
@@ -574,7 +618,7 @@ impl LlmPort for AnthropicClient {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let input_tokens = input_tokens.unwrap_or_else(|| estimate_tokens(messages, tools));
+        let input = input.unwrap_or_else(|| TokenUsage::new(estimate_tokens(messages, tools), 0));
         let output_tokens = output_tokens.unwrap_or_else(|| {
             let tool_bytes = tool_calls
                 .iter()
@@ -585,8 +629,10 @@ impl LlmPort for AnthropicClient {
 
         Ok(AgentResponse {
             content,
-            usage: TokenUsage::new(input_tokens, output_tokens),
+            usage: TokenUsage::new(input.input_tokens, output_tokens)
+                .with_cache(input.cached_tokens, input.cache_write_tokens),
             tool_calls,
+            reasoning: thinking_json(thinking.into_values().collect()),
         })
     }
 }
@@ -615,6 +661,46 @@ mod tests {
         assert_eq!(result_json["role"], "user");
         assert_eq!(result_json["content"][0]["type"], "tool_result");
         assert_eq!(result_json["content"][0]["tool_use_id"], "call-1");
+    }
+
+    #[test]
+    fn thinking_is_collected_and_sent_back_whole() {
+        let mut thinking = BTreeMap::new();
+        for event in [
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hm"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"x"}}),
+        ] {
+            process_stream_event(
+                &event.to_string(),
+                &mut String::new(),
+                &mut BTreeMap::new(),
+                &mut thinking,
+                &mut None,
+                &mut None,
+                &(Arc::new(|_| {}) as TextDeltaSink),
+            )
+            .unwrap();
+        }
+        let blocks = [
+            json!({"type":"thinking","thinking":"hm","signature":"sig"}),
+            json!({"type":"redacted_thinking","data":"x"}),
+        ];
+        let reasoning = thinking_json(thinking.into_values().collect());
+        let message = Message::new(Role::Assistant, "done").with_reasoning(reasoning);
+        let sent = serde_json::to_value(to_api_message(&message).unwrap()).unwrap();
+        assert_eq!(sent["content"][0], blocks[0]);
+        assert_eq!(sent["content"][1], blocks[1]);
+        assert_eq!(sent["content"][2]["text"], "done");
+
+        let mut request = json!({ "messages": [sent] });
+        assert!(drop_thinking(&mut request));
+        assert_eq!(
+            request["messages"][0]["content"].as_array().unwrap().len(),
+            1
+        );
+        assert!(!drop_thinking(&mut request));
     }
 
     #[test]
@@ -677,6 +763,7 @@ mod tests {
             &event.to_string(),
             &mut String::new(),
             &mut calls,
+            &mut BTreeMap::new(),
             &mut None,
             &mut None,
             &(Arc::new(|_| {}) as TextDeltaSink),
@@ -688,7 +775,8 @@ mod tests {
     fn assembles_streamed_text_tool_input_and_usage() {
         let mut content = String::new();
         let mut tool_calls = BTreeMap::new();
-        let mut input_tokens = None;
+        let mut thinking = BTreeMap::new();
+        let mut input = None;
         let mut output_tokens = None;
         let deltas = Arc::new(Mutex::new(Vec::new()));
         let captured = deltas.clone();
@@ -706,7 +794,8 @@ mod tests {
                 &event.to_string(),
                 &mut content,
                 &mut tool_calls,
-                &mut input_tokens,
+                &mut thinking,
+                &mut input,
                 &mut output_tokens,
                 &on_delta,
             )
@@ -718,7 +807,7 @@ mod tests {
         assert_eq!(call.id.as_deref(), Some("tool-1"));
         assert_eq!(call.name.as_deref(), Some("workspace_read"));
         assert_eq!(call.partial_json, r#"{"path":"src/lib.rs"}"#);
-        assert_eq!(input_tokens, Some(11));
+        assert_eq!(input, Some(TokenUsage::new(11, 0).with_cache(8, 2)));
         assert_eq!(output_tokens, Some(5));
         assert_eq!(*deltas.lock().unwrap(), ["Reading file"]);
     }

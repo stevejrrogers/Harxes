@@ -121,7 +121,13 @@ GitHub `main` có 58 commit phát triển riêng từ 09/08. Chuyển từng tí
 - [x] Model dự phòng (trừ Copilot); chờ 429 theo `retry-after`; lỗi 5xx báo sớm.
 - [x] Rút gọn kết quả công cụ cũ khi gửi lại.
 - [x] Ảnh đầu vào: dán, kéo thả, `@ảnh`, Read đọc ảnh, ảnh từ công cụ MCP.
-- [ ] Mức suy luận (thấp, vừa, cao).
+- [x] Mức suy luận: `/effort` trong terminal, `reasoning_effort` trong config.
+- [ ] Mức suy luận: nút chọn trong app desktop; thử với API thật.
+- [x] Giữ khối suy nghĩ của Claude giữa các bước dùng công cụ.
+- [x] Giá theo bảng tháng 12/2026, tính riêng phần đọc và ghi cache.
+- [x] Hooks theo tên công cụ, cả với Copilot; mẫu lệnh cho phép và cấm.
+- [ ] Responses API của OpenAI: Chat Completions không cho gọi công cụ với một
+  số model GPT-6.
 - [x] Skills theo yêu cầu: bản trong máy đã có sẵn.
 - [x] Đưa Fetch và WebSearch sang đường Copilot.
 - [ ] Hooks theo tên công cụ; mẫu lệnh cho phép và cấm.

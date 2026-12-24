@@ -31,6 +31,10 @@ pub struct Message {
     /// Images sent by the user or returned by a tool.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImageRef>,
+    /// The model's own thinking behind this message, as JSON in its provider's
+    /// format. Sent back unchanged, so that it keeps its train of thought.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
 }
 
 impl Message {
@@ -41,11 +45,17 @@ impl Message {
             tool_calls: vec![],
             tool_call_id: None,
             images: vec![],
+            reasoning: None,
         }
     }
 
     pub fn with_images(mut self, images: Vec<ImageRef>) -> Self {
         self.images = images;
+        self
+    }
+
+    pub fn with_reasoning(mut self, reasoning: Option<String>) -> Self {
+        self.reasoning = reasoning;
         self
     }
 
@@ -57,6 +67,7 @@ impl Message {
             tool_calls,
             tool_call_id: None,
             images: vec![],
+            reasoning: None,
         }
     }
 
@@ -68,6 +79,7 @@ impl Message {
             tool_calls: vec![],
             tool_call_id: Some(call_id.into()),
             images: vec![],
+            reasoning: None,
         }
     }
 }

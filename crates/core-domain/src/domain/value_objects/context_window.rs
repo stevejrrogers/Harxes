@@ -12,6 +12,7 @@ pub fn estimate_tokens(text: &str) -> u64 {
 pub fn message_tokens(m: &Message) -> u64 {
     const IMAGE_TOKENS: u64 = 1_600;
     let mut n = estimate_tokens(&m.content) + m.images.len() as u64 * IMAGE_TOKENS;
+    n += m.reasoning.as_deref().map_or(0, estimate_tokens);
     for tc in &m.tool_calls {
         n += estimate_tokens(&tc.name) + estimate_tokens(&tc.arguments);
     }

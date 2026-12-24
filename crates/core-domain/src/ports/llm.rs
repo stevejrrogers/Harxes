@@ -11,6 +11,8 @@ pub struct AgentResponse {
     pub usage: TokenUsage,
     /// Tool-call requests from the model (empty for a plain text turn).
     pub tool_calls: Vec<ToolCall>,
+    /// See [`Message::reasoning`].
+    pub reasoning: Option<String>,
 }
 
 impl AgentResponse {
@@ -19,6 +21,7 @@ impl AgentResponse {
             content: content.into(),
             usage,
             tool_calls: vec![],
+            reasoning: None,
         }
     }
 }
@@ -28,9 +31,15 @@ pub enum LlmError {
     Request(String),
     /// Non-success HTTP status from the provider, kept typed so retry logic
     /// can decide by status instead of substring-matching free text.
-    Http { status: u16 },
-    Auth { provider: ProviderId },
-    RateLimited { retry_after: Option<u64> },
+    Http {
+        status: u16,
+    },
+    Auth {
+        provider: ProviderId,
+    },
+    RateLimited {
+        retry_after: Option<u64>,
+    },
     Timeout,
 }
 

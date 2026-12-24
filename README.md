@@ -21,7 +21,8 @@ cargo build --release
 | Parallel tools & subagents | Tool calls in one turn run concurrently; the `Agent` tool spawns isolated subagents that inherit the remaining budget. |
 | Web | `Fetch` reads a page as text and `WebSearch` searches without a key. Both ask first; allow a site once or always. |
 | MCP | `.harxes/mcp.json` (or `~/.harxes/mcp.json`) plugs stdio MCP servers into every provider path, Copilot included. Each tool asks before it runs. |
-| Hooks | `pre_tool_hook` / `post_tool_hook` in config; a non-zero pre-hook exit blocks the tool. |
+| Hooks | `hooks.pre_tool` / `hooks.post_tool` in config, each a list of `{"matcher": "Edit\|Write", "command": "..."}`. A failing pre-hook blocks the tool; what a failing post-hook prints goes to the model. |
+| Command rules | `allowed_commands` and `denied_commands` take patterns such as `git push *`. Denied always wins, but it only sees commands written plainly. |
 | Skills & commands | `.harxes/skills/<name>/SKILL.md` (progressive disclosure) and `.harxes/commands/<name>.md` → `/name args`. |
 | Safety | Permission modes (ask, accept edits, plan, skip) and per-command allow lists, colored diffs, fail-closed approvals, workspace-confined writes, `/revert` file checkpoints, `/undo` transcript rollback. |
 

@@ -159,7 +159,10 @@ pub fn load_mcp_config() -> Option<harxes_infra_mcp::McpConfig> {
     harxes_infra_mcp::load_config(&project).or_else(|| harxes_infra_mcp::load_config(&global))
 }
 
-pub fn build_llm(rp: &ResolvedProvider) -> Result<Arc<dyn LlmPort>, String> {
+pub fn build_llm(
+    rp: &ResolvedProvider,
+    effort: Option<String>,
+) -> Result<Arc<dyn LlmPort>, String> {
     let vault = EnvSecretsVault;
     match rp {
         ResolvedProvider::Native(d) => {
@@ -170,8 +173,12 @@ pub fn build_llm(rp: &ResolvedProvider) -> Result<Arc<dyn LlmPort>, String> {
                 .get_secret(d.api_key_env_var)
                 .ok_or_else(|| format!("missing API key env var {}", d.api_key_env_var))?;
             match d.id {
-                "anthropic" => Ok(Arc::new(AnthropicClient::new(d.base_url, key))),
-                _ => Ok(Arc::new(OpenAiClient::new(d.base_url, key))),
+                "anthropic" => Ok(Arc::new(
+                    AnthropicClient::new(d.base_url, key).with_effort(effort),
+                )),
+                _ => Ok(Arc::new(
+                    OpenAiClient::new(d.base_url, key).with_effort(effort),
+                )),
             }
         }
         ResolvedProvider::Custom(c) => {
@@ -179,10 +186,14 @@ pub fn build_llm(rp: &ResolvedProvider) -> Result<Arc<dyn LlmPort>, String> {
             // A native provider overridden with --base-url keeps its own wire
             // protocol: Anthropic speaks Anthropic even on a custom URL.
             if c.id == "anthropic" {
-                return Ok(Arc::new(AnthropicClient::new(c.base_url.clone(), key)));
+                return Ok(Arc::new(
+                    AnthropicClient::new(c.base_url.clone(), key).with_effort(effort),
+                ));
             }
             // Any OpenAI-compatible endpoint (LiteLLM proxy, local model server).
-            Ok(Arc::new(OpenAiClient::new(c.base_url.clone(), key)))
+            Ok(Arc::new(
+                OpenAiClient::new(c.base_url.clone(), key).with_effort(effort),
+            ))
         }
     }
 }
@@ -272,7 +283,8 @@ pub fn assemble_with_workspace(
     if let Some(url) = cli_base_url {
         rp = override_url(rp, url);
     }
-    let llm = build_llm(&rp)?;
+    let config = JsonConfigStore::new(default_config_dir()).load();
+    let llm = build_llm(&rp, config.reasoning_effort.clone())?;
     let shell = Arc::new(TokioCommandShell::new(120));
     let fsys: Arc<dyn harxes_core_domain::ports::FileSystemPort> = match workspace {
         Some(path) => Arc::new(WorkspaceFileSystem::new(path).map_err(|error| error.to_string())?),
@@ -287,7 +299,6 @@ pub fn assemble_with_workspace(
     };
     let approval_gate = Arc::new(ApprovalGate::default());
     let decider = Arc::new(GateDecider::new(approval_gate.clone()));
-    let config = JsonConfigStore::new(default_config_dir()).load();
     let mut agent_loop = AgentLoop::new(llm, shell, fsys)
         .with_working_directory(workspace.unwrap_or_else(|| std::path::Path::new(".")))
         .with_tools_enabled(tools_enabled)
@@ -297,7 +308,7 @@ pub fn assemble_with_workspace(
         .with_fallback_models(config.fallback_models.clone())
         .with_bash_approval(require_bash_approval)
         .with_write_approval(tools_enabled)
-        .with_tool_hooks(config.pre_tool_hook.clone(), config.post_tool_hook.clone());
+        .with_tool_hooks(config.all_hooks());
     agent_loop = agent_loop.with_tool_backend(Arc::new(harxes_infra_web::WebBackend::default()));
     // MCP servers: ~/.harxes/mcp.json (and a project-local .harxes/mcp.json wins).
     if let Some(cfg) = load_mcp_config() {
@@ -549,18 +560,18 @@ pub struct GateDecider {
     /// Command words allowed without asking ("always" decisions, persisted in
     /// config). Shared with the UI, which appends on a 'w' answer.
     pub allowed_commands: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    /// Patterns of commands never to run, whatever the mode.
+    pub denied_commands: Vec<String>,
 }
 
 impl GateDecider {
     pub fn new(gate: Arc<ApprovalGate>) -> Self {
-        let allowed = JsonConfigStore::new(default_config_dir())
-            .load()
-            .allowed_commands
-            .into_iter()
-            .collect();
+        let config = JsonConfigStore::new(default_config_dir()).load();
+        let allowed = config.allowed_commands.into_iter().collect();
         Self {
             gate,
             allowed_commands: Arc::new(std::sync::Mutex::new(allowed)),
+            denied_commands: config.denied_commands,
         }
     }
 }
@@ -622,12 +633,21 @@ impl harxes_core_domain::ports::PermissionDecider for GateDecider {
             .request_with_command(&approval.description, Some(key.clone()))
     }
     fn decide_bash(&self, command: &str) -> bool {
+        use harxes_app::services::patterns::{covers_command, line_contains};
+        if self
+            .denied_commands
+            .iter()
+            .any(|p| line_contains(p, command))
+        {
+            return false;
+        }
         if is_read_only(command) {
             return true;
         }
         let word = command_word(command);
         if let Some(w) = &word {
-            if self.allowed_commands.lock().unwrap().contains(w) {
+            let allowed = self.allowed_commands.lock().unwrap();
+            if allowed.contains(w) || allowed.iter().any(|p| covers_command(p, command)) {
                 return true;
             }
         }
@@ -736,7 +756,14 @@ mod tests {
             allowed_commands: Arc::new(std::sync::Mutex::new(
                 ["cargo".to_string()].into_iter().collect(),
             )),
+            denied_commands: vec!["cargo publish".into()],
         };
+        // Denied wins, also when nothing needs approval.
+        gate.set_mode(PermissionMode::Auto);
+        for command in ["cargo publish", "cd x && cargo publish"] {
+            assert!(!decider.decide_bash(command), "{command}");
+        }
+        gate.set_mode(PermissionMode::Ask);
         // No resolver thread: a gate hit would block forever, so returning at
         // all proves the allowlist short-circuited.
         assert!(harxes_core_domain::ports::PermissionDecider::decide_bash(

@@ -27,11 +27,12 @@ use editor::Editor;
 use render::{Palette, View};
 
 /// Slash commands: name, what it does, whether it takes text.
-const COMMANDS: [(&str, &str, bool); 21] = [
+const COMMANDS: [(&str, &str, bool); 22] = [
     ("new", "Start a new chat", false),
     ("resume", "Open an earlier chat", false),
     ("rename", "Name this chat", true),
     ("model", "Choose the model", false),
+    ("effort", "How hard the model thinks, as /effort high", true),
     ("provider", "Choose the provider", false),
     ("permissions", "Choose what needs your approval", false),
     ("plan", "Plan first: explore without editing", true),
@@ -653,7 +654,7 @@ impl App {
                 .chat
                 .usage
                 .iter()
-                .map(|(model, input, output)| crate::ui::cost_usd(model, *input, *output))
+                .map(harxes_core_domain::ports::TurnUsage::cost_usd)
                 .sum();
             if spent >= cap {
                 self.editor.set(&text);
@@ -729,6 +730,7 @@ impl App {
                 | "clear"
                 | "resume"
                 | "provider"
+                | "effort"
                 | "plan"
                 | "compact"
                 | "revert"
@@ -751,6 +753,7 @@ impl App {
             "model" => self.set_model(argument),
             "provider" if argument.is_empty() => self.open_providers(),
             "provider" => self.set_provider(argument),
+            "effort" => self.set_effort(argument),
             "permissions" => self.open_permissions(),
             "plan" => {
                 self.chat.set_mode(PermissionMode::Plan);
@@ -920,8 +923,9 @@ impl App {
             return self.say("No tokens used yet.");
         }
         let mut table = String::from("| Turn | Model | In | Out | Cost |\n|---|---|---|---|---|\n");
-        for (index, (model, input, output)) in self.chat.usage.iter().enumerate() {
-            let cost = crate::ui::cost_usd(model, *input, *output);
+        for (index, turn) in self.chat.usage.iter().enumerate() {
+            let cost = turn.cost_usd();
+            let harxes_core_domain::ports::TurnUsage(model, input, output, _) = turn;
             table.push_str(&format!(
                 "| {} | {model} | {input} | {output} | ${cost:.4} |\n",
                 index + 1
@@ -1092,6 +1096,27 @@ impl App {
         self.chat.model = model.to_string();
         self.remember_model();
         self.say(format!("Model set to {model}."));
+    }
+
+    fn set_effort(&mut self, level: &str) {
+        use harxes_core_domain::ports::EFFORT_LEVELS;
+        let store = JsonConfigStore::new(compose::default_config_dir());
+        let mut config = store.load();
+        let choices = EFFORT_LEVELS.join(", ");
+        config.reasoning_effort = match level {
+            "" => {
+                let now = config.reasoning_effort.as_deref().unwrap_or("default");
+                return self.say(format!("Effort is {now}. Choose {choices} or default."));
+            }
+            "default" => None,
+            level if EFFORT_LEVELS.contains(&level) => Some(level.to_string()),
+            _ => return self.say(format!("Choose {choices} or default.")),
+        };
+        let saved = store.save(&config).map_err(|error| error.to_string());
+        match saved.and_then(|()| self.chat.connect()) {
+            Ok(()) => self.say(format!("Effort set to {level}.")),
+            Err(error) => self.say(error),
+        }
     }
 
     fn set_provider(&mut self, id: &str) {
@@ -1472,7 +1497,8 @@ fn copy_to_clipboard(text: &str) -> bool {
 /// token use and one per tool call, for audits and tooling.
 fn log_turn(chat: &Chat) {
     use std::io::Write;
-    let Some((model, input, output)) = chat.usage.last() else {
+    let Some(harxes_core_domain::ports::TurnUsage(model, input, output, _)) = chat.usage.last()
+    else {
         return;
     };
     let dir = PathBuf::from(compose::default_config_dir()).join("sessions");

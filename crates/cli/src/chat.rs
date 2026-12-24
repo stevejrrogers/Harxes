@@ -9,7 +9,7 @@ use std::time::Instant;
 use harxes_app::ports::{AgentPort, ConversationResult};
 use harxes_app::usecases::agent_loop::LoopLimits;
 use harxes_core_domain::domain::value_objects::{ImageRef, Message, ProviderId, Role};
-use harxes_core_domain::ports::{SessionRecord, SessionStorePort, TextDeltaSink};
+use harxes_core_domain::ports::{SessionRecord, SessionStorePort, TextDeltaSink, TurnUsage};
 use harxes_infra_fs::context::ContextStore;
 use harxes_infra_fs::images::ImageStore;
 use harxes_infra_session::JsonSessionStore;
@@ -57,7 +57,7 @@ pub struct Turn {
 pub struct Chat {
     pub id: String,
     pub transcript: Vec<Message>,
-    pub usage: Vec<(String, u64, u64)>,
+    pub usage: Vec<TurnUsage>,
     pub input: String,
     /// Messages to send, in order, once the running turn ends.
     pub queue: Vec<String>,
@@ -304,20 +304,20 @@ impl Chat {
         result
     }
 
+    fn window(&self) -> u64 {
+        self.context_window
+            .unwrap_or_else(|| crate::ui::context_window(&self.model))
+    }
+
     /// How full the context is, 0 to 100.
     pub fn context_percent(&self) -> u64 {
-        let window = self
-            .context_window
-            .unwrap_or_else(|| crate::ui::context_window(&self.model));
+        let window = self.window();
         (self.context_tokens.saturating_mul(100) / window.max(1)).min(100)
     }
 
     /// Cost of the whole chat at list prices.
     pub fn cost_usd(&self) -> f64 {
-        self.usage
-            .iter()
-            .map(|(model, input, output)| crate::ui::cost_usd(model, *input, *output))
-            .sum()
+        self.usage.iter().map(TurnUsage::cost_usd).sum()
     }
 
     /// What to send to pick up after a failed turn: go on if work was done,
@@ -366,7 +366,9 @@ impl Chat {
         let message = Message::new(Role::User, message).with_images(images);
         transcript.push(message.clone());
 
-        let (agent, limits) = (engine.agent.clone(), engine.limits.clone());
+        let (agent, mut limits) = (engine.agent.clone(), engine.limits.clone());
+        // Estimates run low, so leave some room below the real window.
+        limits.context_window_tokens = self.window() * 85 / 100;
         let live = engine.live.clone();
         let previous = std::mem::replace(&mut self.transcript, transcript);
         if let Err(error) = self.save(env.store) {
@@ -449,10 +451,11 @@ impl Chat {
                     outcome,
                     transcript,
                 } = *result;
-                self.usage.push((
+                self.usage.push(TurnUsage(
                     self.model.clone(),
                     outcome.input_tokens,
                     outcome.output_tokens,
+                    outcome.cost_usd,
                 ));
                 self.notice = if let Some(reason) = &outcome.stopped_by_budget {
                     Some(format!("Stopped by the budget: {reason}"))
@@ -573,11 +576,16 @@ impl Chat {
 fn finished_record(
     id: String,
     model: &str,
-    mut usage: Vec<(String, u64, u64)>,
+    mut usage: Vec<TurnUsage>,
     result: &ConversationResult,
 ) -> SessionRecord {
     let outcome = &result.outcome;
-    usage.push((model.into(), outcome.input_tokens, outcome.output_tokens));
+    usage.push(TurnUsage(
+        model.into(),
+        outcome.input_tokens,
+        outcome.output_tokens,
+        outcome.cost_usd,
+    ));
     SessionRecord {
         id,
         created_at: String::new(),
@@ -637,6 +645,7 @@ mod tests {
         let result = ConversationResult {
             transcript: vec![Message::new(Role::User, "hi")],
             outcome: harxes_app::usecases::agent_loop::LoopOutcome {
+                cost_usd: None,
                 final_text: "hello".into(),
                 input_tokens: 5,
                 output_tokens: 2,

@@ -12,12 +12,15 @@ mod tool_observer;
 
 // Re-exports form the hexagonal "driven interface" surface that infrastructure
 // adapters implement and application services consume.
-pub use config_store::{ConfigStoreError, ConfigStorePort, HarxesConfig, ProviderConfig};
+pub use config_store::{
+    ConfigStoreError, ConfigStorePort, HarxesConfig, HookRule, HooksConfig, ProviderConfig,
+    EFFORT_LEVELS,
+};
 pub use file_system::{FileList, FileSystemPort, FsError, TextMatch, TextSearchResult};
 pub use llm::{AgentResponse, LlmError, LlmPort, TextDeltaSink};
 pub use permission_decider::PermissionDecider;
 pub use secrets_vault::{keys, SecretsVaultPort};
-pub use session::{SessionRecord, SessionStoreError, SessionStorePort};
+pub use session::{SessionRecord, SessionStoreError, SessionStorePort, TurnUsage};
 pub use shell::{CommandOutput, ShellError, ShellExitStatus, ShellPort};
 pub use tool_backend::{ImageStorePort, ToolApproval, ToolBackendPort, ToolReply, WEB_NOTICE};
 pub use tool_observer::ToolObserver;

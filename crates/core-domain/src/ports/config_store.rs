@@ -8,6 +8,27 @@ pub struct ProviderConfig {
     pub api_key_env: String,
 }
 
+/// One command to run around tool calls.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookRule {
+    /// Tools it applies to, as `Edit|Write` or `mcp__github__*`. All when
+    /// empty.
+    #[serde(default)]
+    pub matcher: String,
+    pub command: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HooksConfig {
+    #[serde(default)]
+    pub pre_tool: Vec<HookRule>,
+    #[serde(default)]
+    pub post_tool: Vec<HookRule>,
+}
+
+/// Levels of [`HarxesConfig::reasoning_effort`].
+pub const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HarxesConfig {
     pub active_provider: Option<String>,
@@ -24,14 +45,27 @@ pub struct HarxesConfig {
     /// keeps failing.
     #[serde(default)]
     pub fallback_models: Vec<String>,
-    /// Shell command words the user chose to always allow without asking.
+    /// Commands to run without asking: a first word such as `cargo`, or
+    /// more of the command, such as `git push *`.
     #[serde(default)]
     pub allowed_commands: Vec<String>,
+    /// Commands never to run, as `git push` or `npm publish *`. They win over
+    /// everything else, also when nothing needs approval.
+    #[serde(default)]
+    pub denied_commands: Vec<String>,
+    /// How hard the model thinks: low, medium, high, xhigh or max. The
+    /// model's own default when missing.
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    /// Commands run before and after tool calls, chosen by tool name.
+    #[serde(default)]
+    pub hooks: HooksConfig,
     /// Shell command run before every tool call; a non-zero exit blocks the
     /// tool. Gets HARXES_TOOL and HARXES_TOOL_ARGS in its environment.
     #[serde(default)]
     pub pre_tool_hook: Option<String>,
-    /// Shell command run after every tool call (informational; exit ignored).
+    /// Shell command run after every tool call. When it fails, the model is
+    /// shown its output.
     #[serde(default)]
     pub post_tool_hook: Option<String>,
     /// Desktop app theme: "light" (default) or "dark".
@@ -40,6 +74,20 @@ pub struct HarxesConfig {
     /// Terminal app theme: "dark" (default) or "light".
     #[serde(default)]
     pub terminal_theme: Option<String>,
+}
+
+impl HarxesConfig {
+    /// All hooks, the two single ones included.
+    pub fn all_hooks(&self) -> HooksConfig {
+        let mut hooks = self.hooks.clone();
+        let rule = |command: &String| HookRule {
+            matcher: String::new(),
+            command: command.clone(),
+        };
+        hooks.pre_tool.extend(self.pre_tool_hook.iter().map(rule));
+        hooks.post_tool.extend(self.post_tool_hook.iter().map(rule));
+        hooks
+    }
 }
 
 /// Driven port (hexagonal): persistence of user preferences (which provider is
