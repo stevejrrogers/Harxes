@@ -82,6 +82,53 @@ impl ContextStore {
         String::new()
     }
 
+    /// Discover skills: `.harxes/skills/<name>/SKILL.md` (project, under root)
+    /// and `~/.harxes/skills/` (global). Returns (name, description, path).
+    /// Frontmatter is a simple `---` block with `name:` / `description:` lines;
+    /// a missing name falls back to the directory name.
+    pub fn list_skills(&self) -> Vec<(String, String, String)> {
+        let mut dirs = vec![self.root.join("skills")];
+        if let Ok(home) = std::env::var("HOME") {
+            let global = PathBuf::from(home).join(".harxes").join("skills");
+            if global != dirs[0] {
+                dirs.push(global);
+            }
+        }
+        let mut out: Vec<(String, String, String)> = Vec::new();
+        for dir in dirs {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut entries: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+            entries.sort();
+            for sub in entries {
+                let skill_md = sub.join("SKILL.md");
+                let Ok(body) = fs::read_to_string(&skill_md) else {
+                    continue;
+                };
+                let fallback = sub
+                    .file_name()
+                    .and_then(|x| x.to_str())
+                    .unwrap_or("skill")
+                    .to_string();
+                let mut name = fallback.clone();
+                let mut description = String::new();
+                for line in body.lines().take(20) {
+                    if let Some(v) = line.strip_prefix("name:") {
+                        name = v.trim().to_string();
+                    } else if let Some(v) = line.strip_prefix("description:") {
+                        description = v.trim().to_string();
+                    }
+                }
+                if out.iter().any(|(n, _, _)| *n == name) {
+                    continue; // project dir wins over global
+                }
+                out.push((name, description, skill_md.display().to_string()));
+            }
+        }
+        out
+    }
+
     /// Combine session + workspace context into a block for the system prompt.
     pub fn build_context_block(&self, id: &str) -> String {
         let mut out = String::new();
@@ -101,7 +148,19 @@ impl ContextStore {
         if !notes.trim().is_empty() {
             out.push_str("# Workspace memory\n");
             out.push_str(notes.trim());
-            out.push('\n');
+            out.push_str("\n\n");
+        }
+        let skills = self.list_skills();
+        if !skills.is_empty() {
+            out.push_str("# Skills\n");
+            out.push_str(
+                "When a task matches a skill below, FIRST read its SKILL.md \
+                 (Read tool, or `cat` via Bash if outside the workspace) and \
+                 follow its instructions.\n",
+            );
+            for (name, desc, path) in &skills {
+                out.push_str(&format!("- {name}: {desc} ({path})\n"));
+            }
         }
         out.trim_end().to_string()
     }
@@ -110,6 +169,26 @@ impl ContextStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skills_are_discovered_and_listed_in_context() {
+        let root = tmp_root("skills");
+        let sdir = root.join("skills").join("deploy");
+        fs::create_dir_all(&sdir).unwrap();
+        fs::write(
+            sdir.join("SKILL.md"),
+            "---\nname: deploy\ndescription: how to deploy this app\n---\nSteps...",
+        )
+        .unwrap();
+        let store = ContextStore::new(&root);
+        let skills = store.list_skills();
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].0, "deploy");
+        assert_eq!(skills[0].1, "how to deploy this app");
+        let block = store.build_context_block("s1");
+        assert!(block.contains("# Skills"), "{block}");
+        assert!(block.contains("deploy: how to deploy this app"), "{block}");
+    }
 
     fn tmp_root(tag: &str) -> PathBuf {
         let dir =

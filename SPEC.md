@@ -408,6 +408,23 @@ Mọi phase đều phải đạt chung:
 - **Trạng thái:** xong. Test: undo restore/remove/empty-stack ở infra-fs;
   101 test xanh; clippy 0 warning; layer OK; smoke Copilot OK.
 
+### Phase H4 — Skills + điều khiển thiết bị
+- **Skills**: `.harxes/skills/<name>/SKILL.md` (project) + `~/.harxes/skills/`
+  (global, project thắng khi trùng tên). Frontmatter `name:`/`description:`;
+  danh sách vào system prompt, agent tự đọc SKILL.md khi task khớp — mô hình
+  progressive disclosure như Claude Code.
+- One-shot mode giờ cũng nhận context block (AGENTS.md, memory, skills) như
+  TUI.
+- **Điều khiển thiết bị** — chứng minh E2E, không cần code mới:
+  - Skill: agent tự đọc skill "greeting" và trả đúng chuỗi quy ước.
+  - iOS simulator: mở URL + screenshot qua `xcrun simctl`, trả đúng kích
+    thước ảnh (1206×2622).
+  - Android emulator: mở URL + screencap qua `adb -s`, trả đúng 1080×2424;
+    khi 2 emulator cùng cắm, agent dừng hỏi chọn máy thay vì đoán.
+  - UI-control sâu hơn (tap theo element): cắm mobile-mcp qua
+    `.harxes/mcp.json` — cùng pipeline MCP đã E2E với Playwright.
+- **Trạng thái:** xong. 102 test, clippy 0 warning, layer OK.
+
 ### Phase I — Đánh giá đối đầu
 - Checklist 20 tác vụ thật (sửa bug, thêm feature, refactor, giải thích code)
   chạy song song Harxes vs Claude Code trên cùng repo; ghi `docs/versus.md`:

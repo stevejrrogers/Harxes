@@ -176,9 +176,20 @@ fn run_one_shot(wiring: &compose::Wiring, cli: &Cli, prompt: &str) {
     let approver_done = spawn_one_shot_approver(wiring.approval_gate.clone(), cli.yes);
     match tokio::runtime::Runtime::new() {
         Ok(rt) => rt.block_on(async {
+            // One-shot gets the same workspace context (AGENTS.md, memory,
+            // skills) as the TUI.
+            let ctx_store = harxes_infra_fs::context::ContextStore::new(
+                std::env::current_dir().unwrap_or_default().join(".harxes"),
+            );
+            let ctx_block = ctx_store.build_context_block("one-shot");
+            let system = if ctx_block.trim().is_empty() {
+                String::from("You are Harxes.")
+            } else {
+                format!("You are Harxes.\n\n{ctx_block}")
+            };
             match wiring
                 .agent
-                .run(&pid, &model, "You are Harxes.", prompt, &limits)
+                .run(&pid, &model, &system, prompt, &limits)
                 .await
             {
                 Ok(out) => {
