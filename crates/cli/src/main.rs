@@ -224,7 +224,7 @@ fn run_one_shot(wiring: &compose::Wiring, cli: &Cli, prompt: &str) {
 fn run_repl(wiring: compose::Wiring, cli: &Cli) {
     // Mutable so /provider can swap the whole wiring mid-session.
     let wiring = std::cell::RefCell::new(wiring);
-    let pid = make_pid(&wiring.borrow());
+
     let model = resolve_model(&wiring.borrow(), cli);
     let session_id = match &cli.resume {
         Some(id) if id.is_empty() => match pick_session_interactively() {
@@ -253,7 +253,7 @@ fn run_repl(wiring: compose::Wiring, cli: &Cli) {
 
     use harxes_core_domain::domain::value_objects::Role;
     // Seed chat pane from any resumed history.
-    let transcript = load_history(cli);
+    let transcript = load_history_for(&session_id, cli.resume.is_some());
     for m in &transcript {
         if m.role == Role::User {
             state.lines.push(tui::ChatLine::User(m.content.clone()));
@@ -290,12 +290,12 @@ fn run_repl(wiring: compose::Wiring, cli: &Cli) {
     let ctx_store = ContextStore::new(std::path::PathBuf::from(".harxes"));
     let handle = rt.handle().clone();
 
-    state
-        .lines
-        .push(tui::ChatLine::Tool(format!("session {session_id}")));
     if state.lines.is_empty() {
         state.lines.push(tui::ChatLine::Agent(welcome_banner()));
     }
+    state
+        .lines
+        .push(tui::ChatLine::Tool(format!("session {session_id}")));
 
     // Abort handle of the in-flight turn, so Esc can cancel it.
     let turn_abort: std::rc::Rc<std::cell::RefCell<Option<tokio::task::AbortHandle>>> =
@@ -306,6 +306,14 @@ fn run_repl(wiring: compose::Wiring, cli: &Cli) {
         &mut state,
         |st, msg| {
             let t = msg.trim().to_string();
+            // One turn at a time: a second Enter mid-turn must not spawn a
+            // competing turn that overwrites the shared transcript.
+            if st.processing && !t.starts_with('/') {
+                st.lines.push(tui::ChatLine::Tool(String::from(
+                    "busy — Esc to cancel the running turn first",
+                )));
+                return;
+            }
             if t.is_empty() {
                 return;
             }
@@ -324,6 +332,21 @@ fn run_repl(wiring: compose::Wiring, cli: &Cli) {
                     }
                     _ => {}
                 }
+            }
+            // Session-mutating commands mid-turn would mix transcripts when
+            // the in-flight result lands; refuse them while processing.
+            if st.processing
+                && (t == "/undo"
+                    || t == "/compact"
+                    || t == "/revert"
+                    || t == "/resume"
+                    || t.starts_with("/resume ")
+                    || t.starts_with("/provider"))
+            {
+                st.lines.push(tui::ChatLine::Tool(String::from(
+                    "busy — finish or Esc-cancel the running turn first",
+                )));
+                return;
             }
             // Slash commands handled here.
             match t.as_str() {
@@ -672,7 +695,7 @@ fn run_repl(wiring: compose::Wiring, cli: &Cli) {
                     }
                     st.processing = true;
                     let cur_model = model_cell.borrow().clone();
-                    match compact_transcript(&rt, &wiring.borrow(), &pid, &cur_model, &mut tb) {
+                    match compact_transcript(&rt, &wiring.borrow(), &make_pid(&wiring.borrow()), &cur_model, &mut tb) {
                         Ok(summary) => {
                             st.lines
                                 .push(tui::ChatLine::Tool("context compacted".into()));
@@ -779,7 +802,7 @@ fn run_repl(wiring: compose::Wiring, cli: &Cli) {
                     let cur_model = model_cell.borrow().clone();
                     let mut tb = trx.borrow_mut();
                     if !tb.is_empty() {
-                        match compact_transcript(&rt, &wiring.borrow(), &pid, &cur_model, &mut tb) {
+                        match compact_transcript(&rt, &wiring.borrow(), &make_pid(&wiring.borrow()), &cur_model, &mut tb) {
                             Ok(_) => {
                                 st.status.last_input_tokens = 0;
                                 st.lines.push(tui::ChatLine::Tool(
@@ -955,19 +978,17 @@ fn run_repl(wiring: compose::Wiring, cli: &Cli) {
     }
 }
 
-fn load_history(cli: &Cli) -> Vec<Message> {
-    match &cli.resume {
-        Some(id) => {
-            let store = JsonSessionStore::new(compose::default_config_dir());
-            match store.load(id) {
-                Some(rec) => rec.transcript,
-                None => {
-                    eprintln!("harxes: no saved session '{id}', starting fresh");
-                    vec![]
-                }
-            }
+fn load_history_for(session_id: &str, had_resume: bool) -> Vec<Message> {
+    if !had_resume {
+        return vec![];
+    }
+    let store = JsonSessionStore::new(compose::default_config_dir());
+    match store.load(session_id) {
+        Some(rec) => rec.transcript,
+        None => {
+            eprintln!("harxes: no saved session '{session_id}', starting fresh");
+            vec![]
         }
-        None => vec![],
     }
 }
 
@@ -1371,7 +1392,7 @@ fn tool_preview(name: &str, args: &str) -> String {
     if trimmed.is_empty() {
         name.to_string()
     } else {
-        format!("{name}: {}", &trimmed[..trimmed.len().min(80)])
+        format!("{name}: {}", trimmed.chars().take(80).collect::<String>())
     }
 }
 

@@ -54,6 +54,15 @@ struct Connection {
     next_id: u64,
 }
 
+impl Drop for Connection {
+    fn drop(&mut self) {
+        // std::process children are not killed on drop; reap explicitly so a
+        // failed handshake doesn't leak a server process.
+        let _ = self._child.kill();
+        let _ = self._child.wait();
+    }
+}
+
 impl Connection {
     /// One JSON-RPC round trip (newline-delimited). Notifications from the
     /// server are skipped until our response id comes back. Blocking I/O: MCP
@@ -68,7 +77,11 @@ impl Connection {
             .write_all(line.as_bytes())
             .map_err(|e| format!("mcp write: {e}"))?;
         self.stdin.flush().map_err(|e| e.to_string())?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         loop {
+            if std::time::Instant::now() > deadline {
+                return Err("mcp server did not answer within 120s".into());
+            }
             let mut buf = String::new();
             let n = self
                 .stdout
@@ -81,6 +94,22 @@ impl Connection {
                 continue;
             };
             if msg.get("id").and_then(Value::as_u64) != Some(id) {
+                // A server-initiated request (ping, roots/list) must get an
+                // answer or some servers deadlock waiting on it.
+                if msg.get("method").is_some() {
+                    if let Some(req_id) = msg.get("id").cloned() {
+                        if !req_id.is_null() {
+                            let reply = json!({
+                                "jsonrpc": "2.0", "id": req_id,
+                                "error": {"code": -32601, "message": "not supported by harxes"}
+                            });
+                            let mut line = reply.to_string();
+                            line.push('\n');
+                            let _ = self.stdin.write_all(line.as_bytes());
+                            let _ = self.stdin.flush();
+                        }
+                    }
+                }
                 continue; // notification or unrelated message
             }
             if let Some(err) = msg.get("error") {
@@ -143,7 +172,11 @@ impl McpBackend {
                 Ok(()) => {
                     servers.insert(name, server);
                 }
-                Err(e) => eprintln!("harxes : mcp server '{name}' skipped : {e}"),
+                Err(e) => {
+                    // The Drop impl on Server kills a connected child; a child
+                    // that failed mid-handshake was dropped with Connection.
+                    eprintln!("harxes : mcp server '{name}' skipped : {e}");
+                }
             }
         }
         Self { servers }
@@ -222,7 +255,12 @@ impl ToolBackendPort for McpBackend {
         let Some(server) = self.servers.get(server_name) else {
             return format!("unknown mcp server: {server_name}");
         };
-        let args: Value = serde_json::from_str(arguments).unwrap_or(json!({}));
+        let args: Value = match serde_json::from_str(arguments) {
+            Ok(v) => v,
+            Err(e) => {
+                return format!("invalid arguments for {name}: {e}");
+            }
+        };
         let mut guard = server.conn.lock().unwrap();
         let Some(conn) = guard.as_mut() else {
             return format!("mcp server '{server_name}' is not connected");

@@ -76,6 +76,15 @@ fn retry_delay_secs(e: &LlmError, attempt: u32) -> u64 {
     2u64 << (attempt - 1).min(4)
 }
 
+/// Shared between a parent loop and its subagents: child token usage drains
+/// back to the parent, and the parent's remaining budget caps every child.
+#[derive(Default)]
+struct SubShared {
+    input_tokens: std::sync::atomic::AtomicU64,
+    output_tokens: std::sync::atomic::AtomicU64,
+    remaining_budget: std::sync::Mutex<harxes_core_domain::domain::value_objects::TokenBudget>,
+}
+
 pub struct AgentLoop {
     llm: Arc<dyn LlmPort>,
     shell: Arc<dyn harxes_core_domain::ports::ShellPort>,
@@ -93,6 +102,7 @@ pub struct AgentLoop {
     post_tool_hook: Option<String>,
     /// Subagent nesting depth: 0 = top-level; subagents may not spawn more.
     depth: u8,
+    sub_shared: Arc<SubShared>,
 }
 
 impl AgentLoop {
@@ -117,6 +127,7 @@ impl AgentLoop {
             pre_tool_hook: None,
             post_tool_hook: None,
             depth: 0,
+            sub_shared: Arc::new(SubShared::default()),
         }
     }
 
@@ -197,7 +208,13 @@ impl AgentLoop {
             specs.retain(|s| s.id != "Agent");
         }
         if let Some(backend) = &self.backend {
-            specs.extend(backend.tool_specs());
+            // Never let an external tool shadow a built-in name.
+            specs.extend(
+                backend
+                    .tool_specs()
+                    .into_iter()
+                    .filter(|s| harxes_core_domain::domain::services::tool_protocol::ToolId::parse(&s.id).is_none()),
+            );
         }
         specs
     }
@@ -230,6 +247,7 @@ impl AgentLoop {
             pre_tool_hook: self.pre_tool_hook.clone(),
             post_tool_hook: self.post_tool_hook.clone(),
             depth: self.depth + 1,
+            sub_shared: Arc::new(SubShared::default()),
         };
         let transcript = vec![
             Message::new(
@@ -242,13 +260,31 @@ impl AgentLoop {
             ),
             Message::new(Role::User, prompt.to_string()),
         ];
+        // Children spend from the parent's remaining budget, and their usage
+        // drains back into the parent's totals.
+        let budget = self
+            .sub_shared
+            .remaining_budget
+            .lock()
+            .map(|b| b.clone())
+            .unwrap_or_default();
         let limits = LoopLimits {
             max_iterations: 10,
+            budget,
             ..Default::default()
         };
         let run = Box::pin(sub.run_loop(provider_id, model_id, transcript, &limits, None));
         match run.await {
-            Ok((outcome, _)) => outcome.final_text,
+            Ok((outcome, _)) => {
+                use std::sync::atomic::Ordering;
+                self.sub_shared
+                    .input_tokens
+                    .fetch_add(outcome.input_tokens, Ordering::Relaxed);
+                self.sub_shared
+                    .output_tokens
+                    .fetch_add(outcome.output_tokens, Ordering::Relaxed);
+                outcome.final_text
+            }
             Err(e) => format!("subagent failed: {e}"),
         }
     }
@@ -257,14 +293,16 @@ impl AgentLoop {
     /// Err(output) when the hook exits non-zero.
     async fn run_hook(&self, hook: &str, tool: &str, args: &str) -> Result<(), String> {
         use harxes_core_domain::ports::ShellExitStatus;
-        // Env is passed inline so ShellPort needs no new API.
-        let quoted_tool = tool.replace('\'', "'\\''");
-        let quoted_args = args.replace('\'', "'\\''");
-        let cmd = format!(
-            "HARXES_TOOL='{quoted_tool}' HARXES_TOOL_ARGS='{quoted_args}' {hook}"
-        );
+        let env = [
+            ("HARXES_TOOL".to_string(), tool.to_string()),
+            ("HARXES_TOOL_ARGS".to_string(), args.to_string()),
+        ];
         let working_directory = self.working_directory.display().to_string();
-        match self.shell.run_command(&working_directory, &cmd).await {
+        match self
+            .shell
+            .run_command_with_env(&working_directory, hook, &env)
+            .await
+        {
             Ok(out) => match out.exit_status {
                 ShellExitStatus::Success => Ok(()),
                 _ => Err(if out.stderr.trim().is_empty() {
@@ -299,8 +337,11 @@ impl AgentLoop {
                 return blocked;
             }
         }
+        let is_builtin =
+            harxes_core_domain::domain::services::tool_protocol::ToolId::parse(call.name.as_str())
+                .is_some();
         if let Some(backend) = &self.backend {
-            if backend.owns(call.name.as_str()) {
+            if !is_builtin && backend.owns(call.name.as_str()) {
                 let result = backend
                     .call_tool(call.name.as_str(), call.arguments.as_str())
                     .await;
@@ -338,6 +379,7 @@ impl AgentLoop {
                     self.run_subagent(provider_id, model_id, &description, &prompt)
                         .await
                 }
+                ParsedArgs::Invalid { reason } => format!("invalid arguments: {reason}"),
             },
             None => format!("unknown tool '{}'", call.name),
         };
@@ -363,9 +405,17 @@ impl AgentLoop {
     async fn run_bash(&self, cmd: &str) -> String {
         use harxes_core_domain::ports::ShellExitStatus;
         if self.require_bash_approval || Self::is_dangerous(cmd) {
-            if let Some(d) = &self.decider {
-                if !d.decide_bash(cmd) {
-                    return format!("permission denied: '{cmd}' was not approved");
+            match &self.decider {
+                Some(d) => {
+                    if !d.decide_bash(cmd) {
+                        return format!("permission denied: '{cmd}' was not approved");
+                    }
+                }
+                // Fail closed: approval required but nobody can grant it.
+                None => {
+                    return format!(
+                        "permission required: '{cmd}' needs approval but no approver is attached"
+                    )
                 }
             }
         }
@@ -387,9 +437,10 @@ impl AgentLoop {
         }
     }
 
-    /// Heuristic: commands that can irreversibly destroy state.
+    /// Heuristic: commands that can irreversibly destroy state. Every
+    /// segment of a compound command is checked, with `sudo`/`env` prefixes
+    /// stripped, so `echo ok; rm -rf x` and `cd / && sudo rm ...` are caught.
     fn is_dangerous(cmd: &str) -> bool {
-        let c = cmd.trim_start();
         const DANGER_PREFIXES: [&str; 7] = [
             "rm -rf",
             "rm -fr",
@@ -399,7 +450,23 @@ impl AgentLoop {
             ":(){ :|:& };:",
             "dd if=",
         ];
-        DANGER_PREFIXES.iter().any(|p| c.starts_with(p))
+        cmd.split(['\n', ';', '|'])
+            .flat_map(|part| part.split("&&"))
+            .flat_map(|part| part.split("||"))
+            .map(|part| {
+                let mut c = part.trim_start();
+                loop {
+                    if let Some(rest) = c.strip_prefix("sudo ") {
+                        c = rest.trim_start();
+                    } else if let Some(rest) = c.strip_prefix("env ") {
+                        c = rest.trim_start();
+                    } else {
+                        break;
+                    }
+                }
+                c
+            })
+            .any(|c| DANGER_PREFIXES.iter().any(|p| c.starts_with(p)) || c.starts_with("rm "))
     }
 
     async fn read_file(&self, path: &str) -> String {
@@ -558,13 +625,10 @@ impl AgentLoop {
                 break;
             }
             // Keep the transcript within the per-call window budget.
+            // Trim only the view sent to the provider; the real transcript
+            // (and what gets persisted/returned) keeps full history.
             use harxes_core_domain::domain::value_objects::trim_to_budget;
-            if !transcript.is_empty() {
-                transcript = trim_to_budget(
-                    std::mem::take(&mut transcript),
-                    limits.context_window_tokens,
-                );
-            }
+            let window = trim_to_budget(transcript.clone(), limits.context_window_tokens);
             // Transient provider failures (timeout / rate limit / 5xx) are
             // retried with backoff before giving up.
             let mut attempt = 0u32;
@@ -584,7 +648,7 @@ impl AgentLoop {
                     }
                     None => {
                         self.llm
-                            .generate(provider_id, model_id, &transcript, &tools, None)
+                            .generate(provider_id, model_id, &window, &tools, None)
                             .await
                     }
                 };
@@ -614,9 +678,12 @@ impl AgentLoop {
             total_tokens += resp.usage.total_tokens;
             total_input += resp.usage.input_tokens;
             total_output += resp.usage.output_tokens;
+            // Cap checks: the response is already paid for, so when the model
+            // answered with text only, keep that answer and just mark why we
+            // stopped — discard only pending tool work.
+            let mut cap_hit = false;
             if total_tokens > limits.max_total_tokens {
-                truncated = true;
-                break;
+                cap_hit = true;
             }
             {
                 use harxes_core_domain::domain::value_objects::{check_budget, usage_cost, BudgetVerdict};
@@ -624,12 +691,31 @@ impl AgentLoop {
                 match check_budget(cost, total_tokens, &limits.budget) {
                     BudgetVerdict::Exceeded(reason) => {
                         stopped_by_budget = Some(reason);
-                        truncated = true;
-                        break;
+                        cap_hit = true;
                     }
                     BudgetVerdict::Warn(reason) => budget_warning = Some(reason),
                     BudgetVerdict::Ok => {}
                 }
+            }
+            if cap_hit {
+                iterations += 1;
+                if resp.tool_calls.is_empty() && !resp.content.is_empty() {
+                    transcript.push(Message::new(Role::Assistant, resp.content.clone()));
+                    self.persist_session(&transcript);
+                    let out = LoopOutcome {
+                        final_text: resp.content,
+                        iterations,
+                        usage_total_tokens: total_tokens,
+                        input_tokens: total_input,
+                        output_tokens: total_output,
+                        truncated_by_guardrail: stopped_by_budget.is_none(),
+                        stopped_by_budget,
+                        budget_warning,
+                    };
+                    return Ok((out, transcript));
+                }
+                truncated = true;
+                break;
             }
             iterations += 1;
 
@@ -648,6 +734,20 @@ impl AgentLoop {
                 return Ok((out, transcript));
             }
 
+            // Publish the remaining budget for any subagents spawned below.
+            {
+                use harxes_core_domain::domain::value_objects::{usage_cost, TokenBudget};
+                let spent = usage_cost(pricing, total_input, total_output);
+                if let Ok(mut b) = self.sub_shared.remaining_budget.lock() {
+                    *b = TokenBudget {
+                        max_cost_usd: limits.budget.max_cost_usd.map(|c| (c - spent).max(0.0)),
+                        max_tokens: limits
+                            .budget
+                            .max_tokens
+                            .map(|t| t.saturating_sub(total_tokens)),
+                    };
+                }
+            }
             // Feed tool calls + results back into the transcript. Independent
             // calls in one turn run concurrently (results keep call order).
             transcript.push(Message::assistant_with_tools(resp.tool_calls.clone()));
@@ -659,6 +759,15 @@ impl AgentLoop {
             .await;
             for (call, output) in resp.tool_calls.iter().zip(outputs) {
                 transcript.push(Message::tool_result(call.id.clone(), output));
+            }
+            // Count what subagents spent this round toward our own totals.
+            {
+                use std::sync::atomic::Ordering;
+                let si = self.sub_shared.input_tokens.swap(0, Ordering::Relaxed);
+                let so = self.sub_shared.output_tokens.swap(0, Ordering::Relaxed);
+                total_input += si;
+                total_output += so;
+                total_tokens += si + so;
             }
         }
 
@@ -1074,8 +1183,8 @@ mod tests {
             .unwrap();
         assert!(out.stopped_by_budget.is_some());
         assert!(out.final_text.contains("stopped by budget"));
-        // Only the first LLM call ran.
-        assert_eq!(out.iterations, 0);
+        // Exactly one paid LLM call ran; its pending tool work was dropped.
+        assert_eq!(out.iterations, 1);
     }
 
     #[tokio::test]

@@ -229,6 +229,7 @@ struct WorkspaceTools {
     fs: WorkspaceFileSystem,
     shell: TokioCommandShell,
     approval_gate: Arc<crate::compose::ApprovalGate>,
+    decider: Arc<crate::compose::GateDecider>,
 }
 
 impl WorkspaceTools {
@@ -314,11 +315,16 @@ impl WorkspaceTools {
                         "tool error: command must be a string".into(),
                     ));
                 };
-                let description = format!(
-                    "run shell command in {}:\n{command}",
-                    self.workspace.display()
-                );
-                match self.request_approval(description).await {
+                // Respect the user's always-allow list before asking.
+                let decider = self.decider.clone();
+                let cmd_for_decider = command.to_string();
+                let approved = tokio::task::spawn_blocking(move || {
+                    use harxes_core_domain::ports::PermissionDecider;
+                    decider.decide_bash(&cmd_for_decider)
+                })
+                .await
+                .map_err(|e| format!("could not complete approval: {e}"));
+                match approved {
                     Ok(true) => {}
                     Ok(false) => {
                         return Ok(ToolResult::Text(
@@ -528,6 +534,7 @@ pub struct CopilotAgent {
     token: Option<String>,
     workspace: Option<PathBuf>,
     approval_gate: Arc<crate::compose::ApprovalGate>,
+    decider: Arc<crate::compose::GateDecider>,
 }
 
 impl CopilotAgent {
@@ -535,11 +542,13 @@ impl CopilotAgent {
         token: Option<String>,
         workspace: Option<PathBuf>,
         approval_gate: Arc<crate::compose::ApprovalGate>,
+        decider: Arc<crate::compose::GateDecider>,
     ) -> Self {
         Self {
             token,
             workspace,
             approval_gate,
+            decider,
         }
     }
 
@@ -652,6 +661,7 @@ impl CopilotAgent {
                 })?,
                 shell: TokioCommandShell::new(120),
                 approval_gate: self.approval_gate.clone(),
+                decider: self.decider.clone(),
             });
             let definitions = tools.definitions();
             config = config

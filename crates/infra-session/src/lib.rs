@@ -31,7 +31,20 @@ impl ConfigStorePort for JsonConfigStore {
     fn load(&self) -> HarxesConfig {
         let path = self.config_path();
         match fs::read_to_string(&path) {
-            Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+            Ok(raw) => match serde_json::from_str(&raw) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    // Never let a later save() silently clobber a file the
+                    // user wrote: move the broken file aside first.
+                    let aside = path.with_extension("json.bad");
+                    let _ = fs::rename(&path, &aside);
+                    eprintln!(
+                        "harxes: config.json did not parse ({e}); moved to {}",
+                        aside.display()
+                    );
+                    HarxesConfig::default()
+                }
+            },
             Err(_) => HarxesConfig::default(),
         }
     }
@@ -61,9 +74,16 @@ impl JsonSessionStore {
     }
 
     fn path_for(&self, id: &str) -> PathBuf {
+        // Session ids come from CLI flags and slash commands: only a safe
+        // charset may touch the filesystem (no traversal).
+        let safe: String = id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(64)
+            .collect();
         self.config_dir
             .join("sessions")
-            .join(format!("{}.json", id))
+            .join(format!("{}.json", if safe.is_empty() { "invalid" } else { &safe }))
     }
 
     /// List all saved session ids (sorted by newest mtime first).
@@ -97,7 +117,11 @@ impl SessionStorePort for JsonSessionStore {
         }
         let raw = serde_json::to_string_pretty(session)
             .map_err(|e| SessionStoreError::Io(e.to_string()))?;
-        fs::write(&path, raw).map_err(|e| SessionStoreError::Io(e.to_string()))
+        // Atomic: write a temp file, then rename, so a crash mid-write can't
+        // leave a truncated session that load() would treat as absent.
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, raw).map_err(|e| SessionStoreError::Io(e.to_string()))?;
+        fs::rename(&tmp, &path).map_err(|e| SessionStoreError::Io(e.to_string()))
     }
     fn load(&self, id: &str) -> Option<SessionRecord> {
         let raw = fs::read_to_string(self.path_for(id)).ok()?;

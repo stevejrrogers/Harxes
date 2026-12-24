@@ -234,12 +234,15 @@ fn process_stream_event(
 #[derive(serde::Deserialize)]
 struct ResponseBody {
     choices: Vec<Choice>,
+    #[serde(default)]
     usage: Usage,
 }
 
 #[derive(serde::Deserialize)]
 struct Choice {
     message: ResponseMessage,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -261,8 +264,11 @@ struct ResponseFunction {
 }
 
 #[derive(serde::Deserialize)]
+#[derive(Default)]
 struct Usage {
+    #[serde(default)]
     prompt_tokens: u64,
+    #[serde(default)]
     completion_tokens: u64,
 }
 
@@ -276,7 +282,12 @@ pub struct OpenAiClient {
 impl OpenAiClient {
     pub fn new(base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            // A stalled connection must not hang the agent forever.
+            http: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .read_timeout(std::time::Duration::from_secs(120))
+                .build()
+                .unwrap_or_default(),
             // `base_url` is a FULL endpoint URL; do not append path.
             base_url: base_url.into().trim_end_matches('/').to_string(),
             api_key: api_key.into(),
@@ -339,6 +350,15 @@ impl LlmPort for OpenAiClient {
         let first = rb.choices.into_iter().next();
         match first {
             Some(choice) => {
+                // A response cut at the token limit carries truncated tool
+                // arguments; running them would corrupt files.
+                if choice.finish_reason.as_deref() == Some("length")
+                    && !choice.message.tool_calls.is_empty()
+                {
+                    return Err(LlmError::Request(
+                        "response truncated at max_tokens mid tool call".into(),
+                    ));
+                }
                 let content = choice.message.content.unwrap_or_default();
                 let tool_calls = choice
                     .message
@@ -356,7 +376,9 @@ impl LlmPort for OpenAiClient {
                     tool_calls,
                 })
             }
-            None => Ok(AgentResponse::text(String::new(), TokenUsage::default())),
+            None => Err(LlmError::Request(
+                "provider returned no choices (HTTP 200 error body?)".into(),
+            )),
         }
     }
 

@@ -24,12 +24,14 @@ impl CommandOutput {
 pub enum ShellError {
     Spawn(String),
     Io(String),
+    Timeout,
 }
 
 impl std::fmt::Display for ShellError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Spawn(msg) => write!(f, "failed to spawn command: {msg}"),
+            Self::Timeout => write!(f, "command timed out"),
             Self::Io(msg) => write!(f, "io error: {msg}"),
         }
     }
@@ -42,4 +44,16 @@ impl std::error::Error for ShellError {}
 #[async_trait]
 pub trait ShellPort: Send + Sync {
     async fn run_command(&self, working_dir: &str, cmd: &str) -> Result<CommandOutput, ShellError>;
+
+    /// Run with extra environment variables passed as data (never spliced
+    /// into the command string). Default ignores the env so existing fakes
+    /// keep compiling; real adapters should override.
+    async fn run_command_with_env(
+        &self,
+        working_dir: &str,
+        cmd: &str,
+        _env: &[(String, String)],
+    ) -> Result<CommandOutput, ShellError> {
+        self.run_command(working_dir, cmd).await
+    }
 }

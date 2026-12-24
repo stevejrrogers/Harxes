@@ -315,6 +315,16 @@ pub fn undo_last(root: &Path) -> Option<String> {
     names.sort();
     let last = names.pop()?;
     let entry: UndoEntry = serde_json::from_str(&std::fs::read_to_string(&last).ok()?).ok()?;
+    // Checkpoints are data on disk: never follow one outside the workspace.
+    let rel = Path::new(&entry.path);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        let _ = std::fs::remove_file(last);
+        return Some(format!("skipped unsafe undo entry: {}", entry.path));
+    }
     let target = root.join(&entry.path);
     let what = match &entry.before {
         Some(old) => {
@@ -437,14 +447,22 @@ impl FileSystemPort for WorkspaceFileSystem {
 
     async fn write(&self, path: &str, content: &str) -> Result<(), FsError> {
         let resolved = self.resolve_write(path).await?;
-        // Checkpoint prior state for /undo (skip our own metadata dir).
+        // Checkpoint prior state for /undo (skip our own metadata dir). An
+        // existing but unreadable/non-UTF-8 file gets NO checkpoint: a
+        // `before=None` entry would make /undo delete the original.
         if !path.contains(".harxes") {
-            let before = tokio::fs::read_to_string(&resolved).await.ok();
-            let rel = resolved
-                .strip_prefix(&self.root)
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|_| path.to_string());
-            push_undo(&self.root, &rel, before);
+            let before = match tokio::fs::read_to_string(&resolved).await {
+                Ok(text) => Some(Some(text)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+                Err(_) => None,
+            };
+            if let Some(before) = before {
+                let rel = resolved
+                    .strip_prefix(&self.root)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| path.to_string());
+                push_undo(&self.root, &rel, before);
+            }
         }
         tokio::fs::write(resolved, content)
             .await

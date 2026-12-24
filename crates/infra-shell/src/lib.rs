@@ -23,7 +23,16 @@ impl TokioCommandShell {
 #[async_trait]
 impl ShellPort for TokioCommandShell {
     async fn run_command(&self, working_dir: &str, cmd: &str) -> Result<CommandOutput, ShellError> {
-        run_shell(self.default_timeout, working_dir, cmd).await
+        run_shell(self.default_timeout, working_dir, cmd, &[]).await
+    }
+
+    async fn run_command_with_env(
+        &self,
+        working_dir: &str,
+        cmd: &str,
+        env: &[(String, String)],
+    ) -> Result<CommandOutput, ShellError> {
+        run_shell(self.default_timeout, working_dir, cmd, env).await
     }
 }
 
@@ -31,6 +40,7 @@ async fn run_shell(
     timeout: Duration,
     working_dir: &str,
     cmd: &str,
+    env: &[(String, String)],
 ) -> Result<CommandOutput, ShellError> {
     #[cfg(windows)]
     let mut command = {
@@ -44,6 +54,13 @@ async fn run_shell(
         command.arg("-c");
         command
     };
+    for (k, v) in env {
+        command.env(k, v);
+    }
+    // Run in its own process group so a timeout can kill the whole tree,
+    // not just /bin/sh.
+    #[cfg(unix)]
+    command.process_group(0);
     let child = command
         .arg(cmd)
         .current_dir(working_dir)
@@ -54,9 +71,20 @@ async fn run_shell(
         .spawn()
         .map_err(|e| ShellError::Spawn(e.to_string()))?;
 
+    #[cfg(unix)]
+    let pgid = child.id();
     let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Ok(res) => res.map_err(|e| ShellError::Io(e.to_string()))?,
-        Err(_) => return Err(ShellError::Io("command timed out".to_string())),
+        Err(_) => {
+            // Kill the whole process group; kill_on_drop only reaps the shell.
+            #[cfg(unix)]
+            if let Some(pid) = pgid {
+                unsafe {
+                    libc::kill(-(pid as i32), libc::SIGKILL);
+                }
+            }
+            return Err(ShellError::Timeout);
+        }
     };
 
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();

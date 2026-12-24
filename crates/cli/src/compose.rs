@@ -167,8 +167,13 @@ pub fn build_llm(rp: &ResolvedProvider) -> Result<Arc<dyn LlmPort>, String> {
             }
         }
         ResolvedProvider::Custom(c) => {
-            // Any OpenAI-compatible endpoint (LiteLLM proxy, local model server).
             let key = vault.get_secret(&c.api_key_env).unwrap_or_default();
+            // A native provider overridden with --base-url keeps its own wire
+            // protocol: Anthropic speaks Anthropic even on a custom URL.
+            if c.id == "anthropic" {
+                return Ok(Arc::new(AnthropicClient::new(c.base_url.clone(), key)));
+            }
+            // Any OpenAI-compatible endpoint (LiteLLM proxy, local model server).
             Ok(Arc::new(OpenAiClient::new(c.base_url.clone(), key)))
         }
     }
@@ -236,6 +241,7 @@ pub fn assemble_with_workspace(
             token,
             workspace,
             approval_gate.clone(),
+            decider.clone(),
         ));
         return Ok(Wiring {
             agent,
@@ -378,6 +384,14 @@ impl ApprovalGate {
     pub fn allow_session(&self) {
         self.session_allow
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        // Approve everything already waiting, not only future requests.
+        let mut q = self.inner.lock().unwrap();
+        for r in q.iter_mut() {
+            if r.allowed.is_none() {
+                r.allowed = Some(true);
+            }
+        }
+        self.wake.notify_all();
     }
 
     /// Command word of the most recent pending request, when it is a bash run.
@@ -446,7 +460,16 @@ impl GateDecider {
 }
 
 /// First word of a shell command — the unit the "always allow" list works on.
+/// First word of a command, used for the always-allow list. Returns None for
+/// compound commands (`;`, `&&`, pipes, substitution, redirects, newlines):
+/// "always allow ls" must never auto-approve `ls && rm -rf ~`.
 pub fn command_word(command: &str) -> Option<String> {
+    if command
+        .chars()
+        .any(|c| matches!(c, ';' | '&' | '|' | '`' | '$' | '(' | ')' | '<' | '>' | '\n'))
+    {
+        return None;
+    }
     command.split_whitespace().next().map(str::to_string)
 }
 
@@ -474,6 +497,22 @@ impl harxes_core_domain::ports::PermissionDecider for GateDecider {
 mod tests {
     use super::*;
     use harxes_core_domain::ports::PermissionDecider;
+
+    #[test]
+    fn compound_commands_never_match_the_allowlist() {
+        assert_eq!(command_word("ls -la"), Some("ls".to_string()));
+        for cmd in [
+            "ls && rm -rf ~",
+            "ls; rm x",
+            "ls | sh",
+            "ls `rm x`",
+            "ls $(rm x)",
+            "ls > /etc/passwd",
+            "ls\nrm x",
+        ] {
+            assert_eq!(command_word(cmd), None, "{cmd}");
+        }
+    }
 
     #[test]
     fn approval_gate_blocks_then_resolves() {

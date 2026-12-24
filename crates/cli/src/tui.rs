@@ -220,22 +220,6 @@ impl AppState {
             .collect();
     }
 
-    /// Mark the first undone item whose label contains `needle` as done.
-    #[allow(dead_code)]
-    pub fn mark_done(&mut self, needle: &str) -> bool {
-        let n = needle.trim().to_lowercase();
-        if let Some(t) = self
-            .plan
-            .iter_mut()
-            .find(|t| !t.done && t.label.to_lowercase().contains(&n))
-        {
-            t.done = true;
-            true
-        } else {
-            false
-        }
-    }
-
     /// Auto-tick undone items whose key words all appear in `text`.
     pub fn plan_auto_tick(&mut self, text: &str) {
         let t = text.to_lowercase();
@@ -368,7 +352,13 @@ fn chat_pane(frame: &mut Frame, state: &mut AppState, area: Rect) {
     }
     // typewriter reveal OUTSIDE the per-line loop, once at the end.
     if !state.typing_text.is_empty() {
-        let shown = &state.typing_text[..state.typing_shown.min(state.typing_text.len())];
+        // Clamp to a char boundary: typing_shown advances in bytes and must
+        // never split a multi-byte char (Vietnamese text panics otherwise).
+        let mut cut = state.typing_shown.min(state.typing_text.len());
+        while cut < state.typing_text.len() && !state.typing_text.is_char_boundary(cut) {
+            cut += 1;
+        }
+        let shown = &state.typing_text[..cut];
         text.push_line(Line::from(vec![Span::styled(
             "  AI  ✦",
             Style::new().fg(Color::Magenta).bold(),
@@ -685,7 +675,7 @@ pub fn run(
                     && k.code == KeyCode::Char('c')
                 {
                     if state.processing {
-                        state.processing = false;
+                        state.cancel_requested = true;
                     } else {
                         break;
                     }
@@ -716,15 +706,16 @@ pub fn run(
                     state.auto_scroll = true;
                     continue;
                 }
-                // A pending approval answers directly to single keys, so a
-                // stray keystroke can't end up inside the next prompt.
+                // A pending approval answers to single keys, but only while
+                // the input line is empty — mid-sentence keystrokes (typing
+                // "show" etc.) must never grant permissions.
                 if state.approval_prompt.is_some() {
                     match k.code {
-                        KeyCode::Char(c @ ('y' | 'n' | 's' | 'w')) => {
+                        KeyCode::Char(c @ ('y' | 'n' | 's' | 'w')) if state.input.is_empty() => {
                             state.approval_choice = Some(c);
                             continue;
                         }
-                        KeyCode::Esc => {
+                        KeyCode::Esc if state.input.is_empty() => {
                             state.approval_choice = Some('n');
                             continue;
                         }

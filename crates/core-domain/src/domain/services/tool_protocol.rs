@@ -67,6 +67,11 @@ pub enum ParsedArgs {
         description: String,
         prompt: String,
     },
+    /// Arguments did not parse or a required key is missing. The reason goes
+    /// back to the model as the tool result so it can correct itself.
+    Invalid {
+        reason: String,
+    },
 }
 
 /// The full set of tool specifications offered to the model.
@@ -151,27 +156,44 @@ pub fn parse_args(tool: ToolId, raw: &str) -> ParsedArgs {
         if let Some(obj) = v.as_object() {
             match tool {
                 ToolId::Bash => {
-                    let command = obj.get("command").and_then(|x| x.as_str()).unwrap_or(raw);
-                    return ParsedArgs::Bash {
-                        command: command.to_string(),
+                    return match obj.get("command").and_then(|x| x.as_str()) {
+                        Some(command) => ParsedArgs::Bash {
+                            command: command.to_string(),
+                        },
+                        None => ParsedArgs::Invalid {
+                            reason: "Bash requires a string 'command' argument".into(),
+                        },
                     };
                 }
                 ToolId::Read => {
-                    let path = obj.get("path").and_then(|x| x.as_str()).unwrap_or(raw);
-                    return ParsedArgs::Read {
-                        path: path.to_string(),
+                    return match obj.get("path").and_then(|x| x.as_str()) {
+                        Some(path) => ParsedArgs::Read {
+                            path: path.to_string(),
+                        },
+                        None => ParsedArgs::Invalid {
+                            reason: "Read requires a string 'path' argument".into(),
+                        },
                     };
                 }
                 ToolId::Write => {
-                    let path = obj.get("path").and_then(|x| x.as_str()).unwrap_or(raw);
-                    let content = obj.get("content").and_then(|x| x.as_str()).unwrap_or("");
-                    return ParsedArgs::Write {
-                        path: path.to_string(),
-                        content: content.to_string(),
+                    let path = obj.get("path").and_then(|x| x.as_str());
+                    let content = obj.get("content").and_then(|x| x.as_str());
+                    return match (path, content) {
+                        (Some(path), Some(content)) => ParsedArgs::Write {
+                            path: path.to_string(),
+                            content: content.to_string(),
+                        },
+                        _ => ParsedArgs::Invalid {
+                            reason: "Write requires string 'path' and 'content' arguments".into(),
+                        },
                     };
                 }
                 ToolId::Search => {
-                    let query = obj.get("query").and_then(|x| x.as_str()).unwrap_or("");
+                    let Some(query) = obj.get("query").and_then(|x| x.as_str()) else {
+                        return ParsedArgs::Invalid {
+                            reason: "Search requires a string 'query' argument".into(),
+                        };
+                    };
                     let path = obj.get("path").and_then(|x| x.as_str()).map(str::to_string);
                     let max_results = obj
                         .get("max_results")
@@ -185,13 +207,19 @@ pub fn parse_args(tool: ToolId, raw: &str) -> ParsedArgs {
                     };
                 }
                 ToolId::Edit => {
-                    let path = obj.get("path").and_then(|x| x.as_str()).unwrap_or("");
-                    let old_string = obj.get("old_string").and_then(|x| x.as_str()).unwrap_or("");
-                    let new_string = obj.get("new_string").and_then(|x| x.as_str()).unwrap_or("");
-                    return ParsedArgs::Edit {
-                        path: path.to_string(),
-                        old_string: old_string.to_string(),
-                        new_string: new_string.to_string(),
+                    let path = obj.get("path").and_then(|x| x.as_str());
+                    let old_string = obj.get("old_string").and_then(|x| x.as_str());
+                    let new_string = obj.get("new_string").and_then(|x| x.as_str());
+                    return match (path, old_string, new_string) {
+                        (Some(path), Some(old_string), Some(new_string)) => ParsedArgs::Edit {
+                            path: path.to_string(),
+                            old_string: old_string.to_string(),
+                            new_string: new_string.to_string(),
+                        },
+                        _ => ParsedArgs::Invalid {
+                            reason: "Edit requires string 'path', 'old_string' and 'new_string'"
+                                .into(),
+                        },
                     };
                 }
                 ToolId::Agent => {

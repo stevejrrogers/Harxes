@@ -176,6 +176,7 @@ struct DesktopApp {
     streaming_text: String,
     turn_sequence: u64,
     active_turn_id: Option<u64>,
+    turn_join: Option<tokio::task::JoinHandle<()>>,
     turn_abort: Option<tokio::task::AbortHandle>,
     result_tx: mpsc::Sender<TurnEvent>,
     result_rx: mpsc::Receiver<TurnEvent>,
@@ -229,6 +230,7 @@ impl DesktopApp {
             turn_sequence: 0,
             active_turn_id: None,
             turn_abort: None,
+            turn_join: None,
             result_tx,
             result_rx,
         };
@@ -308,8 +310,11 @@ impl DesktopApp {
             self.limits = harxes_app::usecases::agent_loop::LoopLimits::default();
             self.active_tools = None;
             self.approval_gate = Some(gate.clone());
-            self.decider = Some(Arc::new(compose::GateDecider::new(gate.clone())));
-            self.agent = Some(Arc::new(copilot::CopilotAgent::new(token, workspace, gate)));
+            let decider = Arc::new(compose::GateDecider::new(gate.clone()));
+            self.decider = Some(decider.clone());
+            self.agent = Some(Arc::new(copilot::CopilotAgent::new(
+                token, workspace, gate, decider,
+            )));
             if self.model.is_empty() {
                 self.model = "auto".into();
             }
@@ -1113,6 +1118,7 @@ impl DesktopApp {
             let _ = result_tx.send(TurnEvent::Finished { turn_id, result });
         });
         self.turn_abort = Some(handle.abort_handle());
+        self.turn_join = Some(handle);
     }
 
     fn poll_turn(&mut self) {
@@ -1129,6 +1135,7 @@ impl DesktopApp {
                     self.busy = false;
                     self.active_turn_id = None;
                     self.turn_abort = None;
+                    self.turn_join = None;
                     match result {
                         Ok((transcript, in_tok, out_tok)) => {
                             self.streaming_text.clear();
@@ -1158,6 +1165,7 @@ impl DesktopApp {
                         self.busy = false;
                         self.active_turn_id = None;
                         self.turn_abort = None;
+                    self.turn_join = None;
                         let save_error = self.commit_partial_response().err();
                         self.status = Some(match save_error {
                             Some(error) => format!(
@@ -1170,8 +1178,19 @@ impl DesktopApp {
                 }
             }
         }
+        // A panicked turn task sends no Finished event; once the channel is
+        // drained and the task is dead, clear the spinner.
+        if self.busy {
+            if let Some(join) = &self.turn_join {
+                if join.is_finished() {
+                    self.busy = false;
+                    self.turn_abort = None;
+                    self.turn_join = None;
+                    self.status = Some("The turn ended unexpectedly (task panicked).".into());
+                }
+            }
+        }
     }
-
     fn persist_transcript(&mut self, success_status: &str) {
         match self.save_transcript() {
             Ok(()) => self.status = Some(success_status.into()),
@@ -1919,6 +1938,17 @@ fn diff_preview_ui(ui: &mut egui::Ui, description: &str) {
 }
 
 impl eframe::App for DesktopApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Wake any thread parked on a pending approval so dropping the tokio
+        // runtime (which joins blocking threads) cannot hang the quit.
+        if let Some(gate) = &self.approval_gate {
+            gate.cancel_all();
+        }
+        if let Some(handle) = self.turn_abort.take() {
+            handle.abort();
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_copilot_login();
         self.poll_turn();
