@@ -982,7 +982,12 @@ impl App {
                     .unwrap_or_default();
                 Some(MenuItem {
                     label: workflow::session_title(&record).replace('\n', " "),
-                    detail: format!("{age} · {} messages", messages.count()),
+                    detail: match messages.count() {
+                        // Compacting leaves only a summary.
+                        0 => age,
+                        1 => format!("{age} · 1 message"),
+                        count => format!("{age} · {count} messages"),
+                    },
                     value: id,
                 })
             })
