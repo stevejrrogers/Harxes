@@ -10,12 +10,18 @@ mod md;
 #[allow(dead_code)]
 #[path = "../ui.rs"]
 mod ui;
+#[path = "../desktop/markdown.rs"]
+mod markdown;
+#[path = "../desktop/theme.rs"]
+mod theme;
+#[path = "../desktop/widgets.rs"]
+mod widgets;
 
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use eframe::egui::{self, Align, Color32, Layout, RichText, Stroke};
+use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke};
 use harxes_app::ports::AgentPort;
 use harxes_app::services::provider_registry::ProviderRegistry;
 use harxes_core_domain::domain::value_objects::{Message, ProviderId, Role};
@@ -26,6 +32,9 @@ use harxes_core_domain::ports::{
 use harxes_infra_auth::EnvSecretsVault;
 use harxes_infra_fs::context::ContextStore;
 use harxes_infra_session::{JsonConfigStore, JsonSessionStore};
+
+use theme::{pal, semibold};
+use widgets::{icon_button, nav_row, Icon, Kind};
 
 type TurnResult = Result<(Vec<Message>, u64, u64), String>;
 
@@ -50,101 +59,6 @@ struct SettingsDraft {
     custom: bool,
 }
 
-
-/// Light/dark palette. The flag is set once per frame from the app state so
-/// free rendering helpers (md_ui, diff preview) follow the theme too.
-static DARK_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-struct Pal {
-    sidebar_bg: Color32,
-    panel_bg: Color32,
-    input_bg: Color32,
-    accent: Color32,
-    accent_fg: Color32,
-    bubble: Color32,
-    bubble_user: Color32,
-    inline_code_bg: Color32,
-    border: Color32,
-    warn_bg: Color32,
-    warn_border: Color32,
-    warn_text: Color32,
-    err_bg: Color32,
-    err_border: Color32,
-    text: Color32,
-    text_dim: Color32,
-    text_faint: Color32,
-    btn: Color32,
-    ok: Color32,
-    err: Color32,
-    warn_fg: Color32,
-    code_err: Color32,
-    diff_add: Color32,
-    diff_del: Color32,
-    diff_hunk: Color32,
-    diff_text: Color32,
-}
-
-fn pal() -> Pal {
-    if DARK_MODE.load(std::sync::atomic::Ordering::Relaxed) {
-        Pal {
-            sidebar_bg: Color32::from_rgb(22, 22, 24),
-            panel_bg: Color32::from_rgb(28, 28, 30),
-            input_bg: Color32::from_rgb(40, 40, 44),
-            accent: Color32::from_rgb(217, 119, 87),
-            accent_fg: Color32::from_rgb(30, 20, 16),
-            bubble: Color32::from_rgb(38, 38, 42),
-            bubble_user: Color32::from_rgb(50, 50, 56),
-            inline_code_bg: Color32::from_rgb(48, 48, 54),
-            border: Color32::from_rgb(62, 62, 66),
-            warn_bg: Color32::from_rgb(56, 46, 24),
-            warn_border: Color32::from_rgb(130, 104, 52),
-            warn_text: Color32::from_rgb(235, 205, 140),
-            err_bg: Color32::from_rgb(58, 34, 32),
-            err_border: Color32::from_rgb(140, 80, 74),
-            text: Color32::from_rgb(226, 224, 219),
-            text_dim: Color32::from_rgb(176, 173, 166),
-            text_faint: Color32::from_rgb(140, 138, 132),
-            btn: Color32::from_rgb(70, 70, 76),
-            ok: Color32::from_rgb(125, 190, 135),
-            err: Color32::from_rgb(235, 110, 100),
-            warn_fg: Color32::from_rgb(230, 185, 80),
-            code_err: Color32::from_rgb(235, 120, 110),
-            diff_add: Color32::from_rgb(110, 200, 130),
-            diff_del: Color32::from_rgb(235, 110, 100),
-            diff_hunk: Color32::from_rgb(110, 175, 220),
-            diff_text: Color32::from_rgb(205, 202, 196),
-        }
-    } else {
-        Pal {
-            sidebar_bg: Color32::from_rgb(244, 242, 236),
-            panel_bg: Color32::from_rgb(250, 249, 246),
-            input_bg: Color32::WHITE,
-            accent: Color32::from_rgb(201, 100, 66),
-            accent_fg: Color32::WHITE,
-            bubble: Color32::from_rgb(239, 237, 230),
-            bubble_user: Color32::from_rgb(231, 228, 220),
-            inline_code_bg: Color32::from_rgb(235, 232, 224),
-            border: Color32::from_rgb(220, 217, 209),
-            warn_bg: Color32::from_rgb(255, 247, 230),
-            warn_border: Color32::from_rgb(229, 187, 111),
-            warn_text: Color32::from_rgb(96, 66, 22),
-            err_bg: Color32::from_rgb(255, 242, 238),
-            err_border: Color32::from_rgb(220, 160, 150),
-            text: Color32::from_rgb(48, 47, 43),
-            text_dim: Color32::from_rgb(100, 96, 88),
-            text_faint: Color32::from_rgb(138, 134, 125),
-            btn: Color32::from_rgb(61, 59, 53),
-            ok: Color32::from_rgb(72, 112, 78),
-            err: Color32::from_rgb(170, 55, 48),
-            warn_fg: Color32::from_rgb(190, 140, 40),
-            code_err: Color32::from_rgb(140, 60, 60),
-            diff_add: Color32::from_rgb(34, 120, 54),
-            diff_del: Color32::from_rgb(170, 48, 48),
-            diff_hunk: Color32::from_rgb(40, 110, 150),
-            diff_text: Color32::from_rgb(70, 66, 58),
-        }
-    }
-}
 
 struct DesktopApp {
     agent: Option<Arc<dyn AgentPort>>,
@@ -171,6 +85,8 @@ struct DesktopApp {
     busy: bool,
     status: Option<String>,
     pending_send: bool,
+    focus_composer: bool,
+    sidebar_open: bool,
     startup_error: Option<String>,
     settings_open: bool,
     settings_draft: SettingsDraft,
@@ -189,6 +105,7 @@ struct DesktopApp {
     copilot_login_in_progress: bool,
     streaming_text: String,
     turn_sequence: u64,
+    turn_started: std::time::Instant,
     active_turn_id: Option<u64>,
     turn_join: Option<tokio::task::JoinHandle<()>>,
     turn_abort: Option<tokio::task::AbortHandle>,
@@ -229,6 +146,8 @@ impl DesktopApp {
             busy: false,
             status: None,
             pending_send: false,
+            focus_composer: true,
+            sidebar_open: true,
             startup_error: None,
             settings_open: false,
             settings_draft: SettingsDraft::default(),
@@ -245,6 +164,7 @@ impl DesktopApp {
             copilot_login_in_progress: false,
             streaming_text: String::new(),
             turn_sequence: 0,
+            turn_started: std::time::Instant::now(),
             active_turn_id: None,
             turn_abort: None,
             turn_join: None,
@@ -395,7 +315,7 @@ impl DesktopApp {
             self.agent = None;
             self.reload_agent()?;
         }
-        self.status = Some(format!("Workspace set to {}.", path.display()));
+        self.status = None;
         Ok(())
     }
 
@@ -423,13 +343,7 @@ impl DesktopApp {
         self.coding_mode = enabled;
         self.agent = None;
         match self.reload_agent() {
-            Ok(()) => {
-                self.status = Some(if enabled {
-                    "Code mode enabled. Shell commands require approval.".into()
-                } else {
-                    "Chat mode enabled; tools are disabled.".into()
-                });
-            }
+            Ok(()) => self.status = None,
             Err(error) => {
                 self.startup_error = Some(error);
             }
@@ -744,6 +658,7 @@ impl DesktopApp {
             return;
         }
 
+        let p = pal();
         let mut selected_provider = None;
         let mut add_custom = false;
         let mut add_litellm = false;
@@ -774,199 +689,194 @@ impl DesktopApp {
             self.settings_key_cache.clone().unwrap_or_default();
         let key_configured = !copilot_selected && key_configured_raw;
         let key_saved = !copilot_selected && key_saved_raw;
+        let provider_name = |id: &str| -> String {
+            match id {
+                "" => "Select a provider".into(),
+                "copilot" => "GitHub Copilot".into(),
+                _ => ProviderRegistry::find(id)
+                    .map(|provider| provider.display_name.to_string())
+                    .unwrap_or_else(|| id.to_string()),
+            }
+        };
 
-        egui::Window::new("Settings")
-            .id(egui::Id::new("desktop-settings"))
-            .default_width(560.0)
-            .default_height(620.0)
-            .resizable(true)
-            .collapsible(false)
+        let modal = egui::Modal::new(egui::Id::new("desktop-settings"))
+            .backdrop_color(Color32::from_black_alpha(110))
+            .frame(
+                egui::Frame::new()
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(CornerRadius::same(16))
+                    .shadow(theme::shadow())
+                    .inner_margin(Margin::same(24)),
+            )
             .show(ctx, |ui| {
-                ui.heading("Provider & model");
-                ui.add_space(12.0);
-                ui.label("Provider");
-                egui::ComboBox::from_id_salt("provider-select")
-                    .selected_text(if self.settings_draft.provider_id.is_empty() {
-                        "Select a provider"
-                    } else {
-                        self.settings_draft.provider_id.as_str()
-                    })
-                    .show_ui(ui, |ui| {
-                        for provider_id in &available_providers {
-                            let name = if provider_id == "copilot" {
-                                "GitHub Copilot"
-                            } else {
-                                ProviderRegistry::find(provider_id)
-                                    .map(|provider| provider.display_name)
-                                    .unwrap_or(provider_id.as_str())
-                            };
-                            if ui
-                                .selectable_label(
-                                    self.settings_draft.provider_id == *provider_id,
-                                    name,
-                                )
-                                .clicked()
-                            {
-                                selected_provider = Some(provider_id.clone());
-                            }
-                        }
+                ui.set_width(440.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Settings").font(semibold(18.0)));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        cancel |= icon_button(ui, Icon::Close, 30.0, "Close").clicked();
                     });
-                if ui.button("＋  Add OpenAI-compatible provider").clicked() {
-                    add_custom = true;
-                }
-                if ui.button("＋  Add LiteLLM").clicked() {
-                    add_litellm = true;
-                }
+                });
+                egui::ScrollArea::vertical()
+                    .max_height((ctx.content_rect().height() - 220.0).max(200.0))
+                    .show(ui, |ui| {
+                        field_label(ui, "Provider");
+                        egui::ComboBox::from_id_salt("provider-select")
+                            .width(ui.available_width())
+                            .selected_text(provider_name(&self.settings_draft.provider_id))
+                            .show_ui(ui, |ui| {
+                                for id in &available_providers {
+                                    let current = self.settings_draft.provider_id == *id;
+                                    if ui.selectable_label(current, provider_name(id)).clicked() {
+                                        selected_provider = Some(id.clone());
+                                    }
+                                }
+                                ui.separator();
+                                add_custom = ui
+                                    .selectable_label(false, "Add OpenAI-compatible provider")
+                                    .clicked();
+                                add_litellm =
+                                    ui.selectable_label(false, "Add LiteLLM").clicked();
+                            });
 
-                ui.add_space(10.0);
-                if self.settings_draft.custom {
-                    ui.label("Provider ID");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.settings_draft.provider_id)
-                            .hint_text("my-provider"),
-                    );
-                    ui.label("API endpoint");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.settings_draft.base_url)
-                            .hint_text("https://example.com/v1/chat/completions"),
-                    );
-                    if self.settings_draft.provider_id == "litellm" {
-                        ui.label("Use the full LiteLLM /v1/chat/completions endpoint.");
-                    }
-                    ui.label("API-key variable name");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.settings_draft.api_key_env)
-                            .hint_text("MY_PROVIDER_API_KEY"),
-                    );
-                } else if copilot_selected {
-                    ui.label("GitHub Copilot uses GitHub sign-in; no API key is needed.");
-                } else {
-                    ui.label(format!("Endpoint: {}", self.settings_draft.base_url));
-                    ui.label(format!(
-                        "API-key variable: {}",
-                        self.settings_draft.api_key_env
-                    ));
-                }
+                        if self.settings_draft.custom {
+                            field(
+                                ui,
+                                "Provider ID",
+                                &mut self.settings_draft.provider_id,
+                                "my-provider",
+                                false,
+                            );
+                            field(
+                                ui,
+                                "API endpoint",
+                                &mut self.settings_draft.base_url,
+                                "https://example.com/v1/chat/completions",
+                                false,
+                            );
+                            if self.settings_draft.provider_id == "litellm" {
+                                hint(ui, "Use the full LiteLLM /v1/chat/completions endpoint.");
+                            }
+                            field(
+                                ui,
+                                "API key variable name",
+                                &mut self.settings_draft.api_key_env,
+                                "MY_PROVIDER_API_KEY",
+                                false,
+                            );
+                        } else if !copilot_selected {
+                            hint(ui, &self.settings_draft.base_url);
+                        }
 
-                ui.add_space(8.0);
-                ui.label("Model");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.settings_draft.model)
-                        .hint_text(if self.settings_draft.provider_id == "litellm" {
+                        let model_hint = if self.settings_draft.provider_id == "litellm" {
                             "Model alias configured in LiteLLM"
                         } else {
                             "Model ID"
-                        }),
-                );
+                        };
+                        field(
+                            ui,
+                            "Model",
+                            &mut self.settings_draft.model,
+                            model_hint,
+                            false,
+                        );
 
-                if copilot_selected {
-                    ui.add_space(14.0);
-                    ui.separator();
-                    ui.label(RichText::new("GitHub sign-in").strong());
-                    ui.label(
-                        "Harxes uses GitHub CLI credentials or an existing Harxes token. Copilot access is checked when you send a request.",
-                    );
-                    ui.horizontal(|ui| {
-                        ui.label(if copilot_connected {
-                            "GitHub credentials available."
-                        } else {
-                            "Not signed in with GitHub CLI."
-                        });
-                        if copilot_connected {
-                            if legacy_copilot_token_saved
-                                && ui.small_button("Remove saved Harxes token").clicked()
+                        if copilot_selected {
+                            field_label(ui, "GitHub account");
+                            ui.horizontal(|ui| {
+                                status_dot(ui, copilot_connected);
+                                ui.label(if copilot_connected {
+                                    "GitHub credentials available"
+                                } else {
+                                    "Not signed in with GitHub CLI"
+                                });
+                            });
+                            hint(
+                                ui,
+                                "Copilot access is checked when you send a request. No API key is needed.",
+                            );
+                            if copilot_connected {
+                                if legacy_copilot_token_saved {
+                                    logout_copilot = widgets::button(
+                                        ui,
+                                        "Remove saved Harxes token",
+                                        Kind::Secondary,
+                                        true,
+                                    )
+                                    .clicked();
+                                } else {
+                                    hint(ui, "To sign out, run gh auth logout in a terminal; this also signs out other GitHub CLI tools.");
+                                }
+                            } else {
+                                start_copilot_login = widgets::button(
+                                    ui,
+                                    "Sign in with GitHub",
+                                    Kind::Secondary,
+                                    !self.copilot_login_in_progress,
+                                )
+                                .clicked();
+                            }
+                            if self.copilot_login_in_progress
+                                && self.copilot_login_status.is_none()
                             {
-                                logout_copilot = true;
+                                hint(ui, "GitHub CLI is starting device sign-in...");
                             }
-                        } else if ui
-                            .add_enabled(
-                                !self.copilot_login_in_progress,
-                                egui::Button::new("Sign in with GitHub"),
-                            )
-                            .clicked()
-                        {
-                            start_copilot_login = true;
-                        }
-                    });
-                    if self.copilot_login_in_progress
-                        && self.copilot_login_status.is_none()
-                    {
-                        ui.label("GitHub CLI is starting device sign-in...");
-                    }
-                    if let Some(update) = &self.copilot_login_status {
-                        match update {
-                            copilot::LoginUpdate::DeviceCode { code, login_url } => {
-                                ui.label(
-                                    "Enter this one-time code in the browser opened by GitHub CLI:",
-                                );
-                                ui.label(
-                                    RichText::new(code)
-                                        .monospace()
-                                        .size(22.0)
-                                        .strong()
-                                        .color(pal().text),
-                                );
-                                ui.hyperlink_to("Open GitHub device login", login_url);
+                            match &self.copilot_login_status {
+                                Some(copilot::LoginUpdate::DeviceCode { code, login_url }) => {
+                                    hint(ui, "Enter this one-time code in the browser opened by GitHub CLI:");
+                                    ui.label(RichText::new(code).font(theme::mono(24.0)));
+                                    ui.hyperlink_to("Open GitHub device login", login_url);
+                                }
+                                Some(copilot::LoginUpdate::Complete) => {
+                                    ui.colored_label(p.ok, "Signed in.");
+                                }
+                                Some(copilot::LoginUpdate::Failed(error)) => {
+                                    ui.colored_label(p.err, error);
+                                }
+                                None => {}
                             }
-                            copilot::LoginUpdate::Complete => {
-                                ui.colored_label(
-                                    pal().ok,
-                                    "Signed in. Copilot access is checked when you make a request.",
-                                );
-                            }
-                            copilot::LoginUpdate::Failed(error) => {
-                                ui.colored_label(pal().err, error);
-                            }
-                        }
-                    }
-                    if copilot_connected && !legacy_copilot_token_saved {
-                        ui.label("To sign out, run `gh auth logout` in a terminal; this also signs out other GitHub CLI tools.");
-                    }
-                } else {
-                    ui.add_space(14.0);
-                    ui.separator();
-                    ui.label(RichText::new("API key").strong());
-                    ui.label(
-                        "Stored in your OS credential store, not config.json. Environment variables take precedence.",
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.settings_draft.api_key)
-                            .password(true)
-                            .hint_text("Paste API key to add or replace it"),
-                    );
-                    ui.horizontal(|ui| {
-                        ui.label(if key_configured {
-                            "A credential is available."
                         } else {
-                            "No credential found for this provider."
-                        });
-                        if key_saved && ui.small_button("Remove saved key").clicked() {
-                            remove_key = true;
+                            field(
+                                ui,
+                                "API key",
+                                &mut self.settings_draft.api_key,
+                                "Paste a key to add or replace it",
+                                true,
+                            );
+                            ui.horizontal(|ui| {
+                                status_dot(ui, key_configured);
+                                ui.label(if key_configured {
+                                    "A credential is available"
+                                } else {
+                                    "No credential found for this provider"
+                                });
+                                if key_saved {
+                                    remove_key =
+                                        widgets::button(ui, "Remove saved key", Kind::Ghost, true)
+                                            .clicked();
+                                }
+                            });
+                            hint(ui, &format!(
+                                "Stored in your OS credential store, not config.json. The {env_name} environment variable takes precedence."
+                            ));
                         }
                     });
-                }
 
                 if let Some(error) = &self.settings_error {
                     ui.add_space(8.0);
-                    ui.colored_label(pal().err, error);
+                    ui.colored_label(p.err, error);
                 }
                 if let Some(notice) = &self.settings_notice {
                     ui.add_space(8.0);
-                    ui.colored_label(pal().ok, notice);
+                    ui.colored_label(p.ok, notice);
                 }
                 ui.add_space(16.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
-                        cancel = true;
-                    }
-                    if ui
-                        .add(egui::Button::new("Save settings").fill(pal().btn))
-                        .clicked()
-                    {
-                        save = true;
-                    }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    save = widgets::button(ui, "Save changes", Kind::Primary, true).clicked();
+                    cancel |= widgets::button(ui, "Cancel", Kind::Secondary, true).clicked();
                 });
             });
+        cancel |= modal.should_close();
 
         if let Some(provider_id) = selected_provider {
             self.settings_draft = self.draft_for_provider(&provider_id);
@@ -1011,7 +921,7 @@ impl DesktopApp {
                         .iter()
                         .find(|message| message.role == Role::User)
                         .map(|message| title_from_message(&message.content))
-                        .unwrap_or_else(|| "New conversation".to_string());
+                        .unwrap_or_else(|| "New chat".to_string());
                     SessionSummary { id, title }
                 })
             })
@@ -1027,11 +937,20 @@ impl DesktopApp {
                 self.session_id = record.id;
                 self.transcript = record.transcript;
                 self.turn_usage_log = record.turn_usage;
+                self.reset_usage_totals();
+                self.focus_composer = true;
                 self.input.clear();
                 self.status = None;
             }
             None => self.status = Some(format!("Could not load session {id}.")),
         }
+    }
+
+    /// Usage figures describe the open session, so rebuild them on a switch.
+    fn reset_usage_totals(&mut self) {
+        self.total_input_tokens = self.turn_usage_log.iter().map(|turn| turn.1).sum();
+        self.total_output_tokens = self.turn_usage_log.iter().map(|turn| turn.2).sum();
+        self.last_input_tokens = self.turn_usage_log.last().map_or(0, |turn| turn.1);
     }
 
     fn start_new_session(&mut self) {
@@ -1041,6 +960,8 @@ impl DesktopApp {
         self.session_id = new_session_id();
         self.transcript.clear();
         self.turn_usage_log.clear();
+        self.reset_usage_totals();
+        self.focus_composer = true;
         self.input.clear();
         self.status = None;
     }
@@ -1124,6 +1045,7 @@ impl DesktopApp {
         self.turn_sequence = self.turn_sequence.wrapping_add(1);
         let turn_id = self.turn_sequence;
         self.active_turn_id = Some(turn_id);
+        self.turn_started = std::time::Instant::now();
         self.streaming_text.clear();
 
         self.busy = true;
@@ -1150,6 +1072,7 @@ impl DesktopApp {
         });
         self.turn_abort = Some(handle.abort_handle());
         self.turn_join = Some(handle);
+        self.refresh_sessions();
     }
 
     fn poll_turn(&mut self) {
@@ -1176,7 +1099,7 @@ impl DesktopApp {
                             self.last_input_tokens = in_tok;
                             self.turn_usage_log
                                 .push((self.model.clone(), in_tok, out_tok));
-                            self.persist_transcript("Response complete.");
+                            self.persist_transcript();
                         }
                         Err(error) => {
                             let save_error = self.commit_partial_response().err();
@@ -1222,13 +1145,10 @@ impl DesktopApp {
             }
         }
     }
-    fn persist_transcript(&mut self, success_status: &str) {
+    fn persist_transcript(&mut self) {
         match self.save_transcript() {
             // Successful saves stay quiet; the reply itself is the signal.
-            Ok(()) => {
-                let _ = success_status;
-                self.status = None;
-            }
+            Ok(()) => self.status = None,
             Err(error) => {
                 self.status = Some(format!(
                     "Response received, but the session could not be saved: {error}"
@@ -1278,217 +1198,172 @@ impl DesktopApp {
                 active.clear();
             }
         }
-        self.status = Some(match self.commit_partial_response() {
-            Ok(()) => "Response stopped.".into(),
-            Err(error) => {
-                format!("Response stopped, but the partial response could not be saved: {error}")
-            }
+        self.status = self.commit_partial_response().err().map(|error| {
+            format!("Response stopped, but the partial response could not be saved: {error}")
         });
     }
 
+    fn is_empty_chat(&self) -> bool {
+        !self
+            .transcript
+            .iter()
+            .any(|message| matches!(message.role, Role::User | Role::Assistant))
+    }
+
     fn render_sidebar(&mut self, ctx: &egui::Context) {
-        let mut open_settings = false;
+        if !self.sidebar_open {
+            return;
+        }
         egui::SidePanel::left("sessions")
-            .exact_width(255.0)
+            .exact_width(252.0)
             .resizable(false)
+            .show_separator_line(false)
             .frame(
                 egui::Frame::new()
-                    .fill(pal().sidebar_bg)
-                    .inner_margin(egui::Margin::same(16)),
+                    .fill(pal().sidebar)
+                    .inner_margin(Margin::symmetric(10, 0)),
             )
             .show(ctx, |ui| {
+                let strip = ui.max_rect().with_max_y(ui.max_rect().top() + HEADER_HEIGHT);
+                window_drag_area(ui, strip, "sidebar-drag");
+                ui.allocate_ui_with_layout(
+                    strip.size(),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        ui.set_min_height(HEADER_HEIGHT);
+                        if icon_button(ui, Icon::Sidebar, 30.0, "Hide sidebar (⌘B)").clicked() {
+                            self.sidebar_open = false;
+                        }
+                    },
+                );
                 ui.horizontal(|ui| {
-                    egui::Frame::new()
-                        .fill(pal().accent)
-                        .corner_radius(egui::CornerRadius::same(6))
-                        .inner_margin(egui::Margin::symmetric(7, 3))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new("H")
-                                    .size(15.0)
-                                    .strong()
-                                    .color(pal().accent_fg),
-                            );
-                        });
+                    ui.add_space(10.0);
                     ui.label(
                         RichText::new("Harxes")
-                            .size(17.0)
-                            .strong()
+                            .font(theme::display(22.0))
                             .color(pal().text),
                     );
                 });
-                ui.add_space(20.0);
-                if ui
-                    .add_enabled(
-                        !self.busy,
-                        egui::Button::new(
-                            RichText::new("+  New chat").color(pal().accent_fg).strong(),
-                        )
-                        .fill(pal().accent)
-                        .corner_radius(egui::CornerRadius::same(10))
-                        .min_size([220.0, 38.0].into()),
-                    )
+                ui.add_space(12.0);
+                if nav_row(ui, Some(Icon::Plus), "New chat", false, !self.busy)
+                    .on_hover_text("⌘K")
                     .clicked()
                 {
                     self.start_new_session();
                 }
-                ui.add_space(22.0);
-                ui.label(
-                    RichText::new("RECENT")
-                        .size(11.0)
-                        .strong()
-                        .color(pal().text_faint),
-                );
-                ui.add_space(8.0);
+                if nav_row(ui, Some(Icon::Sliders), "Settings", false, !self.busy).clicked() {
+                    self.open_settings();
+                }
+                ui.add_space(10.0);
 
-                let selected_id = self.session_id.clone();
                 let sessions: Vec<(String, String)> = self
                     .sessions
                     .iter()
                     .map(|session| (session.id.clone(), session.title.clone()))
                     .collect();
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    for (id, title) in sessions {
-                        let selected = id == selected_id;
-                        let mut title: String = title.chars().take(30).collect();
-                        if title.is_empty() {
-                            title = "New chat".into();
+                let now = unix_seconds();
+                let mut group = "";
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        for (id, title) in sessions {
+                            let label = age_group(&id, now);
+                            if label != group {
+                                group = label;
+                                ui.add_space(10.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(10.0);
+                                    ui.label(
+                                        RichText::new(label)
+                                            .font(theme::medium(12.0))
+                                            .color(pal().text_faint),
+                                    );
+                                });
+                                ui.add_space(2.0);
+                            }
+                            let title = title.replace('\n', " ");
+                            let selected = id == self.session_id;
+                            if nav_row(ui, None, &title, selected, !self.busy).clicked() {
+                                self.open_session(&id);
+                            }
                         }
-                        let button =
-                            egui::Button::new(RichText::new(title).size(13.0).color(if selected {
-                                pal().text
-                            } else {
-                                pal().text_dim
-                            }))
-                            .fill(if selected {
-                                pal().bubble_user
-                            } else {
-                                Color32::TRANSPARENT
-                            })
-                            .stroke(Stroke::NONE)
-                            .min_size([220.0, 34.0].into());
-                        if ui.add_enabled(!self.busy, button).clicked() {
-                            self.open_session(&id);
-                        }
-                    }
-                });
-                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                    if ui
-                        .add_enabled(
-                            !self.busy,
-                            egui::Button::new("⚙  Settings").min_size([220.0, 34.0].into()),
-                        )
-                        .clicked()
-                    {
-                        open_settings = true;
-                    }
-                });
+                        ui.add_space(12.0);
+                    });
             });
-        if open_settings {
-            self.open_settings();
-        }
     }
 
     fn render_header(&mut self, ctx: &egui::Context) {
-        let mut open_settings = false;
-        let mut choose_workspace = false;
         let mut next_mode = None;
         egui::TopBottomPanel::top("header")
-            .exact_height(if self.coding_mode { 76.0 } else { 52.0 })
+            .exact_height(HEADER_HEIGHT)
+            .show_separator_line(false)
             .frame(
                 egui::Frame::new()
-                    .fill(pal().panel_bg)
-                    .inner_margin(egui::Margin::symmetric(28, 9)),
+                    .fill(pal().bg)
+                    .inner_margin(Margin::symmetric(14, 0)),
             )
             .show(ctx, |ui| {
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Harxes")
-                                .size(16.0)
-                                .strong()
-                                .color(pal().text),
-                        );
-                        ui.separator();
-                        if ui
-                            .add_enabled(
-                                !self.busy,
-                                egui::Button::new("Chat").selected(!self.coding_mode),
-                            )
-                            .clicked()
-                        {
-                            next_mode = Some(false);
+                let bar = ui.max_rect();
+                window_drag_area(ui, bar, "header-drag");
+                let segment = egui::vec2(widgets::SEGMENT_WIDTH * 2.0 + 6.0, 32.0);
+                let middle = egui::Rect::from_center_size(bar.center(), segment);
+
+                let mut left = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(bar.with_max_x(middle.left() - 16.0))
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                if !self.sidebar_open {
+                    // Clear the macOS traffic lights.
+                    left.add_space(if cfg!(target_os = "macos") { 66.0 } else { 0.0 });
+                    if icon_button(&mut left, Icon::Sidebar, 30.0, "Show sidebar (⌘B)").clicked() {
+                        self.sidebar_open = true;
+                    }
+                }
+                let title = self
+                    .transcript
+                    .iter()
+                    .find(|message| message.role == Role::User)
+                    .map(|message| title_from_message(&message.content).replace('\n', " "));
+                if let Some(title) = title {
+                    let width = left.available_width();
+                    let galley =
+                        widgets::elided(&left, &title, theme::medium(13.5), pal().text_dim, width);
+                    left.label(galley);
+                }
+
+                let mut center = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(middle)
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                next_mode = widgets::segmented(
+                    &mut center,
+                    &["Chat", "Code"],
+                    usize::from(self.coding_mode),
+                    !self.busy,
+                )
+                .map(|index| index == 1);
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (icon, label) = if self.dark {
+                        (Icon::Sun, "Use light theme")
+                    } else {
+                        (Icon::Moon, "Use dark theme")
+                    };
+                    if icon_button(ui, icon, 30.0, label).clicked() {
+                        self.dark = !self.dark;
+                        let mut cfg = self.config.clone();
+                        cfg.desktop_theme =
+                            Some(if self.dark { "dark" } else { "light" }.to_string());
+                        if let Err(error) = self.config_store.save(&cfg) {
+                            self.status = Some(format!("Could not save the theme: {error}"));
                         }
-                        if ui
-                            .add_enabled(
-                                !self.busy,
-                                egui::Button::new("Code").selected(self.coding_mode),
-                            )
-                            .clicked()
-                        {
-                            next_mode = Some(true);
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .add_enabled(
-                                    !self.busy,
-                                    egui::Button::new(format!(
-                                        "{} · {}",
-                                        self.provider_id, self.model
-                                    ))
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE),
-                                )
-                                .clicked()
-                            {
-                                open_settings = true;
-                            }
-                            if ui
-                                .add(
-                                    egui::Button::new(if self.dark { "☀" } else { "🌙" })
-                                        .fill(Color32::TRANSPARENT)
-                                        .stroke(Stroke::NONE),
-                                )
-                                .on_hover_text("toggle light/dark theme")
-                                .clicked()
-                            {
-                                self.dark = !self.dark;
-                                let mut cfg = self.config.clone();
-                                cfg.desktop_theme =
-                                    Some(if self.dark { "dark" } else { "light" }.to_string());
-                                let _ = self.config_store.save(&cfg);
-                                self.config = cfg;
-                            }
-                        });
-                    });
-                    if self.coding_mode {
-                        ui.horizontal(|ui| {
-                            let path = self
-                                .workspace_path
-                                .as_deref()
-                                .map(|path| path.display().to_string())
-                                .unwrap_or_else(|| "No workspace selected".into());
-                            ui.label(
-                                RichText::new(format!("Workspace  {path}"))
-                                    .size(11.0)
-                                    .color(pal().text_dim),
-                            )
-                            .on_hover_text(
-                                "File tools are restricted to this folder. Shell commands run here but are not OS-sandboxed; each command requires your approval.",
-                            );
-                            if ui
-                                .add_enabled(!self.busy, egui::Button::new("Choose folder"))
-                                .clicked()
-                            {
-                                choose_workspace = true;
-                            }
-                        });
+                        self.config = cfg;
                     }
                 });
             });
-        if choose_workspace {
-            self.choose_workspace(false);
-        }
         if let Some(enabled) = next_mode {
             if enabled
                 && !self
@@ -1501,532 +1376,713 @@ impl DesktopApp {
                 self.set_coding_mode(enabled);
             }
         }
-        if open_settings {
-            self.open_settings();
+    }
+
+    /// The input card. Drawn mid-page in an empty chat, docked otherwise.
+    fn composer(&mut self, ui: &mut egui::Ui, rows: usize) {
+        let p = pal();
+        let input_id = egui::Id::new("composer-input");
+        let focused = ui.memory(|memory| memory.has_focus(input_id));
+        let mut choose_workspace = false;
+        egui::Frame::new()
+            .fill(p.surface)
+            .stroke(Stroke::new(
+                1.0,
+                if focused { p.border_strong } else { p.border },
+            ))
+            .corner_radius(CornerRadius::same(18))
+            .shadow(theme::shadow())
+            .inner_margin(Margin {
+                left: 16,
+                right: 10,
+                top: 14,
+                bottom: 10,
+            })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                egui::ScrollArea::vertical()
+                    .id_salt("composer-scroll")
+                    .max_height(200.0)
+                    .min_scrolled_height(200.0)
+                    .show(ui, |ui| {
+                        let edit = ui.add(
+                            egui::TextEdit::multiline(&mut self.input)
+                                .id(input_id)
+                                .font(theme::regular(15.0))
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(rows)
+                                .margin(Margin::ZERO)
+                                .frame(false)
+                                // Shift+Enter is the newline; plain Enter sends.
+                                .return_key(Some(egui::KeyboardShortcut::new(
+                                    egui::Modifiers::SHIFT,
+                                    egui::Key::Enter,
+                                )))
+                                .hint_text(
+                                    RichText::new(if self.coding_mode {
+                                        "Describe a change to make in this project"
+                                    } else {
+                                        "Message Harxes"
+                                    })
+                                    .color(p.text_faint),
+                                ),
+                        );
+                        let enter = ui
+                            .input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+                        if (edit.lost_focus() || focused) && enter {
+                            self.pending_send = true;
+                            edit.request_focus();
+                        }
+                        if std::mem::take(&mut self.focus_composer) {
+                            edit.request_focus();
+                        }
+                    });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if self.coding_mode {
+                        let (name, path) = match self.workspace_path.as_deref() {
+                            Some(path) => (
+                                path.file_name()
+                                    .map(|name| name.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| path.display().to_string()),
+                                path.display().to_string(),
+                            ),
+                            None => ("Choose folder".into(), "No workspace selected".into()),
+                        };
+                        choose_workspace =
+                            widgets::chip(ui, Some(Icon::Folder), &name, true, !self.busy)
+                                .on_hover_text(format!(
+                                    "{path}\nFile tools are restricted to this folder."
+                                ))
+                                .clicked();
+                    }
+                    self.usage_label(ui);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if self.busy {
+                            if widgets::round_button(ui, Icon::Stop, true, "Stop (Esc)").clicked()
+                            {
+                                self.stop_turn();
+                            }
+                        } else {
+                            let ready =
+                                !self.input.trim().is_empty() && self.startup_error.is_none();
+                            if widgets::round_button(ui, Icon::ArrowUp, ready, "Send (Enter)")
+                                .clicked()
+                            {
+                                self.pending_send = true;
+                            }
+                        }
+                        ui.add_space(4.0);
+                        let model = match (self.provider_id.as_str(), self.model.as_str()) {
+                            ("copilot", "auto") => "Copilot Auto".to_string(),
+                            (_, "") => "Choose model".to_string(),
+                            (_, model) => model.to_string(),
+                        };
+                        if widgets::chip(ui, None, &model, true, !self.busy)
+                            .on_hover_text(format!("Provider: {}", self.provider_id))
+                            .clicked()
+                        {
+                            self.open_settings();
+                        }
+                    });
+                });
+            });
+        if choose_workspace {
+            self.choose_workspace(false);
         }
     }
 
+    /// Token, cost and context figures, once the provider has reported any.
+    fn usage_label(&self, ui: &mut egui::Ui) {
+        let total = self.total_input_tokens + self.total_output_tokens;
+        if total == 0 {
+            return;
+        }
+        let p = pal();
+        let cost = ui::cost_usd(
+            &self.model,
+            self.total_input_tokens,
+            self.total_output_tokens,
+        );
+        let window = ui::context_window(&self.model);
+        let pct = (self.last_input_tokens.saturating_mul(100) / window.max(1)).min(100);
+        let color = match pct {
+            85.. => p.err,
+            60.. => p.warn,
+            _ => p.text_faint,
+        };
+        ui.label(
+            RichText::new(format!("{pct}% context · ${cost:.2}"))
+                .size(12.0)
+                .color(color),
+        )
+        .on_hover_text(format!("{total} tokens this session"));
+    }
+
     fn render_composer(&mut self, ctx: &egui::Context) {
-        let mut stop_turn = false;
+        if self.is_empty_chat() {
+            return;
+        }
         egui::TopBottomPanel::bottom("composer")
-            .frame(
-                egui::Frame::new()
-                    .fill(pal().panel_bg)
-                    .inner_margin(egui::Margin::symmetric(24, 12)),
-            )
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(pal().bg).inner_margin(Margin {
+                left: 0,
+                right: 0,
+                top: 4,
+                bottom: 14,
+            }))
             .show(ctx, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.set_max_width(760.0);
-                    // vertical_centered would center the TextEdit's text too;
-                    // reset to a left-aligned column inside the capped width.
-                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                    egui::Frame::new()
-                        .fill(pal().input_bg)
-                        .stroke(Stroke::new(1.0, pal().border))
-                        .corner_radius(egui::CornerRadius::same(20))
-                        .inner_margin(egui::Margin::symmetric(16, 12))
-                        .show(ui, |ui| {
-                            ui.add_enabled_ui(!self.busy && self.startup_error.is_none(), |ui| {
-                                let edit = ui.add(
-                                    egui::TextEdit::multiline(&mut self.input)
-                                        .desired_rows(3)
-                                        .frame(false)
-                                        .return_key(Some(egui::KeyboardShortcut::new(
-                                            egui::Modifiers::SHIFT,
-                                            egui::Key::Enter,
-                                        )))
-                                        .hint_text(if self.coding_mode {
-                                            "Ask Harxes to work in this project..."
-                                        } else {
-                                            "Message Harxes..."
-                                        }),
-                                );
-                                // Enter sends; Shift+Enter inserts a newline.
-                                // With a custom return_key, plain Enter submits
-                                // (the TextEdit drops focus on it).
-                                let enter = ui.input(|i| {
-                                    i.key_pressed(egui::Key::Enter) && !i.modifiers.shift
-                                });
-                                if (edit.lost_focus() || edit.has_focus()) && enter {
-                                    self.pending_send = true;
-                                    edit.request_focus();
-                                }
-                            });
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                let total = self.total_input_tokens + self.total_output_tokens;
-                                let cost = ui::cost_usd(
-                                    &self.model,
-                                    self.total_input_tokens,
-                                    self.total_output_tokens,
-                                );
-                                let window = ui::context_window(&self.model);
-                                let pct = ((self.last_input_tokens.saturating_mul(100))
-                                    / window.max(1))
-                                .min(100);
-                                let ctx_color = if pct >= 85 {
-                                    pal().err
-                                } else if pct >= 60 {
-                                    pal().warn_fg
-                                } else {
-                                    pal().text_faint
-                                };
-                                ui.label(
-                                    RichText::new(if self.coding_mode {
-                                        "Code mode"
-                                    } else {
-                                        "Chat mode"
-                                    })
-                                    .size(11.0)
-                                    .color(pal().text_faint),
-                                );
-                                if total > 0 {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "· {total} tok · ${cost:.4}"
-                                        ))
-                                        .size(11.0)
-                                        .color(pal().text_faint),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!("· ctx {pct}%"))
-                                            .size(11.0)
-                                            .color(ctx_color),
-                                    );
-                                } else {
-                                    ui.label(
-                                        RichText::new(
-                                            "· Enter to send · Shift+Enter new line",
-                                        )
-                                        .size(11.0)
-                                        .color(pal().text_faint),
-                                    );
-                                }
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if self.busy {
-                                        stop_turn = ui.button("Stop").clicked();
-                                    } else {
-                                        let send = ui
-                                            .add_enabled(
-                                                !self.input.trim().is_empty()
-                                                    && self.startup_error.is_none(),
-                                                egui::Button::new(
-                                                    RichText::new("⬆")
-                                                        .size(16.0)
-                                                        .strong()
-                                                        .color(pal().accent_fg),
-                                                )
-                                                .fill(pal().accent)
-                                                .corner_radius(egui::CornerRadius::same(16))
-                                                .min_size([32.0, 32.0].into()),
-                                            )
-                                            .on_hover_text("Send message (Enter)");
-                                        if send.clicked() {
-                                            self.send_message();
-                                        }
-                                    }
-                                });
-                            });
+                column(ui, |ui| {
+                    self.composer(ui, 1);
+                    if self.coding_mode {
+                        ui.add_space(2.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new(
+                                    "Shell commands are not sandboxed. Review each one before allowing it.",
+                                )
+                                .size(11.5)
+                                .color(pal().text_faint),
+                            );
                         });
-                    });
-                    ui.add_space(7.0);
-                    ui.label(
-                        RichText::new(
-                            "Harxes can make mistakes. Review tool actions before approving.",
-                        )
-                        .size(10.0)
-                        .color(pal().text_faint),
-                    );
+                    }
                 });
             });
+    }
 
-        if stop_turn {
-            self.stop_turn();
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let command = |key| ctx.input(|i| i.modifiers.command && i.key_pressed(key));
+        let submit = std::mem::take(&mut self.pending_send) || command(egui::Key::Enter);
+        if self.settings_open {
+            return;
         }
-
-        let submit = std::mem::take(&mut self.pending_send)
-            || ctx.input(|input| input.modifiers.command && input.key_pressed(egui::Key::Enter));
         if submit && !self.busy && !self.input.trim().is_empty() {
             self.send_message();
         }
         // Esc cancels the running turn, matching the TUI.
-        if self.busy && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        if self.busy && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.stop_turn();
         }
-        // Cmd/Ctrl+K starts a fresh session.
-        if ctx.input(|input| input.modifiers.command && input.key_pressed(egui::Key::K)) {
+        if command(egui::Key::K) || command(egui::Key::N) {
             self.start_new_session();
         }
+        if command(egui::Key::B) {
+            self.sidebar_open = !self.sidebar_open;
+        }
+    }
+
+    fn render_welcome(&mut self, ui: &mut egui::Ui) {
+        ui.add_space((ui.available_height() * 0.27).max(24.0));
+        column(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new(if self.coding_mode {
+                        "What should we build?"
+                    } else {
+                        "How can I help?"
+                    })
+                    .font(theme::display(36.0))
+                    .color(pal().text),
+                );
+            });
+            ui.add_space(20.0);
+            self.composer(ui, 2);
+            ui.add_space(14.0);
+            let ideas: [(&str, &str); 3] = if self.coding_mode {
+                [
+                    ("Explain this project", "Explain how this project is structured and where to start reading."),
+                    ("Find a bug", "Look for a likely bug in this project and explain how to fix it."),
+                    ("Add tests", "Find an important function without tests and add tests for it."),
+                ]
+            } else {
+                [
+                    ("Explain a concept", "Explain, with an example: "),
+                    ("Improve my writing", "Make this clearer and shorter:\n\n"),
+                    ("Compare options", "Compare these options and recommend one: "),
+                ]
+            };
+            let width: f32 = ideas
+                .iter()
+                .map(|(label, _)| {
+                    ui.painter()
+                        .layout_no_wrap(label.to_string(), theme::medium(13.0), Color32::WHITE)
+                        .size()
+                        .x
+                        + 28.0
+                })
+                .sum::<f32>()
+                + 16.0;
+            ui.horizontal(|ui| {
+                // add_space is followed by one item gap.
+                ui.add_space(((ui.available_width() - width) / 2.0 - 4.0).max(0.0));
+                for (label, prompt) in ideas {
+                    if widgets::button(ui, label, Kind::Secondary, true).clicked() {
+                        self.input = prompt.to_string();
+                        self.focus_composer = true;
+                    }
+                }
+            });
+        });
     }
 
     fn render_messages(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(pal().panel_bg))
+            .frame(egui::Frame::new().fill(pal().bg))
             .show(ctx, |ui| {
+                if self.is_empty_chat() {
+                    self.render_welcome(ui);
+                    return;
+                }
                 egui::ScrollArea::vertical()
+                    .id_salt(&self.session_id)
                     .stick_to_bottom(true)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        // Center a fixed-width column by hand: vertical_centered
-                        // re-centers every child and lets wide ones overflow the
-                        // left edge, so compute the gutter instead.
-                        let full = ui.available_width();
-                        let col = (full - 48.0).clamp(200.0, 760.0);
-                        let gutter = ((full - col) / 2.0).max(24.0);
-                        ui.horizontal(|ui| {
-                            ui.add_space(gutter);
-                            ui.vertical(|ui| {
-                            ui.set_width(col);
-                            ui.set_max_width(col);
-                            ui.add_space(32.0);
-
-                            if self.transcript.iter().all(|message| {
-                                !matches!(message.role, Role::User | Role::Assistant)
-                            }) {
-                                ui.add_space(64.0);
-                                ui.label(
-                                    RichText::new("What can I help you with?")
-                                        .size(28.0)
-                                        .strong()
-                                        .color(pal().text),
-                                );
-                                ui.add_space(12.0);
-                                ui.label(
-                                    RichText::new(
-                                        "Ask a question, explore an idea, or work on your code.",
-                                    )
-                                    .size(15.0)
-                                    .color(pal().text_faint),
-                                );
-                                ui.add_space(28.0);
+                        ui.add_space(16.0);
+                        column(ui, |ui| {
+                            for (index, message) in self.transcript.iter().enumerate() {
+                                ui.push_id(index, |ui| self.message(ui, message));
                             }
-
-                            for message in &self.transcript {
-                                match message.role {
-                                    Role::User => {
-                                        // top_down(Max) right-aligns the bubble while
-                                        // keeping a vertical layout, so the label wraps
-                                        // (labels never wrap in right_to_left rows).
-                                        ui.with_layout(Layout::top_down(Align::Max), |ui| {
-                                            egui::Frame::new()
-                                                .fill(pal().bubble_user)
-                                                .corner_radius(egui::CornerRadius::same(18))
-                                                .inner_margin(egui::Margin::symmetric(16, 12))
-                                                .show(ui, |ui| {
-                                                    ui.set_max_width(560.0);
-                                                    ui.label(
-                                                        RichText::new(&message.content)
-                                                            .size(15.0)
-                                                            .color(pal().text),
-                                                    );
-                                                });
-                                        });
-                                        ui.add_space(22.0);
-                                    }
-                                    Role::Assistant => {
-                                        if !message.content.trim().is_empty() {
-                                            ui.with_layout(
-                                                Layout::top_down(Align::Min),
-                                                |ui| {
-                                                    md_ui(ui, &message.content);
-                                                },
-                                            );
-                                            ui.add_space(12.0);
-                                        }
-                                        for call in &message.tool_calls {
-                                            let preview: String =
-                                                call.arguments.chars().take(60).collect();
-                                            egui::CollapsingHeader::new(
-                                                RichText::new(format!(
-                                                    "⚙  {}  {}",
-                                                    call.name,
-                                                    preview.replace('\n', " ")
-                                                ))
-                                                .size(12.0)
-                                                .color(pal().text_dim),
-                                            )
-                                            .id_salt(&call.id)
-                                            .show(
-                                                ui,
-                                                |ui| {
-                                                    ui.label(
-                                                        RichText::new(&call.arguments)
-                                                            .monospace()
-                                                            .size(12.0),
-                                                    );
-                                                },
-                                            );
-                                            ui.add_space(8.0);
-                                        }
-                                        ui.add_space(12.0);
-                                    }
-                                    Role::Tool => {
-                                        egui::CollapsingHeader::new("Tool output")
-                                            .id_salt(message.tool_call_id.as_deref().unwrap_or(""))
-                                            .show(ui, |ui| {
-                                                ui.label(
-                                                    RichText::new(&message.content)
-                                                        .monospace()
-                                                        .size(12.0),
-                                                );
-                                            });
-                                        ui.add_space(8.0);
-                                    }
-                                    Role::System => {}
-                                }
-                            }
-
                             if !self.streaming_text.is_empty() {
-                                ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                                    md_ui(ui, &self.streaming_text);
-                                });
-                                ui.add_space(12.0);
+                                markdown::render(ui, &self.streaming_text);
                             }
-
-                            if self.busy {
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.label(
-                                        RichText::new(if self.streaming_text.is_empty() {
-                                            "Harxes is thinking..."
-                                        } else {
-                                            "Harxes is responding..."
-                                        })
-                                        .color(pal().text_faint),
-                                    );
-                                });
-                                if let Some(tools) = &self.active_tools {
-                                    match tools.lock() {
-                                        Ok(active) => {
-                                            for tool in active.iter() {
-                                                ui.label(
-                                                    RichText::new(format!("Working: {tool}"))
-                                                        .size(12.0)
-                                                        .color(pal().text_faint),
-                                                );
-                                            }
-                                        }
-                                        Err(_) => {
-                                            ui.label("Could not read the active tool status.");
-                                        }
-                                    }
-                                }
-                            }
-
-                            if let Some(description) = self
-                                .approval_gate
-                                .as_ref()
-                                .and_then(|gate| gate.has_pending())
-                            {
-                                ui.add_space(12.0);
-                                egui::Frame::new()
-                                    .fill(pal().warn_bg)
-                                    .stroke(Stroke::new(1.0, pal().warn_border))
-                                    .corner_radius(egui::CornerRadius::same(12))
-                                    .inner_margin(egui::Margin::same(14))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new("Approval required")
-                                                .strong()
-                                                .color(pal().warn_text),
-                                        );
-                                        ui.add_space(4.0);
-                                        egui::ScrollArea::vertical()
-                                            .id_salt("approval-preview")
-                                            .max_height(280.0)
-                                            .show(ui, |ui| {
-                                                diff_preview_ui(ui, &description);
-                                            });
-                                        ui.add_space(8.0);
-                                        ui.horizontal(|ui| {
-                                            if ui.button("Deny").clicked() {
-                                                if let Some(gate) = &self.approval_gate {
-                                                    gate.resolve(false);
-                                                }
-                                            }
-                                            if ui
-                                                .add(
-                                                    egui::Button::new("Allow once")
-                                                        .fill(pal().btn)
-                                                        .min_size([90.0, 28.0].into()),
-                                                )
-                                                .clicked()
-                                            {
-                                                if let Some(gate) = &self.approval_gate {
-                                                    gate.resolve(true);
-                                                }
-                                            }
-                                            if ui.button("Allow this session").clicked() {
-                                                if let Some(gate) = &self.approval_gate {
-                                                    gate.allow_session();
-                                                    gate.resolve(true);
-                                                }
-                                            }
-                                            let word = self
-                                                .approval_gate
-                                                .as_ref()
-                                                .and_then(|gate| gate.pending_command_word());
-                                            if let Some(word) = word {
-                                                if ui
-                                                    .button(format!("Always allow `{word}`"))
-                                                    .clicked()
-                                                {
-                                                    if let Some(decider) = &self.decider {
-                                                        decider
-                                                            .allowed_commands
-                                                            .lock()
-                                                            .unwrap()
-                                                            .insert(word.clone());
-                                                    }
-                                                    let mut config = self.config_store.load();
-                                                    if !config.allowed_commands.contains(&word) {
-                                                        config.allowed_commands.push(word);
-                                                        let _ = self.config_store.save(&config);
-                                                    }
-                                                    if let Some(gate) = &self.approval_gate {
-                                                        gate.resolve(true);
-                                                    }
-                                                }
-                                            }
-                                        });
-                                    });
-                            }
-                            });
+                            self.activity(ui);
+                            self.approval_card(ui);
                         });
+                        ui.add_space(24.0);
                     });
             });
     }
-}
 
-
-/// Render assistant markdown into egui widgets: headings, bullets, fenced
-/// code (framed, monospace), tables (monospace grid), inline bold/code.
-fn md_ui(ui: &mut egui::Ui, text: &str) {
-    let ink = pal().text;
-    let mut lines = text.lines().peekable();
-    while let Some(line) = lines.next() {
-        if let Some(rest) = line.trim_start().strip_prefix("```") {
-            let lang = rest.trim().to_string();
-            let mut code = String::new();
-            for l in lines.by_ref() {
-                if l.trim_start().starts_with("```") {
-                    break;
-                }
-                code.push_str(l);
-                code.push('\n');
-            }
-            egui::Frame::new()
-                .fill(Color32::from_rgb(40, 40, 46))
-                .corner_radius(egui::CornerRadius::same(8))
-                .inner_margin(egui::Margin::same(10))
-                .show(ui, |ui| {
-                    if !lang.is_empty() {
-                        ui.label(
-                            RichText::new(&lang)
-                                .size(11.0)
-                                .color(Color32::from_rgb(150, 150, 160)),
+    fn message(&self, ui: &mut egui::Ui, message: &Message) {
+        match message.role {
+            Role::User => user_bubble(ui, &message.content),
+            Role::Assistant => {
+                if !message.content.trim().is_empty() {
+                    let body = ui.vertical(|ui| {
+                        ui.set_width(ui.available_width());
+                        markdown::render(ui, &message.content);
+                        // Reserve the row so hovering never shifts the layout.
+                        let row = ui.available_rect_before_wrap();
+                        let height = if message.tool_calls.is_empty() {
+                            28.0
+                        } else {
+                            2.0
+                        };
+                        let row = row.with_max_y(row.top() + height);
+                        ui.advance_cursor_after_rect(row);
+                        row
+                    });
+                    if message.tool_calls.is_empty() && ui.rect_contains_pointer(body.response.rect) {
+                        let mut actions = ui.new_child(
+                            egui::UiBuilder::new()
+                                .id_salt("actions")
+                                .max_rect(body.inner.translate(egui::vec2(-6.0, 0.0)))
+                                .layout(Layout::left_to_right(Align::Center)),
                         );
-                    }
-                    ui.label(
-                        RichText::new(code.trim_end_matches('\n'))
-                            .monospace()
-                            .size(13.0)
-                            .color(Color32::from_rgb(222, 222, 230)),
-                    );
-                });
-            ui.add_space(6.0);
-            continue;
-        }
-        if line.trim_start().starts_with('|') {
-            let mut rows = vec![line.to_string()];
-            while lines.peek().is_some_and(|l| l.trim_start().starts_with('|')) {
-                rows.push(lines.next().unwrap().to_string());
-            }
-            let joined = rows.join("\n");
-            ui.label(RichText::new(joined).monospace().size(13.0).color(ink));
-            ui.add_space(4.0);
-            continue;
-        }
-        let trimmed = line.trim_start();
-        if let Some(h) = trimmed.strip_prefix("### ") {
-            ui.label(RichText::new(h).size(15.0).strong().color(ink));
-            ui.add_space(2.0);
-            continue;
-        }
-        if let Some(h) = trimmed.strip_prefix("## ") {
-            ui.add_space(4.0);
-            ui.label(RichText::new(h).size(17.0).strong().color(ink));
-            ui.add_space(2.0);
-            continue;
-        }
-        if let Some(h) = trimmed.strip_prefix("# ") {
-            ui.add_space(6.0);
-            ui.label(RichText::new(h).size(20.0).strong().color(ink));
-            ui.add_space(2.0);
-            continue;
-        }
-        let (prefix, body) = if let Some(item) = trimmed
-            .strip_prefix("- ")
-            .or_else(|| trimmed.strip_prefix("* "))
-        {
-            ("•  ", item)
-        } else if let Some(q) = trimmed.strip_prefix("> ") {
-            ("▎ ", q)
-        } else {
-            ("", trimmed)
-        };
-        if body.is_empty() && prefix.is_empty() {
-            ui.add_space(6.0);
-            continue;
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            if !prefix.is_empty() {
-                ui.label(
-                    RichText::new(prefix)
-                        .size(14.0)
-                        .color(pal().text_faint),
-                );
-            }
-            for seg in md::inline_segments(body) {
-                match seg {
-                    md::Seg::Plain(t) => {
-                        ui.label(RichText::new(t).size(14.0).color(ink));
-                    }
-                    md::Seg::Bold(t) => {
-                        ui.label(RichText::new(t).size(14.0).strong().color(ink));
-                    }
-                    md::Seg::Italic(t) => {
-                        ui.label(RichText::new(t).size(14.0).italics().color(ink));
-                    }
-                    md::Seg::Code(t) => {
-                        ui.label(
-                            RichText::new(t)
-                                .monospace()
-                                .size(13.0)
-                                .background_color(pal().inline_code_bg)
-                                .color(pal().code_err),
-                        );
+                        widgets::copy_button(&mut actions, &message.content, "Copy reply");
                     }
                 }
+                for call in &message.tool_calls {
+                    let output = self
+                        .transcript
+                        .iter()
+                        .find(|m| {
+                            m.role == Role::Tool
+                                && m.tool_call_id.as_deref() == Some(call.id.as_str())
+                        })
+                        .map(|m| m.content.as_str());
+                    tool_card(ui, &call.id, &call.name, &call.arguments, output);
+                }
             }
+            // Tool output is shown inside the card of the call that made it.
+            Role::Tool | Role::System => {}
+        }
+    }
+
+    /// What the running turn is doing right now.
+    fn activity(&self, ui: &mut egui::Ui) {
+        let waiting = self
+            .approval_gate
+            .as_ref()
+            .is_some_and(|gate| gate.has_pending().is_some());
+        if !self.busy || waiting {
+            return;
+        }
+        let running = self
+            .active_tools
+            .as_ref()
+            .and_then(|tools| tools.lock().ok().map(|active| active.join(", ")))
+            .filter(|names| !names.is_empty());
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            widgets::thinking_dots(ui);
+            let doing = match running {
+                Some(names) => format!("Running {names}"),
+                None if self.streaming_text.is_empty() => "Thinking".into(),
+                None => "Working".into(),
+            };
+            let seconds = self.turn_started.elapsed().as_secs();
+            ui.label(
+                RichText::new(format!("{doing} · {seconds}s"))
+                    .size(13.0)
+                    .color(pal().text_faint),
+            );
         });
+    }
+
+    fn approval_card(&self, ui: &mut egui::Ui) {
+        let Some(gate) = &self.approval_gate else {
+            return;
+        };
+        let Some(description) = gate.has_pending() else {
+            return;
+        };
+        let (title, body) = describe_approval(&description);
+        let p = pal();
+        ui.add_space(10.0);
+        egui::Frame::new()
+            .fill(p.surface)
+            .stroke(Stroke::new(1.0, p.border_strong))
+            .corner_radius(CornerRadius::same(14))
+            .shadow(theme::shadow())
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let (dot, _) =
+                        ui.allocate_exact_size(egui::vec2(10.0, 20.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 4.0, p.warn);
+                    ui.label(RichText::new(title).font(semibold(15.0)));
+                });
+                ui.add_space(4.0);
+                egui::Frame::new()
+                    .fill(p.code_bg)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(4, 8))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("approval-preview")
+                            .max_height(320.0)
+                            // Rows inside `column` report no spare height, so
+                            // without a floor the preview collapses to 64px.
+                            .min_scrolled_height(320.0)
+                            .show(ui, |ui| markdown::diff(ui, &body));
+                    });
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if widgets::button(ui, "Allow once", Kind::Primary, true).clicked() {
+                        gate.resolve(true);
+                    }
+                    if widgets::button(ui, "Allow for this session", Kind::Secondary, true)
+                        .clicked()
+                    {
+                        gate.allow_session();
+                        gate.resolve(true);
+                    }
+                    if let Some(word) = gate.pending_command_word() {
+                        let label = format!("Always allow {word}");
+                        if widgets::button(ui, &label, Kind::Secondary, true).clicked() {
+                            if let Some(decider) = &self.decider {
+                                decider
+                                    .allowed_commands
+                                    .lock()
+                                    .unwrap()
+                                    .insert(word.clone());
+                            }
+                            let mut config = self.config_store.load();
+                            if !config.allowed_commands.contains(&word) {
+                                config.allowed_commands.push(word);
+                                let _ = self.config_store.save(&config);
+                            }
+                            gate.resolve(true);
+                        }
+                    }
+                    if widgets::button(ui, "Deny", Kind::Ghost, true).clicked() {
+                        gate.resolve(false);
+                    }
+                });
+            });
+    }
+
+    /// Startup errors and notices, floating under the header.
+    fn render_notice(&mut self, ctx: &egui::Context) {
+        let startup = self.startup_error.is_some();
+        let Some(text) = self.startup_error.clone().or_else(|| self.status.clone()) else {
+            return;
+        };
+        let p = pal();
+        let mut open_settings = false;
+        let mut dismiss = false;
+        egui::Area::new(egui::Id::new("notice"))
+            .anchor(egui::Align2::CENTER_TOP, [0.0, HEADER_HEIGHT + 6.0])
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0, p.border_strong))
+                    .corner_radius(CornerRadius::same(12))
+                    .shadow(theme::shadow())
+                    .inner_margin(Margin::symmetric(14, 8))
+                    .show(ui, |ui| {
+                        ui.set_max_width(560.0);
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.set_max_width(400.0);
+                                ui.label(RichText::new(text).size(13.5).color(p.text));
+                            });
+                            if startup {
+                                open_settings =
+                                    widgets::button(ui, "Open settings", Kind::Secondary, true)
+                                        .clicked();
+                            } else {
+                                dismiss = icon_button(ui, Icon::Close, 26.0, "Dismiss").clicked();
+                            }
+                        });
+                    });
+            });
+        if open_settings {
+            self.open_settings();
+        }
+        if dismiss {
+            self.status = None;
+        }
     }
 }
 
-/// Permission preview with unified-diff coloring.
-fn diff_preview_ui(ui: &mut egui::Ui, description: &str) {
-    for line in description.lines() {
-        let color = if line.starts_with('+') && !line.starts_with("+++") {
-            pal().diff_add
-        } else if line.starts_with('-') && !line.starts_with("---") {
-            pal().diff_del
-        } else if line.starts_with("@@") {
-            pal().diff_hunk
+const HEADER_HEIGHT: f32 = 52.0;
+const COLUMN_WIDTH: f32 = 740.0;
+
+/// Lay `content` out in a centred, left-aligned column.
+fn column<R>(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let full = ui.available_width();
+    let width = (full - 48.0).clamp(200.0, COLUMN_WIDTH);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(((full - width) / 2.0).floor());
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.set_width(width);
+            content(ui)
+        })
+        .inner
+    })
+    .inner
+}
+
+/// The native title bar is hidden, so empty chrome moves the window.
+fn window_drag_area(ui: &egui::Ui, rect: egui::Rect, id: &str) {
+    let response = ui.interact(rect, egui::Id::new(id), egui::Sense::click_and_drag());
+    if response.drag_started() {
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
+    if response.double_clicked() {
+        let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+        ui.ctx()
+            .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+    }
+}
+
+fn user_bubble(ui: &mut egui::Ui, text: &str) {
+    let p = pal();
+    let full = ui.available_width();
+    let mut job = egui::text::LayoutJob::simple(
+        text.to_owned(),
+        theme::regular(15.0),
+        p.text,
+        (full * 0.8).min(560.0) - 32.0,
+    );
+    job.sections[0].format.line_height = Some(22.0);
+    let galley = ui.painter().layout_job(job);
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space((full - galley.size().x - 32.0).max(0.0));
+        egui::Frame::new()
+            .fill(p.bubble)
+            .corner_radius(CornerRadius::same(16))
+            .inner_margin(Margin::symmetric(16, 10))
+            .show(ui, |ui| ui.label(galley));
+    });
+    ui.add_space(14.0);
+}
+
+/// Heading and body for an approval request. Anything unrecognised is shown
+/// verbatim, so no part of what is being approved can go missing.
+fn describe_approval(description: &str) -> (String, String) {
+    if let Some(command) = description
+        .strip_prefix("run bash \"")
+        .and_then(|rest| rest.strip_suffix('"'))
+    {
+        return ("Run this command?".into(), command.into());
+    }
+    if let Some((first, body)) = description.split_once('\n') {
+        for (prefix, verb) in [
+            ("Review proposed edit of ", "Edit"),
+            ("Review proposed write of ", "Write"),
+            ("Review proposed change to ", "Change"),
+        ] {
+            if let Some(path) = first.strip_prefix(prefix) {
+                let path = path.trim_end_matches(':');
+                // The heading already names the file.
+                let header = format!("--- a/{path}\n+++ b/{path}\n");
+                let body = body.strip_prefix(header.as_str()).unwrap_or(body);
+                return (format!("{verb} {path}?"), body.into());
+            }
+        }
+    }
+    ("Allow this action?".into(), description.into())
+}
+
+/// Icon, past-tense action and short subject for a tool call.
+fn describe_tool(name: &str, arguments: &str) -> (Icon, String, String) {
+    let args: serde_json::Value = serde_json::from_str(arguments).unwrap_or_default();
+    let arg = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|key| args.get(key).and_then(|value| value.as_str()))
+            .unwrap_or_default()
+            .replace('\n', " ")
+    };
+    match name {
+        "Bash" => (Icon::Terminal, "Ran".into(), arg(&["command"])),
+        "Read" => (Icon::File, "Read".into(), arg(&["path"])),
+        "Write" => (Icon::Pencil, "Wrote".into(), arg(&["path"])),
+        "Edit" => (Icon::Pencil, "Edited".into(), arg(&["path"])),
+        "Search" => (Icon::Search, "Searched".into(), arg(&["query"])),
+        _ => (
+            Icon::Terminal,
+            name.to_string(),
+            arg(&["description", "path", "query", "command", "url"]),
+        ),
+    }
+}
+
+fn tool_card(ui: &mut egui::Ui, id: &str, name: &str, arguments: &str, output: Option<&str>) {
+    let p = pal();
+    let state = egui::Id::new(("tool-card", id));
+    let mut open = ui.data(|d| d.get_temp::<bool>(state)).unwrap_or(false);
+    let (icon, action, subject) = describe_tool(name, arguments);
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{action} {subject}"))
+    });
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.clicked() {
+        open = !open;
+        ui.data_mut(|d| d.insert_temp(state, open));
+    }
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(10),
+        if response.hovered() {
+            p.hover
         } else {
-            pal().diff_text
-        };
-        ui.label(RichText::new(line).monospace().size(12.0).color(color));
+            Color32::TRANSPARENT
+        },
+        Stroke::new(1.0, p.border),
+        egui::StrokeKind::Inside,
+    );
+    let y = rect.center().y;
+    widgets::paint_icon(
+        ui.painter(),
+        icon,
+        egui::pos2(rect.left() + 18.0, y),
+        14.0,
+        p.text_dim,
+    );
+    let action = widgets::elided(ui, &action, theme::medium(13.0), p.text, 200.0);
+    let subject_x = rect.left() + 32.0 + action.size().x + 8.0;
+    let subject = widgets::elided(
+        ui,
+        &subject,
+        theme::mono(12.5),
+        p.text_dim,
+        rect.right() - 34.0 - subject_x,
+    );
+    ui.painter().galley(
+        egui::pos2(rect.left() + 32.0, y - action.size().y / 2.0),
+        action,
+        p.text,
+    );
+    ui.painter().galley(
+        egui::pos2(subject_x, y - subject.size().y / 2.0),
+        subject,
+        p.text_dim,
+    );
+    widgets::paint_icon(
+        ui.painter(),
+        if open {
+            Icon::ChevronDown
+        } else {
+            Icon::ChevronRight
+        },
+        egui::pos2(rect.right() - 18.0, y),
+        14.0,
+        p.text_faint,
+    );
+    if open {
+        let pretty = serde_json::from_str::<serde_json::Value>(arguments)
+            .and_then(|value| serde_json::to_string_pretty(&value))
+            .unwrap_or_else(|_| arguments.to_string());
+        markdown::code_block(ui, "json", &pretty);
+        if let Some(output) = output.filter(|output| !output.is_empty()) {
+            markdown::code_block(ui, "output", output);
+        }
+    }
+    ui.add_space(2.0);
+}
+
+fn field_label(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(10.0);
+    ui.label(
+        RichText::new(text)
+            .font(theme::medium(13.0))
+            .color(pal().text),
+    );
+}
+
+fn field(ui: &mut egui::Ui, label: &str, value: &mut String, placeholder: &str, secret: bool) {
+    field_label(ui, label);
+    ui.add(
+        egui::TextEdit::singleline(value)
+            .password(secret)
+            .desired_width(f32::INFINITY)
+            .margin(Margin::symmetric(12, 9))
+            .hint_text(RichText::new(placeholder).color(pal().text_faint)),
+    );
+}
+
+fn hint(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).size(12.5).color(pal().text_faint));
+}
+
+fn status_dot(ui: &mut egui::Ui, ok: bool) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 20.0), egui::Sense::hover());
+    let color = if ok { pal().ok } else { pal().text_faint };
+    ui.painter().circle_filled(rect.center(), 4.0, color);
+}
+
+fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Sidebar heading for a session, from the nanosecond timestamp in its id.
+fn age_group(id: &str, now: u64) -> &'static str {
+    const DAY: u64 = 86_400;
+    let created = id
+        .strip_prefix("sess-")
+        .and_then(|stamp| stamp.parse::<u128>().ok())
+        .map(|nanos| (nanos / 1_000_000_000) as u64);
+    match created.map(|created| now.saturating_sub(created)) {
+        Some(age) if age < DAY => "Last 24 hours",
+        Some(age) if age < 7 * DAY => "Last 7 days",
+        Some(age) if age < 30 * DAY => "Last 30 days",
+        _ => "Older",
     }
 }
 
@@ -2045,77 +2101,16 @@ impl eframe::App for DesktopApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_copilot_login();
         self.poll_turn();
-        DARK_MODE.store(self.dark, std::sync::atomic::Ordering::Relaxed);
-        let mut visuals = if self.dark {
-            egui::Visuals::dark()
-        } else {
-            egui::Visuals::light()
-        };
-        visuals.selection.bg_fill = pal().accent.gamma_multiply(0.35);
-        for w in [
-            &mut visuals.widgets.inactive,
-            &mut visuals.widgets.hovered,
-            &mut visuals.widgets.active,
-            &mut visuals.widgets.open,
-        ] {
-            w.corner_radius = egui::CornerRadius::same(8);
-        }
-        ctx.set_visuals(visuals);
-        ctx.style_mut(|style| {
-            use egui::{FontFamily, FontId, TextStyle};
-            style
-                .text_styles
-                .insert(TextStyle::Body, FontId::new(15.0, FontFamily::Proportional));
-            style
-                .text_styles
-                .insert(TextStyle::Button, FontId::new(14.0, FontFamily::Proportional));
-            style
-                .text_styles
-                .insert(TextStyle::Monospace, FontId::new(13.0, FontFamily::Monospace));
-            style.spacing.item_spacing.y = 6.0;
-        });
+        theme::set_dark(self.dark);
+        theme::apply(ctx);
 
         self.render_sidebar(ctx);
         self.render_header(ctx);
         self.render_composer(ctx);
         self.render_messages(ctx);
         self.render_settings(ctx);
-
-        if let Some(error) = &self.startup_error {
-            let mut open_settings = false;
-            egui::Area::new(egui::Id::new("startup-error"))
-                .anchor(egui::Align2::CENTER_TOP, [0.0, 66.0])
-                .show(ctx, |ui| {
-                    egui::Frame::new()
-                        .fill(pal().err_bg)
-                        .stroke(Stroke::new(1.0, pal().err_border))
-                        .corner_radius(egui::CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(error);
-                                if ui.button("Open settings").clicked() {
-                                    open_settings = true;
-                                }
-                            });
-                        });
-                });
-            if open_settings {
-                self.open_settings();
-            }
-        } else if let Some(status) = &self.status {
-            egui::Area::new(egui::Id::new("status"))
-                .anchor(egui::Align2::CENTER_TOP, [0.0, 66.0])
-                .show(ctx, |ui| {
-                    egui::Frame::new()
-                        .fill(pal().bubble)
-                        .corner_radius(egui::CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            ui.label(status);
-                        });
-                });
-        }
+        self.render_notice(ctx);
+        self.handle_shortcuts(ctx);
         ctx.request_repaint_after(Duration::from_millis(100));
     }
 }
@@ -2171,38 +2166,14 @@ fn with_final_response(mut transcript: Vec<Message>, final_text: String) -> Vec<
     transcript
 }
 
-/// Embed Inter (OFL) for a crisper UI; egui's default stays as fallback for
-/// glyphs Inter lacks (emoji, box drawing).
-fn install_fonts(ctx: &egui::Context) {
-    use egui::{FontData, FontDefinitions, FontFamily};
-    let mut fonts = FontDefinitions::default();
-    fonts.font_data.insert(
-        "inter".into(),
-        FontData::from_static(include_bytes!("../../assets/Inter-Regular.ttf")).into(),
-    );
-    fonts.font_data.insert(
-        "inter-semibold".into(),
-        FontData::from_static(include_bytes!("../../assets/Inter-SemiBold.ttf")).into(),
-    );
-    fonts
-        .families
-        .entry(FontFamily::Proportional)
-        .or_default()
-        .insert(0, "inter".into());
-    fonts
-        .families
-        .insert(FontFamily::Name("semibold".into()), vec![
-            "inter-semibold".into(),
-            "inter".into(),
-        ]);
-    ctx.set_fonts(fonts);
-}
-
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1120.0, 760.0])
-            .with_min_inner_size([720.0, 560.0]),
+            .with_min_inner_size([720.0, 560.0])
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false),
         ..Default::default()
     };
 
@@ -2210,7 +2181,7 @@ fn main() -> eframe::Result<()> {
         "Harxes",
         options,
         Box::new(|creation_context| {
-            install_fonts(&creation_context.egui_ctx);
+            theme::install_fonts(&creation_context.egui_ctx);
             Ok(Box::new(DesktopApp::new()))
         }),
     )
@@ -2219,9 +2190,33 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        title_from_message, valid_endpoint, valid_env_name, valid_provider_id, with_final_response,
+        age_group, describe_approval, title_from_message, valid_endpoint, valid_env_name, valid_provider_id, with_final_response,
     };
     use harxes_core_domain::domain::value_objects::{Message, Role};
+
+    #[test]
+    fn approval_shows_every_changed_line() {
+        let diff = "Review proposed edit of a.rs:\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n--- x\n+y";
+        assert_eq!(
+            describe_approval(diff),
+            ("Edit a.rs?".into(), "@@ -1 +1 @@\n--- x\n+y".into())
+        );
+        assert_eq!(
+            describe_approval("run bash \"echo \"hi\"\"").1,
+            "echo \"hi\""
+        );
+        assert_eq!(describe_approval("mcp thing\nz").1, "mcp thing\nz");
+    }
+
+    #[test]
+    fn sessions_group_by_age() {
+        let now = 100 * 86_400;
+        let id = |days_ago: u64| format!("sess-{}000000000", now - days_ago * 86_400);
+        assert_eq!(age_group(&id(0), now), "Last 24 hours");
+        assert_eq!(age_group(&id(3), now), "Last 7 days");
+        assert_eq!(age_group(&id(90), now), "Older");
+        assert_eq!(age_group("custom", now), "Older");
+    }
 
     #[test]
     fn title_uses_the_first_36_characters() {
