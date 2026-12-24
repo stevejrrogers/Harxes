@@ -45,6 +45,37 @@ pub struct LoopOutcome {
 }
 
 /// Application service driving the tool-calling agent loop.
+/// Whether an LLM error is worth retrying.
+fn is_transient(e: &LlmError) -> bool {
+    match e {
+        LlmError::Timeout | LlmError::RateLimited { .. } => true,
+        LlmError::Auth { .. } => false,
+        LlmError::Request(msg) => {
+            let m = msg.to_ascii_lowercase();
+            m.contains("429")
+                || m.contains("500")
+                || m.contains("502")
+                || m.contains("503")
+                || m.contains("529")
+                || m.contains("timed out")
+                || m.contains("timeout")
+                || m.contains("overloaded")
+                || m.contains("connection")
+        }
+    }
+}
+
+/// Backoff: honor Retry-After when given, else 2s/4s.
+fn retry_delay_secs(e: &LlmError, attempt: u32) -> u64 {
+    if let LlmError::RateLimited {
+        retry_after: Some(s),
+    } = e
+    {
+        return (*s).clamp(1, 30);
+    }
+    2u64 << (attempt - 1).min(4)
+}
+
 pub struct AgentLoop {
     llm: Arc<dyn LlmPort>,
     shell: Arc<dyn harxes_core_domain::ports::ShellPort>,
@@ -534,23 +565,45 @@ impl AgentLoop {
                     limits.context_window_tokens,
                 );
             }
-            let resp = match &on_delta {
-                Some(on_delta) => {
-                    self.llm
-                        .generate_stream(
-                            provider_id,
-                            model_id,
-                            &transcript,
-                            &tools,
-                            None,
-                            on_delta.clone(),
-                        )
-                        .await?
-                }
-                None => {
-                    self.llm
-                        .generate(provider_id, model_id, &transcript, &tools, None)
-                        .await?
+            // Transient provider failures (timeout / rate limit / 5xx) are
+            // retried with backoff before giving up.
+            let mut attempt = 0u32;
+            let resp = loop {
+                let result = match &on_delta {
+                    Some(on_delta) => {
+                        self.llm
+                            .generate_stream(
+                                provider_id,
+                                model_id,
+                                &transcript,
+                                &tools,
+                                None,
+                                on_delta.clone(),
+                            )
+                            .await
+                    }
+                    None => {
+                        self.llm
+                            .generate(provider_id, model_id, &transcript, &tools, None)
+                            .await
+                    }
+                };
+                match result {
+                    Ok(resp) => break resp,
+                    Err(e) if attempt < 2 && is_transient(&e) => {
+                        attempt += 1;
+                        let wait = retry_delay_secs(&e, attempt);
+                        if let Some(obs) = &self.observer {
+                            obs.on_tool_start(
+                                "retry",
+                                &format!("provider error ({e}); retry {attempt}/2 in {wait}s"),
+                            );
+                        }
+                        // app layer is runtime-agnostic (no tokio): a blocking
+                        // sleep here only parks the agent's worker thread.
+                        std::thread::sleep(std::time::Duration::from_secs(wait));
+                    }
+                    Err(e) => return Err(e),
                 }
             };
             if !self.tools_enabled && !resp.tool_calls.is_empty() {
@@ -843,6 +896,53 @@ mod tests {
             .unwrap();
         assert_eq!(out.iterations, 2);
         assert_eq!(out.final_text, "all done");
+    }
+
+    #[tokio::test]
+    async fn transient_errors_are_retried_then_succeed() {
+        struct FlakyLlm(Mutex<u32>);
+        #[async_trait::async_trait]
+        impl LlmPort for FlakyLlm {
+            async fn generate(
+                &self,
+                _p: &ProviderId,
+                _m: &str,
+                _messages: &[Message],
+                _tools: &[ToolSpec],
+                _t: Option<f64>,
+            ) -> Result<AgentResponse, LlmError> {
+                let mut n = self.0.lock().unwrap();
+                *n += 1;
+                if *n == 1 {
+                    return Err(LlmError::RateLimited {
+                        retry_after: Some(0),
+                    });
+                }
+                Ok(AgentResponse::text("recovered", Default::default()))
+            }
+        }
+        let a = AgentLoop::new(
+            Arc::new(FlakyLlm(Mutex::new(0))),
+            Arc::new(FakeShell),
+            Arc::new(FakeFs),
+        );
+        let pid = ProviderId::new("x").unwrap();
+        use crate::ports::AgentPort;
+        let res = AgentPort::continue_chat(&a, &pid, "m", &[], "go", &LoopLimits::default())
+            .await
+            .unwrap();
+        assert_eq!(res.outcome.final_text, "recovered");
+    }
+
+    #[test]
+    fn transient_classification() {
+        assert!(is_transient(&LlmError::Timeout));
+        assert!(is_transient(&LlmError::RateLimited { retry_after: None }));
+        assert!(is_transient(&LlmError::Request("HTTP 503 upstream".into())));
+        assert!(!is_transient(&LlmError::Request("HTTP 400 bad request".into())));
+        assert!(!is_transient(&LlmError::Auth {
+            provider: ProviderId::new("x").unwrap()
+        }));
     }
 
     #[tokio::test]
