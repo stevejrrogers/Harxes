@@ -50,8 +50,96 @@ struct SettingsDraft {
     custom: bool,
 }
 
+
+/// Light/dark palette. The flag is set once per frame from the app state so
+/// free rendering helpers (md_ui, diff preview) follow the theme too.
+static DARK_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct Pal {
+    sidebar_bg: Color32,
+    panel_bg: Color32,
+    bubble: Color32,
+    bubble_user: Color32,
+    inline_code_bg: Color32,
+    border: Color32,
+    warn_bg: Color32,
+    warn_border: Color32,
+    warn_text: Color32,
+    err_bg: Color32,
+    err_border: Color32,
+    text: Color32,
+    text_dim: Color32,
+    text_faint: Color32,
+    btn: Color32,
+    ok: Color32,
+    err: Color32,
+    warn_fg: Color32,
+    code_err: Color32,
+    diff_add: Color32,
+    diff_del: Color32,
+    diff_hunk: Color32,
+    diff_text: Color32,
+}
+
+fn pal() -> Pal {
+    if DARK_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+        Pal {
+            sidebar_bg: Color32::from_rgb(22, 22, 24),
+            panel_bg: Color32::from_rgb(28, 28, 30),
+            bubble: Color32::from_rgb(38, 38, 42),
+            bubble_user: Color32::from_rgb(50, 50, 56),
+            inline_code_bg: Color32::from_rgb(48, 48, 54),
+            border: Color32::from_rgb(62, 62, 66),
+            warn_bg: Color32::from_rgb(56, 46, 24),
+            warn_border: Color32::from_rgb(130, 104, 52),
+            warn_text: Color32::from_rgb(235, 205, 140),
+            err_bg: Color32::from_rgb(58, 34, 32),
+            err_border: Color32::from_rgb(140, 80, 74),
+            text: Color32::from_rgb(226, 224, 219),
+            text_dim: Color32::from_rgb(176, 173, 166),
+            text_faint: Color32::from_rgb(140, 138, 132),
+            btn: Color32::from_rgb(70, 70, 76),
+            ok: Color32::from_rgb(125, 190, 135),
+            err: Color32::from_rgb(235, 110, 100),
+            warn_fg: Color32::from_rgb(230, 185, 80),
+            code_err: Color32::from_rgb(235, 120, 110),
+            diff_add: Color32::from_rgb(110, 200, 130),
+            diff_del: Color32::from_rgb(235, 110, 100),
+            diff_hunk: Color32::from_rgb(110, 175, 220),
+            diff_text: Color32::from_rgb(205, 202, 196),
+        }
+    } else {
+        Pal {
+            sidebar_bg: Color32::from_rgb(244, 242, 236),
+            panel_bg: Color32::from_rgb(250, 249, 246),
+            bubble: Color32::from_rgb(239, 237, 230),
+            bubble_user: Color32::from_rgb(231, 228, 220),
+            inline_code_bg: Color32::from_rgb(235, 232, 224),
+            border: Color32::from_rgb(220, 217, 209),
+            warn_bg: Color32::from_rgb(255, 247, 230),
+            warn_border: Color32::from_rgb(229, 187, 111),
+            warn_text: Color32::from_rgb(96, 66, 22),
+            err_bg: Color32::from_rgb(255, 242, 238),
+            err_border: Color32::from_rgb(220, 160, 150),
+            text: Color32::from_rgb(48, 47, 43),
+            text_dim: Color32::from_rgb(100, 96, 88),
+            text_faint: Color32::from_rgb(138, 134, 125),
+            btn: Color32::from_rgb(61, 59, 53),
+            ok: Color32::from_rgb(72, 112, 78),
+            err: Color32::from_rgb(170, 55, 48),
+            warn_fg: Color32::from_rgb(190, 140, 40),
+            code_err: Color32::from_rgb(140, 60, 60),
+            diff_add: Color32::from_rgb(34, 120, 54),
+            diff_del: Color32::from_rgb(170, 48, 48),
+            diff_hunk: Color32::from_rgb(40, 110, 150),
+            diff_text: Color32::from_rgb(70, 66, 58),
+        }
+    }
+}
+
 struct DesktopApp {
     agent: Option<Arc<dyn AgentPort>>,
+    dark: bool,
     runtime: Option<tokio::runtime::Runtime>,
     provider_id: String,
     model: String,
@@ -106,6 +194,7 @@ impl DesktopApp {
             runtime: None,
             provider_id: String::new(),
             model: String::new(),
+            dark: false,
             limits: harxes_app::usecases::agent_loop::LoopLimits::default(),
             config_store,
             config: HarxesConfig::default(),
@@ -160,6 +249,7 @@ impl DesktopApp {
         self.runtime = Some(runtime);
         self.config = self.config_store.load();
         self.coding_mode = self.config.coding_mode;
+        self.dark = self.config.desktop_theme.as_deref() == Some("dark");
         self.refresh_copilot_auth_status();
         self.workspace_path = self.config.workspace_path.as_ref().map(PathBuf::from);
         self.context_store = ContextStore::new(
@@ -778,18 +868,18 @@ impl DesktopApp {
                                         .monospace()
                                         .size(22.0)
                                         .strong()
-                                        .color(Color32::from_rgb(48, 47, 43)),
+                                        .color(pal().text),
                                 );
                                 ui.hyperlink_to("Open GitHub device login", login_url);
                             }
                             copilot::LoginUpdate::Complete => {
                                 ui.colored_label(
-                                    Color32::from_rgb(72, 112, 78),
+                                    pal().ok,
                                     "Signed in. Copilot access is checked when you make a request.",
                                 );
                             }
                             copilot::LoginUpdate::Failed(error) => {
-                                ui.colored_label(Color32::from_rgb(160, 55, 45), error);
+                                ui.colored_label(pal().err, error);
                             }
                         }
                     }
@@ -822,11 +912,11 @@ impl DesktopApp {
 
                 if let Some(error) = &self.settings_error {
                     ui.add_space(8.0);
-                    ui.colored_label(Color32::from_rgb(160, 55, 45), error);
+                    ui.colored_label(pal().err, error);
                 }
                 if let Some(notice) = &self.settings_notice {
                     ui.add_space(8.0);
-                    ui.colored_label(Color32::from_rgb(72, 112, 78), notice);
+                    ui.colored_label(pal().ok, notice);
                 }
                 ui.add_space(16.0);
                 ui.horizontal(|ui| {
@@ -834,7 +924,7 @@ impl DesktopApp {
                         cancel = true;
                     }
                     if ui
-                        .add(egui::Button::new("Save settings").fill(Color32::from_rgb(61, 59, 53)))
+                        .add(egui::Button::new("Save settings").fill(pal().btn))
                         .clicked()
                     {
                         save = true;
@@ -1149,7 +1239,7 @@ impl DesktopApp {
             .resizable(false)
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(244, 242, 236))
+                    .fill(pal().sidebar_bg)
                     .inner_margin(egui::Margin::same(16)),
             )
             .show(ctx, |ui| {
@@ -1158,13 +1248,13 @@ impl DesktopApp {
                         RichText::new("H")
                             .size(21.0)
                             .strong()
-                            .color(Color32::from_rgb(61, 58, 51)),
+                            .color(pal().text),
                     );
                     ui.label(
                         RichText::new("Harxes")
                             .size(18.0)
                             .strong()
-                            .color(Color32::from_rgb(61, 58, 51)),
+                            .color(pal().text),
                     );
                 });
                 ui.add_space(20.0);
@@ -1182,7 +1272,7 @@ impl DesktopApp {
                     RichText::new("RECENT")
                         .size(11.0)
                         .strong()
-                        .color(Color32::from_rgb(143, 138, 128)),
+                        .color(pal().text_faint),
                 );
                 ui.add_space(8.0);
 
@@ -1197,12 +1287,12 @@ impl DesktopApp {
                         let selected = id == selected_id;
                         let button =
                             egui::Button::new(RichText::new(title).size(13.0).color(if selected {
-                                Color32::from_rgb(48, 47, 43)
+                                pal().text
                             } else {
-                                Color32::from_rgb(89, 85, 77)
+                                pal().text_dim
                             }))
                             .fill(if selected {
-                                Color32::from_rgb(231, 228, 220)
+                                pal().bubble_user
                             } else {
                                 Color32::TRANSPARENT
                             })
@@ -1226,7 +1316,7 @@ impl DesktopApp {
                     ui.label(
                         RichText::new(format!("{} · {}", self.provider_id, self.model))
                             .size(11.0)
-                            .color(Color32::from_rgb(143, 138, 128)),
+                            .color(pal().text_faint),
                     );
                 });
             });
@@ -1243,7 +1333,7 @@ impl DesktopApp {
             .exact_height(88.0)
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(250, 249, 246))
+                    .fill(pal().panel_bg)
                     .inner_margin(egui::Margin::symmetric(28, 9)),
             )
             .show(ctx, |ui| {
@@ -1253,7 +1343,7 @@ impl DesktopApp {
                             RichText::new("Harxes")
                                 .size(16.0)
                                 .strong()
-                                .color(Color32::from_rgb(48, 47, 43)),
+                                .color(pal().text),
                         );
                         ui.separator();
                         if ui
@@ -1289,6 +1379,22 @@ impl DesktopApp {
                             {
                                 open_settings = true;
                             }
+                            if ui
+                                .add(
+                                    egui::Button::new(if self.dark { "☀" } else { "🌙" })
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::NONE),
+                                )
+                                .on_hover_text("toggle light/dark theme")
+                                .clicked()
+                            {
+                                self.dark = !self.dark;
+                                let mut cfg = self.config.clone();
+                                cfg.desktop_theme =
+                                    Some(if self.dark { "dark" } else { "light" }.to_string());
+                                let _ = self.config_store.save(&cfg);
+                                self.config = cfg;
+                            }
                         });
                     });
                     ui.horizontal(|ui| {
@@ -1301,7 +1407,7 @@ impl DesktopApp {
                             ui.label(
                                 RichText::new(format!("Workspace  {path}"))
                                     .size(11.0)
-                                    .color(Color32::from_rgb(115, 111, 102)),
+                                    .color(pal().text_dim),
                             )
                             .on_hover_text(
                                 "File tools are restricted to this folder. Shell commands run here but are not OS-sandboxed; each command requires your approval.",
@@ -1310,7 +1416,7 @@ impl DesktopApp {
                             ui.label(
                                 RichText::new("Chat mode · tools disabled")
                                     .size(11.0)
-                                    .color(Color32::from_rgb(143, 138, 128)),
+                                    .color(pal().text_faint),
                             );
                         }
                         if ui
@@ -1347,7 +1453,7 @@ impl DesktopApp {
         egui::TopBottomPanel::bottom("composer")
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(250, 249, 246))
+                    .fill(pal().panel_bg)
                     .inner_margin(egui::Margin::symmetric(24, 12)),
             )
             .show(ctx, |ui| {
@@ -1355,7 +1461,7 @@ impl DesktopApp {
                     ui.set_max_width(760.0);
                     egui::Frame::new()
                         .fill(Color32::WHITE)
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(220, 217, 209)))
+                        .stroke(Stroke::new(1.0, pal().border))
                         .corner_radius(egui::CornerRadius::same(14))
                         .inner_margin(egui::Margin::same(12))
                         .show(ui, |ui| {
@@ -1384,11 +1490,11 @@ impl DesktopApp {
                                     / window.max(1))
                                 .min(100);
                                 let ctx_color = if pct >= 85 {
-                                    Color32::from_rgb(190, 60, 60)
+                                    pal().err
                                 } else if pct >= 60 {
-                                    Color32::from_rgb(190, 140, 40)
+                                    pal().warn_fg
                                 } else {
-                                    Color32::from_rgb(143, 138, 128)
+                                    pal().text_faint
                                 };
                                 ui.label(
                                     RichText::new(if self.coding_mode {
@@ -1397,14 +1503,14 @@ impl DesktopApp {
                                         "Chat mode · no tools"
                                     })
                                     .size(11.0)
-                                    .color(Color32::from_rgb(143, 138, 128)),
+                                    .color(pal().text_faint),
                                 );
                                 ui.label(
                                     RichText::new(format!(
                                         "· {total} tok · ${cost:.4} ·"
                                     ))
                                     .size(11.0)
-                                    .color(Color32::from_rgb(143, 138, 128)),
+                                    .color(pal().text_faint),
                                 );
                                 ui.label(
                                     RichText::new(format!("ctx {pct}%"))
@@ -1420,7 +1526,7 @@ impl DesktopApp {
                                                 !self.input.trim().is_empty()
                                                     && self.startup_error.is_none(),
                                                 egui::Button::new("↑")
-                                                    .fill(Color32::from_rgb(61, 59, 53))
+                                                    .fill(pal().btn)
                                                     .corner_radius(egui::CornerRadius::same(8)),
                                             )
                                             .on_hover_text("Send message (⌘/Ctrl + Enter)");
@@ -1437,7 +1543,7 @@ impl DesktopApp {
                             "Harxes can make mistakes. Review tool actions before approving.",
                         )
                         .size(10.0)
-                        .color(Color32::from_rgb(143, 138, 128)),
+                        .color(pal().text_faint),
                     );
                 });
             });
@@ -1463,7 +1569,7 @@ impl DesktopApp {
 
     fn render_messages(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(Color32::from_rgb(250, 249, 246)))
+            .frame(egui::Frame::new().fill(pal().panel_bg))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .stick_to_bottom(true)
@@ -1481,7 +1587,7 @@ impl DesktopApp {
                                     RichText::new("What can I help you with?")
                                         .size(28.0)
                                         .strong()
-                                        .color(Color32::from_rgb(62, 59, 52)),
+                                        .color(pal().text),
                                 );
                                 ui.add_space(12.0);
                                 ui.label(
@@ -1489,7 +1595,7 @@ impl DesktopApp {
                                         "Ask a question, explore an idea, or work on your code.",
                                     )
                                     .size(15.0)
-                                    .color(Color32::from_rgb(130, 126, 117)),
+                                    .color(pal().text_faint),
                                 );
                                 ui.add_space(28.0);
                             }
@@ -1499,7 +1605,7 @@ impl DesktopApp {
                                     Role::User => {
                                         ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                                             egui::Frame::new()
-                                                .fill(Color32::from_rgb(239, 237, 230))
+                                                .fill(pal().bubble)
                                                 .corner_radius(egui::CornerRadius::same(16))
                                                 .inner_margin(egui::Margin::same(14))
                                                 .show(ui, |ui| {
@@ -1507,7 +1613,7 @@ impl DesktopApp {
                                                     ui.label(
                                                         RichText::new(&message.content)
                                                             .size(14.0)
-                                                            .color(Color32::from_rgb(48, 47, 43)),
+                                                            .color(pal().text),
                                                     );
                                                 });
                                         });
@@ -1575,7 +1681,7 @@ impl DesktopApp {
                                         } else {
                                             "Harxes is responding..."
                                         })
-                                        .color(Color32::from_rgb(130, 126, 117)),
+                                        .color(pal().text_faint),
                                     );
                                 });
                                 if let Some(tools) = &self.active_tools {
@@ -1585,7 +1691,7 @@ impl DesktopApp {
                                                 ui.label(
                                                     RichText::new(format!("Working: {tool}"))
                                                         .size(12.0)
-                                                        .color(Color32::from_rgb(130, 126, 117)),
+                                                        .color(pal().text_faint),
                                                 );
                                             }
                                         }
@@ -1603,15 +1709,15 @@ impl DesktopApp {
                             {
                                 ui.add_space(12.0);
                                 egui::Frame::new()
-                                    .fill(Color32::from_rgb(255, 247, 230))
-                                    .stroke(Stroke::new(1.0, Color32::from_rgb(229, 187, 111)))
+                                    .fill(pal().warn_bg)
+                                    .stroke(Stroke::new(1.0, pal().warn_border))
                                     .corner_radius(egui::CornerRadius::same(12))
                                     .inner_margin(egui::Margin::same(14))
                                     .show(ui, |ui| {
                                         ui.label(
                                             RichText::new("Approval required")
                                                 .strong()
-                                                .color(Color32::from_rgb(96, 66, 22)),
+                                                .color(pal().warn_text),
                                         );
                                         ui.add_space(4.0);
                                         egui::ScrollArea::vertical()
@@ -1630,7 +1736,7 @@ impl DesktopApp {
                                             if ui
                                                 .add(
                                                     egui::Button::new("Allow once")
-                                                        .fill(Color32::from_rgb(61, 59, 53))
+                                                        .fill(pal().btn)
                                                         .min_size([90.0, 28.0].into()),
                                                 )
                                                 .clicked()
@@ -1684,7 +1790,7 @@ impl DesktopApp {
 /// Render assistant markdown into egui widgets: headings, bullets, fenced
 /// code (framed, monospace), tables (monospace grid), inline bold/code.
 fn md_ui(ui: &mut egui::Ui, text: &str) {
-    let ink = Color32::from_rgb(48, 47, 43);
+    let ink = pal().text;
     let mut lines = text.lines().peekable();
     while let Some(line) = lines.next() {
         if let Some(rest) = line.trim_start().strip_prefix("```") {
@@ -1767,7 +1873,7 @@ fn md_ui(ui: &mut egui::Ui, text: &str) {
                 ui.label(
                     RichText::new(prefix)
                         .size(14.0)
-                        .color(Color32::from_rgb(130, 126, 117)),
+                        .color(pal().text_faint),
                 );
             }
             for seg in md::inline_segments(body) {
@@ -1786,8 +1892,8 @@ fn md_ui(ui: &mut egui::Ui, text: &str) {
                             RichText::new(t)
                                 .monospace()
                                 .size(13.0)
-                                .background_color(Color32::from_rgb(235, 232, 224))
-                                .color(Color32::from_rgb(140, 60, 60)),
+                                .background_color(pal().inline_code_bg)
+                                .color(pal().code_err),
                         );
                     }
                 }
@@ -1800,13 +1906,13 @@ fn md_ui(ui: &mut egui::Ui, text: &str) {
 fn diff_preview_ui(ui: &mut egui::Ui, description: &str) {
     for line in description.lines() {
         let color = if line.starts_with('+') && !line.starts_with("+++") {
-            Color32::from_rgb(34, 120, 54)
+            pal().diff_add
         } else if line.starts_with('-') && !line.starts_with("---") {
-            Color32::from_rgb(170, 48, 48)
+            pal().diff_del
         } else if line.starts_with("@@") {
-            Color32::from_rgb(40, 110, 150)
+            pal().diff_hunk
         } else {
-            Color32::from_rgb(70, 66, 58)
+            pal().diff_text
         };
         ui.label(RichText::new(line).monospace().size(12.0).color(color));
     }
@@ -1816,7 +1922,12 @@ impl eframe::App for DesktopApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_copilot_login();
         self.poll_turn();
-        ctx.set_visuals(egui::Visuals::light());
+        DARK_MODE.store(self.dark, std::sync::atomic::Ordering::Relaxed);
+        ctx.set_visuals(if self.dark {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        });
 
         self.render_sidebar(ctx);
         self.render_header(ctx);
@@ -1830,8 +1941,8 @@ impl eframe::App for DesktopApp {
                 .anchor(egui::Align2::CENTER_TOP, [0.0, 66.0])
                 .show(ctx, |ui| {
                     egui::Frame::new()
-                        .fill(Color32::from_rgb(255, 242, 238))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(220, 160, 150)))
+                        .fill(pal().err_bg)
+                        .stroke(Stroke::new(1.0, pal().err_border))
                         .corner_radius(egui::CornerRadius::same(8))
                         .inner_margin(egui::Margin::symmetric(12, 8))
                         .show(ui, |ui| {
@@ -1851,7 +1962,7 @@ impl eframe::App for DesktopApp {
                 .anchor(egui::Align2::CENTER_TOP, [0.0, 66.0])
                 .show(ctx, |ui| {
                     egui::Frame::new()
-                        .fill(Color32::from_rgb(239, 237, 230))
+                        .fill(pal().bubble)
                         .corner_radius(egui::CornerRadius::same(8))
                         .inner_margin(egui::Margin::symmetric(12, 8))
                         .show(ui, |ui| {

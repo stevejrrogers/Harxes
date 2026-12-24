@@ -30,6 +30,9 @@ pub struct HarxesConfig {
     /// Shell command run after every tool call (informational; exit ignored).
     #[serde(default)]
     pub post_tool_hook: Option<String>,
+    /// Desktop app theme: "light" (default) or "dark".
+    #[serde(default)]
+    pub desktop_theme: Option<String>,
 }
 
 /// Driven port (hexagonal): persistence of user preferences (which provider is

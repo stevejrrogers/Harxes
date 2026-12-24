@@ -1010,11 +1010,12 @@ async fn run_turn_owned(
                 .unwrap_or_default();
             turn_usage.push((model.clone(), in_tok, out_tok));
             let _ = store.save(&SessionRecord {
-                id: session_id,
+                id: session_id.clone(),
                 created_at: String::new(),
                 transcript: new_hist.clone(),
                 turn_usage,
             });
+            append_events(&session_id, &model, in_tok, out_tok, &new_hist);
             // Emit what the agent did and said, in chronological order.
             let mut results: std::collections::HashMap<String, String> = Default::default();
             for m in &new_hist {
@@ -1074,6 +1075,41 @@ fn expand_file_mentions(prompt: &str) -> (String, Vec<String>) {
         if path.is_empty() || attached.iter().any(|a| a == path) {
             continue;
         }
+        // @dir/ attaches a capped file listing instead of contents.
+        if std::path::Path::new(path).is_dir() {
+            let mut names: Vec<String> = Vec::new();
+            let mut stack = vec![std::path::PathBuf::from(path)];
+            while let Some(d) = stack.pop() {
+                let Ok(rd) = std::fs::read_dir(&d) else {
+                    continue;
+                };
+                for e in rd.flatten() {
+                    let p = e.path();
+                    let name = p.display().to_string();
+                    if name.contains("/.git") || name.contains("/target") || name.contains("/node_modules") {
+                        continue;
+                    }
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else {
+                        names.push(name);
+                    }
+                    if names.len() >= 200 {
+                        stack.clear();
+                        break;
+                    }
+                }
+            }
+            names.sort();
+            out.push_str(&format!(
+                "\n\n[attached directory listing: {path} ({} files{})]\n```\n{}\n```",
+                names.len(),
+                if names.len() >= 200 { ", capped" } else { "" },
+                names.join("\n")
+            ));
+            attached.push(path.to_string());
+            continue;
+        }
         let Ok(content) = std::fs::read_to_string(path) else {
             continue;
         };
@@ -1122,6 +1158,51 @@ fn compact_transcript(
 
 /// Group a transcript into replay steps: each User/Assistant message (with
 /// its tool calls paired to results) is one step.
+/// Append this turn's events to `~/.harxes/sessions/<id>.events.jsonl`
+/// (audit trail / machine-readable replay): one `turn` line with usage, one
+/// `tool` line per tool call of the turn (new messages only).
+fn append_events(session_id: &str, model: &str, in_tok: u64, out_tok: u64, hist: &[Message]) {
+    let dir = std::path::Path::new(&compose::default_config_dir()).join("sessions");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join(format!("{session_id}.events.jsonl"));
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut lines = Vec::new();
+    lines.push(serde_json::json!({
+        "ts": ts, "type": "turn", "model": model,
+        "input_tokens": in_tok, "output_tokens": out_tok
+    }));
+    // Count prior tool lines so only this turn's calls are appended.
+    let already = std::fs::read_to_string(&path)
+        .map(|t| t.lines().filter(|l| l.contains("\"type\":\"tool\"")).count())
+        .unwrap_or(0);
+    let mut seen = 0usize;
+    for m in hist {
+        if m.role == Role::Assistant {
+            for c in &m.tool_calls {
+                seen += 1;
+                if seen <= already {
+                    continue;
+                }
+                lines.push(serde_json::json!({
+                    "ts": ts, "type": "tool", "name": c.name,
+                    "arguments_preview": c.arguments.chars().take(120).collect::<String>()
+                }));
+            }
+        }
+    }
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        for l in lines {
+            let _ = writeln!(f, "{l}");
+        }
+    }
+}
+
 /// Terminal picker for `--resume` without an id: lists recent sessions with
 /// a preview of the first user message and reads a number from stdin.
 fn pick_session_interactively() -> Option<String> {

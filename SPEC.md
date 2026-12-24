@@ -425,6 +425,18 @@ Mọi phase đều phải đạt chung:
     `.harxes/mcp.json` — cùng pipeline MCP đã E2E với Playwright.
 - **Trạng thái:** xong. 102 test, clippy 0 warning, layer OK.
 
+### Phase H5 — Hoàn thiện cuối
+- `@dir/` đính listing thư mục (đệ quy, bỏ .git/target/node_modules, cap
+  200 file) thay vì nội dung.
+- Event log JSONL: `~/.harxes/sessions/<id>.events.jsonl` — mỗi lượt một
+  dòng `turn` (model, usage) + một dòng `tool` cho mỗi tool call mới
+  (preview 120 ký tự). Đường TUI.
+- Desktop dark theme: palette light/dark tập trung (`pal()`, flag atomic để
+  helper tự theo theme), nút 🌙/☀ trên header, lưu `desktop_theme` vào
+  config, egui Visuals đổi theo.
+- **Trạng thái:** xong phần code; dark theme cần mắt người duyệt màu.
+  102 test, clippy 0 warning, layer OK, smoke Copilot OK.
+
 ### Phase I — Đánh giá đối đầu
 - Checklist 20 tác vụ thật (sửa bug, thêm feature, refactor, giải thích code)
   chạy song song Harxes vs Claude Code trên cùng repo; ghi `docs/versus.md`:
