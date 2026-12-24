@@ -595,10 +595,16 @@ impl AgentLoop {
                 return Ok((out, transcript));
             }
 
-            // Feed tool calls + results back into the transcript.
+            // Feed tool calls + results back into the transcript. Independent
+            // calls in one turn run concurrently (results keep call order).
             transcript.push(Message::assistant_with_tools(resp.tool_calls.clone()));
-            for call in resp.tool_calls.iter() {
-                let output = self.execute_call(provider_id, model_id, call).await;
+            let outputs = futures_util::future::join_all(
+                resp.tool_calls
+                    .iter()
+                    .map(|call| self.execute_call(provider_id, model_id, call)),
+            )
+            .await;
+            for (call, output) in resp.tool_calls.iter().zip(outputs) {
                 transcript.push(Message::tool_result(call.id.clone(), output));
             }
         }

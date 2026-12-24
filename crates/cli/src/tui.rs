@@ -144,6 +144,8 @@ pub struct AppState {
     pub spinner: u32,
     pub typing_text: String,
     pub typing_shown: usize,
+    /// Custom slash commands loaded from .harxes/commands/*.md ("/name ").
+    pub extra_commands: Vec<String>,
     /// Slash command autocomplete menu state.
     pub completions: Vec<String>,
     pub completion_sel: usize,
@@ -194,6 +196,7 @@ impl AppState {
             spinner: 0,
             typing_text: String::new(),
             typing_shown: 0,
+            extra_commands: vec![],
             completions: vec![],
             completion_sel: 0,
             active_tools: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -911,7 +914,8 @@ fn code_block_lines(lang: &str, code: &str) -> Vec<Line<'static>> {
     out
 }
 
-pub const SLASH_COMMANDS: [&str; 16] = [
+pub const SLASH_COMMANDS: [&str; 17] = [
+    "/revert",
     "/help",
     "/provider ",
     "/budget ",
@@ -1031,8 +1035,9 @@ pub fn update_completions(state: &mut AppState) {
     let prefix = &state.input;
     let mut matches: Vec<String> = SLASH_COMMANDS
         .iter()
-        .filter(|c| c.starts_with(prefix))
         .map(|c| c.to_string())
+        .chain(state.extra_commands.iter().cloned())
+        .filter(|c| c.starts_with(prefix.as_str()))
         .collect();
     if matches.is_empty() {
         matches.push(prefix.to_string());

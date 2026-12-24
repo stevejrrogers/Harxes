@@ -226,6 +226,11 @@ fn run_repl(wiring: compose::Wiring, cli: &Cli) {
     };
     let mut state = tui::AppState::new(&wiring.borrow().provider_id, &model);
     state.active_tools = wiring.borrow().active_tools.clone();
+    let custom_commands = Rc::new(load_custom_commands(std::path::Path::new(&compose::default_config_dir())));
+    state.extra_commands = custom_commands
+        .iter()
+        .map(|(n, _)| format!("/{n} "))
+        .collect();
 
     use harxes_core_domain::domain::value_objects::Role;
     // Seed chat pane from any resumed history.
@@ -304,7 +309,7 @@ fn run_repl(wiring: compose::Wiring, cli: &Cli) {
             // Slash commands handled here.
             match t.as_str() {
                 "/help" => {
-                    st.lines.push(tui::ChatLine::Agent(String ::from("/help      this help\n/clear     clear the screen\n/cost      total tokens used\n/model X   switch model\n/provider X  switch provider mid-session\n/budget N  cap session cost (USD)\n/compact   summarize context\n/sessions  list saved sessions\n/remember X save a note to agent memory\n/resume I  load saved session by id\n/plan T    break task T into a checklist
+                    st.lines.push(tui::ChatLine::Agent(String ::from("/help      this help\n/clear     clear the screen\n/cost      total tokens used\n/model X   switch model\n/provider X  switch provider mid-session\n/budget N  cap session cost (USD)\n/compact   summarize context\n/sessions  list saved sessions\n/remember X save a note to agent memory\n/resume    pick a saved session (or /resume <id>)\n/revert    restore the file state before the agent's last write\n/plan T    break task T into a checklist
 /theme D|L   switch light/dark theme\n/todo done N   tick item N on the plan\n/export F  write transcript to file F.md\n/cost      tokens + estimated cost\n/exit      quit")));
                     return;
                 }
@@ -378,6 +383,16 @@ fn run_repl(wiring: compose::Wiring, cli: &Cli) {
                         st.lines.push(tui::ChatLine::Tool(format!(
                             "{id}  ({n} msgs · ${cost:.4}) — /resume {id} · harxes --replay {id}"
                         )));
+                    }
+                    return;
+                }
+                "/revert" => {
+                    let root = std::env::current_dir().unwrap_or_default();
+                    match harxes_infra_fs::undo_last(&root) {
+                        Some(msg) => st.lines.push(tui::ChatLine::Tool(format!("↩ {msg}"))),
+                        None => st
+                            .lines
+                            .push(tui::ChatLine::Agent(String::from("nothing to undo"))),
                     }
                     return;
                 }
@@ -698,10 +713,25 @@ fn run_repl(wiring: compose::Wiring, cli: &Cli) {
                 _ => {}
             }
 
-            if t.starts_with('/') {
-                return;
-            }
-            st.lines.push(tui::ChatLine::User(msg.clone()));
+            // Custom commands from .harxes/commands/*.md: body becomes the
+            // prompt, $ARGUMENTS replaced by whatever follows the name.
+            let msg = if let Some(rest) = t.strip_prefix('/') {
+                let (name, args) = match rest.split_once(' ') {
+                    Some((n, a)) => (n, a.trim()),
+                    None => (rest, ""),
+                };
+                match custom_commands.iter().find(|(n, _)| n == name) {
+                    Some((_, body)) => {
+                        st.lines.push(tui::ChatLine::User(format!("/{name} {args}")));
+                        body.replace("$ARGUMENTS", args)
+                    }
+                    None => return,
+                }
+            } else {
+                st.lines.push(tui::ChatLine::User(msg.clone()));
+                msg.clone()
+            };
+            let t = msg.trim().to_string();
             st.processing = true;
             // Auto-propose a plan for a new task (only when none is active yet).
             if st.plan.is_empty() && t.split_whitespace().count() > 2 {
@@ -1073,6 +1103,39 @@ fn compact_transcript(
 
 /// Group a transcript into replay steps: each User/Assistant message (with
 /// its tool calls paired to results) is one step.
+/// Custom slash commands: `.harxes/commands/<name>.md` (project) then
+/// `~/.harxes/commands/<name>.md` (global); project wins on a name clash.
+/// The file body is the prompt; `$ARGUMENTS` is replaced with what follows
+/// the command.
+fn load_custom_commands(config_dir: &std::path::Path) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let dirs = [
+        std::path::PathBuf::from(".harxes/commands"),
+        config_dir.join("commands"),
+    ];
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let path = e.path();
+            if path.extension().and_then(|x| x.to_str()) != Some("md") {
+                continue;
+            }
+            let Some(name) = path.file_stem().and_then(|x| x.to_str()) else {
+                continue;
+            };
+            if out.iter().any(|(n, _)| n == name) {
+                continue; // project dir came first and wins
+            }
+            if let Ok(body) = std::fs::read_to_string(&path) {
+                out.push((name.to_string(), body));
+            }
+        }
+    }
+    out
+}
+
 fn transcript_steps(transcript: &[Message]) -> (Vec<Vec<tui::ChatLine>>, Vec<usize>) {
     let mut results: std::collections::HashMap<String, String> = Default::default();
     for m in transcript {

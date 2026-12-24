@@ -254,6 +254,82 @@ pub struct WorkspaceFileSystem {
     root: PathBuf,
 }
 
+/// One undo checkpoint: the files a single write touched, with their prior
+/// contents (None = the file did not exist). Stored newest-last in
+/// `.harxes/undo/` as JSON, capped at [`UNDO_CAP`] entries.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct UndoEntry {
+    pub path: String,
+    /// Prior contents; None when the write created the file.
+    pub before: Option<String>,
+}
+
+const UNDO_CAP: usize = 50;
+
+fn undo_dir(root: &Path) -> PathBuf {
+    root.join(".harxes").join("undo")
+}
+
+/// Record the pre-write state of `path` as a new checkpoint.
+fn push_undo(root: &Path, path: &str, before: Option<String>) {
+    let dir = undo_dir(root);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let entry = UndoEntry {
+        path: path.to_string(),
+        before,
+    };
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let file = dir.join(format!("{stamp}.json"));
+    if let Ok(body) = serde_json::to_string(&entry) {
+        let _ = std::fs::write(file, body);
+    }
+    // Cap the stack: drop oldest.
+    if let Ok(mut names) = std::fs::read_dir(&dir).map(|rd| {
+        rd.flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("json"))
+            .collect::<Vec<_>>()
+    }) {
+        names.sort();
+        while names.len() > UNDO_CAP {
+            let _ = std::fs::remove_file(names.remove(0));
+        }
+    }
+}
+
+/// Undo the most recent checkpoint. Returns a human-readable description,
+/// or None when the stack is empty.
+pub fn undo_last(root: &Path) -> Option<String> {
+    let dir = undo_dir(root);
+    let mut names: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("json"))
+        .collect();
+    names.sort();
+    let last = names.pop()?;
+    let entry: UndoEntry = serde_json::from_str(&std::fs::read_to_string(&last).ok()?).ok()?;
+    let target = root.join(&entry.path);
+    let what = match &entry.before {
+        Some(old) => {
+            std::fs::write(&target, old).ok()?;
+            format!("restored {}", entry.path)
+        }
+        None => {
+            let _ = std::fs::remove_file(&target);
+            format!("removed {} (was created by the agent)", entry.path)
+        }
+    };
+    let _ = std::fs::remove_file(last);
+    Some(what)
+}
+
 impl WorkspaceFileSystem {
     pub fn new(root: impl AsRef<Path>) -> Result<Self, FsError> {
         let root =
@@ -361,6 +437,15 @@ impl FileSystemPort for WorkspaceFileSystem {
 
     async fn write(&self, path: &str, content: &str) -> Result<(), FsError> {
         let resolved = self.resolve_write(path).await?;
+        // Checkpoint prior state for /undo (skip our own metadata dir).
+        if !path.contains(".harxes") {
+            let before = tokio::fs::read_to_string(&resolved).await.ok();
+            let rel = resolved
+                .strip_prefix(&self.root)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| path.to_string());
+            push_undo(&self.root, &rel, before);
+        }
         tokio::fs::write(resolved, content)
             .await
             .map_err(|error| FsError::Io(error.to_string()))
@@ -394,6 +479,24 @@ mod workspace_tests {
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[tokio::test]
+    async fn undo_restores_prior_content_and_removes_created_files() {
+        let root = temp_dir("undo");
+        let fs = WorkspaceFileSystem::new(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "old").unwrap();
+        fs.write("a.txt", "new").await.unwrap();
+        fs.write("b.txt", "created").await.unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "new");
+        // Undo newest first: b.txt was created, so it is removed.
+        let msg = undo_last(&std::fs::canonicalize(&root).unwrap()).unwrap();
+        assert!(msg.contains("b.txt"), "{msg}");
+        assert!(!root.join("b.txt").exists());
+        let msg = undo_last(&std::fs::canonicalize(&root).unwrap()).unwrap();
+        assert!(msg.contains("a.txt"), "{msg}");
+        assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "old");
+        assert!(undo_last(&std::fs::canonicalize(&root).unwrap()).is_none());
     }
 
     #[tokio::test]

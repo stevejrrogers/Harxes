@@ -388,6 +388,20 @@ Mọi phase đều phải đạt chung:
   execute_call (thêm provider/model để sub dùng cùng model). 100 test xanh,
   clippy 0 warning, layer OK, smoke Copilot OK.
 
+### Phase H3 — Vượt tiếp: song song hoá + lệnh tuỳ biến + revert
+- Tool calls trong một lượt chạy **song song** (`join_all`, kết quả giữ đúng
+  thứ tự call id) — nhiều subagent/Search/Read cùng lúc; Claude Code chạy
+  tuần tự trong một lượt.
+- **Custom commands**: `.harxes/commands/<name>.md` (project) và
+  `~/.harxes/commands/` (global, project thắng khi trùng tên) thành
+  `/name <args>`; body là prompt, `$ARGUMENTS` thay bằng phần sau lệnh;
+  tự vào autocomplete.
+- **/revert**: WorkspaceFileSystem checkpoint trạng thái trước mỗi write
+  (`.harxes/undo/*.json`, cap 50); `/revert` khôi phục write gần nhất
+  (file bị agent tạo thì xoá). `/undo` cũ (rollback transcript) giữ nguyên.
+- **Trạng thái:** xong. Test: undo restore/remove/empty-stack ở infra-fs;
+  101 test xanh; clippy 0 warning; layer OK; smoke Copilot OK.
+
 ### Phase I — Đánh giá đối đầu
 - Checklist 20 tác vụ thật (sửa bug, thêm feature, refactor, giải thích code)
   chạy song song Harxes vs Claude Code trên cùng repo; ghi `docs/versus.md`:
