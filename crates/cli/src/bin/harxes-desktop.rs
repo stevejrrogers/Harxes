@@ -1671,7 +1671,7 @@ impl DesktopApp {
                         // re-centers every child and lets wide ones overflow the
                         // left edge, so compute the gutter instead.
                         let full = ui.available_width();
-                        let col = (full - 48.0).min(760.0).max(200.0);
+                        let col = (full - 48.0).clamp(200.0, 760.0);
                         let gutter = ((full - col) / 2.0).max(24.0);
                         ui.horizontal(|ui| {
                             ui.add_space(gutter);
