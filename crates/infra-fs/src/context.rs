@@ -66,13 +66,20 @@ impl ContextStore {
     fn ensure_agents_dir(&self) -> std::io::Result<()> {
         fs::create_dir_all(self.agents_dir())
     }
-    /// Read the shared AGENTS.md from the project root (parent of .harxes).
+    /// Read the shared AGENTS.md from the project root (parent of .harxes),
+    /// falling back to CLAUDE.md so repos set up for Claude Code work as-is.
     pub fn read_agents_md(&self) -> String {
-        let p = self.root.parent().map(|d| d.join("AGENTS.md"));
-        match p {
-            Some(f) => std::fs::read_to_string(f).unwrap_or_default(),
-            None => String::new(),
+        let Some(dir) = self.root.parent() else {
+            return String::new();
+        };
+        for name in ["AGENTS.md", "CLAUDE.md"] {
+            if let Ok(text) = std::fs::read_to_string(dir.join(name)) {
+                if !text.trim().is_empty() {
+                    return text;
+                }
+            }
         }
+        String::new()
     }
 
     /// Combine session + workspace context into a block for the system prompt.

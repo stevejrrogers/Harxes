@@ -375,6 +375,19 @@ Mọi phase đều phải đạt chung:
   - MCP/hook chỉ áp cho đường AgentLoop (như budget) — Copilot SDK tự quản
     tool riêng.
 
+### Phase H2 — Vượt Claude Code: subagents + hoàn thiện
+- Tool `Agent` (subagent): model tự tách việc độc lập ra agent con — context
+  riêng, cùng tool (trừ Agent, depth cap 1), cùng permission gate, chỉ trả
+  báo cáo cuối về parent. `max_iterations` 10 cho sub.
+- AGENTS.md ingest fallback CLAUDE.md: repo set up cho Claude Code chạy
+  được ngay.
+- `/resume` không tham số thành picker: 10 phiên gần nhất đánh số + preview
+  câu hỏi đầu; `/resume <n>` chọn theo số, `/resume <id>` như cũ.
+- **Trạng thái:** xong. Test: subagent chạy và trả report vào transcript
+  parent (script LLM 3 lượt); depth guard; search test cập nhật chữ ký
+  execute_call (thêm provider/model để sub dùng cùng model). 100 test xanh,
+  clippy 0 warning, layer OK, smoke Copilot OK.
+
 ### Phase I — Đánh giá đối đầu
 - Checklist 20 tác vụ thật (sửa bug, thêm feature, refactor, giải thích code)
   chạy song song Harxes vs Claude Code trên cùng repo; ghi `docs/versus.md`:

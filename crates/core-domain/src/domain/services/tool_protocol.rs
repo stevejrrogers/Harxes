@@ -13,6 +13,7 @@ pub enum ToolId {
     Write,
     Search,
     Edit,
+    Agent,
 }
 
 impl ToolId {
@@ -23,6 +24,7 @@ impl ToolId {
             ToolId::Write => "Write",
             ToolId::Search => "Search",
             ToolId::Edit => "Edit",
+            ToolId::Agent => "Agent",
         }
     }
     pub fn parse(name: &str) -> Option<ToolId> {
@@ -32,6 +34,7 @@ impl ToolId {
             "Write" | "write" => Some(ToolId::Write),
             "Search" | "search" => Some(ToolId::Search),
             "Edit" | "edit" => Some(ToolId::Edit),
+            "Agent" | "agent" | "Task" => Some(ToolId::Agent),
             _ => None,
         }
     }
@@ -59,6 +62,10 @@ pub enum ParsedArgs {
         path: String,
         old_string: String,
         new_string: String,
+    },
+    Agent {
+        description: String,
+        prompt: String,
     },
 }
 
@@ -121,6 +128,19 @@ pub fn all_tool_specs() -> Vec<ToolSpec> {
             "required": ["path", "old_string", "new_string"],
             "additionalProperties": false
         })),
+        ToolSpec::new(
+            "Agent",
+            "Launch a subagent for an independent subtask. It gets its own fresh context, the same tools (except Agent), and returns only its final report — use it for parallelizable or context-heavy work like wide searches or isolated verifications.",
+        )
+        .with_parameters(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "description": { "type": "string", "description": "3-6 word label shown to the user." },
+                "prompt": { "type": "string", "description": "Complete, self-contained task brief: the subagent sees nothing else." }
+            },
+            "required": ["description", "prompt"],
+            "additionalProperties": false
+        })),
     ]
 }
 
@@ -174,6 +194,17 @@ pub fn parse_args(tool: ToolId, raw: &str) -> ParsedArgs {
                         new_string: new_string.to_string(),
                     };
                 }
+                ToolId::Agent => {
+                    let description = obj
+                        .get("description")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("subtask");
+                    let prompt = obj.get("prompt").and_then(|x| x.as_str()).unwrap_or(raw);
+                    return ParsedArgs::Agent {
+                        description: description.to_string(),
+                        prompt: prompt.to_string(),
+                    };
+                }
             }
         }
     }
@@ -196,6 +227,10 @@ pub fn parse_args(tool: ToolId, raw: &str) -> ParsedArgs {
             query: raw.trim().to_string(),
             path: None,
             max_results: 50,
+        },
+        ToolId::Agent => ParsedArgs::Agent {
+            description: "subtask".to_string(),
+            prompt: raw.trim().to_string(),
         },
         ToolId::Edit => ParsedArgs::Edit {
             path: raw.trim().to_string(),

@@ -60,6 +60,8 @@ pub struct AgentLoop {
     backend: Option<Arc<dyn harxes_core_domain::ports::ToolBackendPort>>,
     pre_tool_hook: Option<String>,
     post_tool_hook: Option<String>,
+    /// Subagent nesting depth: 0 = top-level; subagents may not spawn more.
+    depth: u8,
 }
 
 impl AgentLoop {
@@ -83,6 +85,7 @@ impl AgentLoop {
             backend: None,
             pre_tool_hook: None,
             post_tool_hook: None,
+            depth: 0,
         }
     }
 
@@ -159,10 +162,64 @@ impl AgentLoop {
 
     fn tool_specs(&self) -> Vec<harxes_core_domain::domain::value_objects::ToolSpec> {
         let mut specs = harxes_core_domain::domain::services::tool_protocol::all_tool_specs();
+        if self.depth > 0 {
+            specs.retain(|s| s.id != "Agent");
+        }
         if let Some(backend) = &self.backend {
             specs.extend(backend.tool_specs());
         }
         specs
+    }
+
+    /// Run an isolated subagent on `prompt` with the same tools (minus Agent)
+    /// and permission gating; only its final text returns to the parent.
+    async fn run_subagent(
+        &self,
+        provider_id: &ProviderId,
+        model_id: &str,
+        description: &str,
+        prompt: &str,
+    ) -> String {
+        if self.depth >= 1 {
+            return "subagents cannot spawn further subagents".to_string();
+        }
+        let sub = AgentLoop {
+            llm: self.llm.clone(),
+            shell: self.shell.clone(),
+            fsys: self.fsys.clone(),
+            policy: self.policy.clone(),
+            decider: self.decider.clone(),
+            session: None,
+            observer: self.observer.clone(),
+            working_directory: self.working_directory.clone(),
+            tools_enabled: self.tools_enabled,
+            require_bash_approval: self.require_bash_approval,
+            require_write_approval: self.require_write_approval,
+            backend: self.backend.clone(),
+            pre_tool_hook: self.pre_tool_hook.clone(),
+            post_tool_hook: self.post_tool_hook.clone(),
+            depth: self.depth + 1,
+        };
+        let transcript = vec![
+            Message::new(
+                Role::System,
+                format!(
+                    "You are a Harxes subagent working on one task: {description}. \
+                     Complete it with your tools and reply with a final report only — \
+                     the caller sees nothing but your last message."
+                ),
+            ),
+            Message::new(Role::User, prompt.to_string()),
+        ];
+        let limits = LoopLimits {
+            max_iterations: 10,
+            ..Default::default()
+        };
+        let run = Box::pin(sub.run_loop(provider_id, model_id, transcript, &limits, None));
+        match run.await {
+            Ok((outcome, _)) => outcome.final_text,
+            Err(e) => format!("subagent failed: {e}"),
+        }
     }
 
     /// Run a hook command via the shell with tool metadata in the env. Returns
@@ -189,7 +246,12 @@ impl AgentLoop {
         }
     }
 
-    async fn execute_call(&self, call: &ToolCall) -> String {
+    async fn execute_call(
+        &self,
+        provider_id: &ProviderId,
+        model_id: &str,
+        call: &ToolCall,
+    ) -> String {
         use harxes_core_domain::domain::services::tool_protocol::{parse_args, ParsedArgs, ToolId};
         if let Some(obs) = &self.observer {
             obs.on_tool_start(
@@ -238,6 +300,13 @@ impl AgentLoop {
                     old_string,
                     new_string,
                 } => self.edit_file(&path, &old_string, &new_string).await,
+                ParsedArgs::Agent {
+                    description,
+                    prompt,
+                } => {
+                    self.run_subagent(provider_id, model_id, &description, &prompt)
+                        .await
+                }
             },
             None => format!("unknown tool '{}'", call.name),
         };
@@ -529,7 +598,7 @@ impl AgentLoop {
             // Feed tool calls + results back into the transcript.
             transcript.push(Message::assistant_with_tools(resp.tool_calls.clone()));
             for call in resp.tool_calls.iter() {
-                let output = self.execute_call(call).await;
+                let output = self.execute_call(provider_id, model_id, call).await;
                 transcript.push(Message::tool_result(call.id.clone(), output));
             }
         }
@@ -771,6 +840,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agent_tool_runs_a_subagent_and_returns_its_report() {
+        let spawn = ToolCall {
+            id: "c1".into(),
+            name: "Agent".into(),
+            arguments: r#"{"description":"count files","prompt":"count the files"}"#.into(),
+        };
+        let script = vec![
+            // parent turn 1: spawn a subagent
+            AgentResponse {
+                content: String::new(),
+                usage: Default::default(),
+                tool_calls: vec![spawn],
+            },
+            // subagent turn: final report (no tools)
+            AgentResponse::text("sub report: 3 files", Default::default()),
+            // parent turn 2: uses the report
+            AgentResponse::text("parent done", Default::default()),
+        ];
+        let a = agent(script);
+        let pid = ProviderId::new("x").unwrap();
+        use crate::ports::AgentPort;
+        let res = AgentPort::continue_chat(&a, &pid, "m", &[], "go", &LoopLimits::default())
+            .await
+            .unwrap();
+        assert_eq!(res.outcome.final_text, "parent done");
+        let tool_msg = res
+            .transcript
+            .iter()
+            .find(|m| m.role == Role::Tool)
+            .expect("subagent result fed back");
+        assert_eq!(tool_msg.content, "sub report: 3 files");
+    }
+
+    #[tokio::test]
     async fn pre_tool_hook_blocks_the_tool() {
         struct HookShell;
         #[async_trait::async_trait]
@@ -933,12 +1036,17 @@ mod tests {
     #[tokio::test]
     async fn search_tool_returns_workspace_matches() {
         let a = agent(vec![]);
+        let pid = ProviderId::new("x").unwrap();
         let output = a
-            .execute_call(&ToolCall {
-                id: "search-1".into(),
-                name: "Search".into(),
-                arguments: r#"{"query":"needle","path":"src"}"#.into(),
-            })
+            .execute_call(
+                &pid,
+                "m",
+                &ToolCall {
+                    id: "search-1".into(),
+                    name: "Search".into(),
+                    arguments: r#"{"query":"needle","path":"src"}"#.into(),
+                },
+            )
             .await;
 
         assert_eq!(output, "src/lib.rs:7: found needle");

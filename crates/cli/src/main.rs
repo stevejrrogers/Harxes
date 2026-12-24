@@ -381,15 +381,59 @@ fn run_repl(wiring: compose::Wiring, cli: &Cli) {
                     }
                     return;
                 }
-                _ if t.starts_with("/resume ") => {
-                    let id = t.trim_start_matches("/resume ").trim().to_string();
-                    if id.is_empty() {
+                _ if t == "/resume" || t.starts_with("/resume ") => {
+                    let store = JsonSessionStore::new(config_dir.clone());
+                    let arg = t.strip_prefix("/resume").unwrap_or("").trim().to_string();
+                    if arg.is_empty() {
+                        // Picker: recent sessions, numbered, with a preview of
+                        // the first user message. `/resume <n>` picks by index.
+                        let ids = store.list();
+                        if ids.is_empty() {
+                            st.lines
+                                .push(tui::ChatLine::Agent(String::from("no saved sessions")));
+                            return;
+                        }
                         st.lines.push(tui::ChatLine::Agent(String::from(
-                            "usage: /resume <session-id>",
+                            "pick with /resume <n> (or /resume <id>):",
                         )));
+                        for (i, id) in ids.iter().take(10).enumerate() {
+                            let (n, preview) = store
+                                .load(id)
+                                .map(|r| {
+                                    let first = r
+                                        .transcript
+                                        .iter()
+                                        .find(|m| m.role == Role::User)
+                                        .map(|m| {
+                                            m.content.chars().take(48).collect::<String>()
+                                        })
+                                        .unwrap_or_default();
+                                    (r.transcript.len(), first.replace('\n', " "))
+                                })
+                                .unwrap_or((0, String::new()));
+                            st.lines.push(tui::ChatLine::Tool(format!(
+                                "{:2}. {id}  ({n} msgs)  {preview}",
+                                i + 1
+                            )));
+                        }
                         return;
                     }
-                    let store = JsonSessionStore::new(config_dir.clone());
+                    // A small number picks from the list; anything else is an id.
+                    let id = match arg.parse::<usize>() {
+                        Ok(n) if (1..=10).contains(&n) => {
+                            let ids = store.list();
+                            match ids.get(n - 1) {
+                                Some(picked) => picked.clone(),
+                                None => {
+                                    st.lines.push(tui::ChatLine::Agent(format!(
+                                        "no session #{n}"
+                                    )));
+                                    return;
+                                }
+                            }
+                        }
+                        _ => arg,
+                    };
                     match store.load(&id) {
                         Some(rec) => {
                             *trx.borrow_mut() = rec.transcript.clone();
