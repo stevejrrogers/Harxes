@@ -21,10 +21,14 @@ pub fn model_pricing(model: &str) -> ModelPricing {
         (0.15, 0.6)
     } else if m.contains("gpt-4o") {
         (2.5, 10.0)
-    } else if m.contains("gpt-5") || m.contains("o3") {
+    } else if m.contains("gpt-5")
+        || m.split(['-', '/', ':']).any(|seg| seg == "o3" || seg == "o1")
+    {
         (2.0, 8.0)
     } else {
-        (1.0, 2.0)
+        // Unknown model: price like the highest known tier so a budget cap
+        // can only fire early, never late.
+        (15.0, 75.0)
     };
     ModelPricing {
         input_usd_per_mtok: input,

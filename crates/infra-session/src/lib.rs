@@ -115,6 +115,22 @@ impl SessionStorePort for JsonSessionStore {
         if let Some(parent) = Path::new(&path).parent() {
             fs::create_dir_all(parent).map_err(|e| SessionStoreError::Io(e.to_string()))?;
         }
+        // Callers routinely pass a blank created_at; keep the original stamp
+        // (or set one now) instead of blanking it on every save.
+        let mut session = session.clone();
+        if session.created_at.is_empty() {
+            session.created_at = self
+                .load(&session.id)
+                .map(|r| r.created_at)
+                .filter(|c| !c.is_empty())
+                .unwrap_or_else(|| {
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs().to_string())
+                        .unwrap_or_default()
+                });
+        }
+        let session = &session;
         let raw = serde_json::to_string_pretty(session)
             .map_err(|e| SessionStoreError::Io(e.to_string()))?;
         // Atomic: write a temp file, then rename, so a crash mid-write can't

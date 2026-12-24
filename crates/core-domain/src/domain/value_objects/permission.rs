@@ -23,6 +23,9 @@ impl PermissionPolicy {
     /// Read ops are allowed unless denied; mutating ops (Write) need an allow
     /// glob match and no deny glob match.
     pub fn permits(&self, op: FsOp, path: &str) -> bool {
+        // Matching is lexical, so normalize first: `src/../.env` must be
+        // judged as `.env`, or deny rules are trivially bypassed.
+        let path = &normalize_path(path);
         let denied = self.deny_globs.iter().any(|g| matches_path(g, path));
         if denied {
             return false;
@@ -34,9 +37,42 @@ impl PermissionPolicy {
     }
 }
 
+/// Resolve `.` and `..` segments lexically. A path that escapes upward keeps
+/// a leading `..` so it can never match a same-tree allow glob.
+fn normalize_path(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    let mut escapes = 0usize;
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    escapes += 1;
+                }
+            }
+            s => parts.push(s),
+        }
+    }
+    let mut out = String::new();
+    if path.starts_with('/') {
+        out.push('/');
+    }
+    for _ in 0..escapes {
+        out.push_str("../");
+    }
+    out.push_str(&parts.join("/"));
+    out
+}
+
 /// Minimal glob matcher supporting a trailing `/**` (whole subtree), a trailing
 /// `/*` (direct children), a leading/trailing bare `*`, and exact/prefix match.
 fn matches_path(glob: &str, path: &str) -> bool {
+    // `**/x` also matches a root-level `x` (zero leading segments).
+    if let Some(rest) = glob.strip_prefix("**/") {
+        if matches_path(rest, path) {
+            return true;
+        }
+    }
     if let Some(rest) = glob.strip_suffix("/**") {
         return path == rest || path.starts_with(&format!("{}/", rest));
     }
@@ -78,6 +114,20 @@ fn star(p: &[u8], t: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deny_rules_survive_path_tricks() {
+        let p = PermissionPolicy {
+            allow_globs: vec!["src/**".into()],
+            deny_globs: vec!["**/*.env".into(), ".env".into()],
+        };
+        assert!(!p.permits(FsOp::Write, "src/../.env"));
+        assert!(!p.permits(FsOp::Write, ".env"));
+        assert!(!p.permits(FsOp::Write, "config/prod.env"));
+        assert!(!p.permits(FsOp::Write, "../outside/src/x.rs"));
+        assert!(p.permits(FsOp::Write, "src/lib.rs"));
+        assert!(p.permits(FsOp::Write, "src/./sub/../lib.rs"));
+    }
 
     #[test]
     fn read_allowed_by_default() {

@@ -215,12 +215,20 @@ fn process_stream_event(
                 .and_then(|index| usize::try_from(index).ok())
                 .unwrap_or(position);
             let pending = tool_calls.entry(index).or_default();
+            // OpenAI streams id/name fragments to concatenate, but some
+            // compatible proxies resend the full value on every chunk —
+            // appending those would yield "call_1call_1". A chunk equal to
+            // what we already have is a resend, not a fragment.
             if let Some(id) = call.get("id").and_then(Value::as_str) {
-                pending.id.push_str(id);
+                if pending.id != id {
+                    pending.id.push_str(id);
+                }
             }
             if let Some(function) = call.get("function") {
                 if let Some(name) = function.get("name").and_then(Value::as_str) {
-                    pending.name.push_str(name);
+                    if pending.name != name {
+                        pending.name.push_str(name);
+                    }
                 }
                 if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
                     pending.arguments.push_str(arguments);

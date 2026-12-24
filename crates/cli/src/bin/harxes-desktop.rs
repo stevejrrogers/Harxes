@@ -164,6 +164,10 @@ struct DesktopApp {
     startup_error: Option<String>,
     settings_open: bool,
     settings_draft: SettingsDraft,
+    /// Cached per settings-open (and per draft change): provider list and key
+    /// status, so the frame loop does no disk/keychain IO.
+    settings_providers: Vec<String>,
+    settings_key_cache: Option<(String, bool, bool, bool)>,
     settings_error: Option<String>,
     settings_notice: Option<String>,
     coding_mode: bool,
@@ -217,6 +221,8 @@ impl DesktopApp {
             startup_error: None,
             settings_open: false,
             settings_draft: SettingsDraft::default(),
+            settings_providers: Vec::new(),
+            settings_key_cache: None,
             settings_error: None,
             settings_notice: None,
             coding_mode: false,
@@ -555,6 +561,12 @@ impl DesktopApp {
 
     fn open_settings(&mut self) {
         self.refresh_copilot_auth_status();
+        let mut providers = compose::available_providers();
+        if !providers.iter().any(|id| id == "copilot") {
+            providers.push("copilot".into());
+        }
+        self.settings_providers = providers;
+        self.settings_key_cache = None;
         self.settings_draft = self.draft_for_provider(&self.provider_id);
         self.settings_error = None;
         self.settings_notice = None;
@@ -562,6 +574,7 @@ impl DesktopApp {
     }
 
     fn save_settings(&mut self) {
+        self.settings_key_cache = None;
         let id = self.settings_draft.provider_id.trim().to_ascii_lowercase();
         let model = self.settings_draft.model.trim().to_string();
         let api_key_env = self.settings_draft.api_key_env.trim().to_string();
@@ -728,21 +741,28 @@ impl DesktopApp {
         let mut remove_key = false;
         let mut start_copilot_login = false;
         let mut logout_copilot = false;
-        let mut available_providers = compose::available_providers();
-        if !available_providers.iter().any(|id| id == "copilot") {
-            available_providers.push("copilot".into());
-        }
+        let available_providers = self.settings_providers.clone();
         let copilot_selected = self.settings_draft.provider_id == "copilot";
         let copilot_connected = self.copilot_connected;
-        let legacy_copilot_token_saved = EnvSecretsVault.has_stored_secret(copilot::TOKEN_KEY);
-        let key_configured = !copilot_selected
-            && !self.settings_draft.api_key_env.is_empty()
-            && EnvSecretsVault
-                .get_secret(&self.settings_draft.api_key_env)
-                .is_some();
-        let key_saved = !copilot_selected
-            && !self.settings_draft.api_key_env.is_empty()
-            && EnvSecretsVault.has_stored_secret(&self.settings_draft.api_key_env);
+        // Keychain probes are cached per api_key_env; invalidated when the
+        // draft's env name changes or on open/save.
+        let env_name = self.settings_draft.api_key_env.clone();
+        let cache_stale = self
+            .settings_key_cache
+            .as_ref()
+            .map(|(cached_env, _, _, _)| *cached_env != env_name)
+            .unwrap_or(true);
+        if cache_stale {
+            let legacy = EnvSecretsVault.has_stored_secret(copilot::TOKEN_KEY);
+            let configured =
+                !env_name.is_empty() && EnvSecretsVault.get_secret(&env_name).is_some();
+            let saved = !env_name.is_empty() && EnvSecretsVault.has_stored_secret(&env_name);
+            self.settings_key_cache = Some((env_name.clone(), legacy, configured, saved));
+        }
+        let (_, legacy_copilot_token_saved, key_configured_raw, key_saved_raw) =
+            self.settings_key_cache.clone().unwrap_or_default();
+        let key_configured = !copilot_selected && key_configured_raw;
+        let key_saved = !copilot_selected && key_saved_raw;
 
         egui::Window::new("Settings")
             .id(egui::Id::new("desktop-settings"))
