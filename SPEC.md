@@ -434,8 +434,8 @@ Mọi phase đều phải đạt chung:
 - **Trạng thái đợt 2 (khó hơn, fixture Rust xuyên file):** 3/4 PASS —
   crossfile 50s (bug một module lộ qua hai module khác), multistep 73s
   (module mới + re-export + test), errorhandling 102s (đổi chữ ký sang
-  Result xuyên crate); apichange FAIL vì OpenAI content-filter 400 chặn
-  nhầm prompt rename (lỗi hạ tầng provider, không phải agent).
+  Result xuyên crate); apichange lần 1 vấp content-filter 400 của OpenAI,
+  reword prompt thì PASS 44s — cộng dồn 12/12.
 - **Trạng thái:** đợt 1 xong — 8/8 PASS (fix bug, feature, viết test,
   refactor, giải thích, tạo file mới, tìm kiếm, git commit) qua Copilot
   one-shot, chấm tự động. Chi tiết `docs/versus.md`. Fail hạ tầng duy nhất

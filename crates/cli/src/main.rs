@@ -36,8 +36,9 @@ struct Cli {
     #[arg(long)]
     model: Option<String>,
 
-    /// Resume an existing session by its saved id.
-    #[arg(long)]
+    /// Resume a saved session: `--resume <id>`, or bare `--resume` to pick
+    /// from a list of recent sessions.
+    #[arg(long, num_args = 0..=1, default_missing_value = "")]
     resume: Option<String>,
 
     /// List all saved sessions and exit.
@@ -226,6 +227,13 @@ fn run_repl(wiring: compose::Wiring, cli: &Cli) {
     let pid = make_pid(&wiring.borrow());
     let model = resolve_model(&wiring.borrow(), cli);
     let session_id = match &cli.resume {
+        Some(id) if id.is_empty() => match pick_session_interactively() {
+            Some(id) => id,
+            None => {
+                eprintln!("no session picked");
+                std::process::exit(1);
+            }
+        },
         Some(id) => id.clone(),
         None => format!(
             "sess-{}",
@@ -1114,6 +1122,44 @@ fn compact_transcript(
 
 /// Group a transcript into replay steps: each User/Assistant message (with
 /// its tool calls paired to results) is one step.
+/// Terminal picker for `--resume` without an id: lists recent sessions with
+/// a preview of the first user message and reads a number from stdin.
+fn pick_session_interactively() -> Option<String> {
+    let store = JsonSessionStore::new(compose::default_config_dir());
+    let ids = store.list();
+    if ids.is_empty() {
+        eprintln!("no saved sessions");
+        return None;
+    }
+    eprintln!("saved sessions:");
+    let shown: Vec<&String> = ids.iter().take(15).collect();
+    for (i, id) in shown.iter().enumerate() {
+        let (n, preview) = store
+            .load(id)
+            .map(|r| {
+                let first = r
+                    .transcript
+                    .iter()
+                    .find(|m| m.role == Role::User)
+                    .map(|m| m.content.chars().take(60).collect::<String>())
+                    .unwrap_or_default();
+                (r.transcript.len(), first.replace('\n', " "))
+            })
+            .unwrap_or((0, String::new()));
+        eprintln!("{:3}. {id}  ({n} msgs)  {preview}", i + 1);
+    }
+    eprint!("pick [1-{}]: ", shown.len());
+    use std::io::Write;
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).ok()?;
+    let n: usize = line.trim().parse().ok()?;
+    if n == 0 || n > shown.len() {
+        return None;
+    }
+    Some(shown[n - 1].clone())
+}
+
 /// Custom slash commands: `.harxes/commands/<name>.md` (project) then
 /// `~/.harxes/commands/<name>.md` (global); project wins on a name clash.
 /// The file body is the prompt; `$ARGUMENTS` is replaced with what follows

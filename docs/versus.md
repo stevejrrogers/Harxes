@@ -39,10 +39,10 @@ thành được — chúng được chọn ở mức "việc hằng ngày").
 |---|------|--------|-----------|---------|
 | 1 | Bug ở một module, lộ qua 2 module khác — tìm + sửa + test | PASS | 50s | |
 | 2 | Feature đa bước: module mới, re-export, dùng ở report, test mới, sửa bug cũ | PASS | 73s | |
-| 3 | Rename API xuyên crate | FAIL | 29s | OpenAI content-filter 400 chặn nhầm prompt — lỗi hạ tầng provider |
+| 3 | Rename API xuyên crate | PASS | 44s | lần 1 bị OpenAI content-filter 400 chặn nhầm cách diễn đạt prompt; reword thì qua |
 | 4 | Đổi chữ ký sang `Result` xuyên crate, cập nhật caller + test | PASS | 102s | |
 
-**Cộng dồn: 11/12 PASS**, cả hai fail-hạ-tầng đều ngoài agent.
+**Cộng dồn: 12/12 PASS** (2 lần vấp đều do hạ tầng — timeout và content-filter của provider — reword/chỉnh timeout là qua).
 
 ## Điều khiển website (MCP)
 
