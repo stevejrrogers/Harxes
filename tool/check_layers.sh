@@ -31,7 +31,7 @@ fi
 check app 'harxes-core-domain'
 
 # infra-*: core-domain (+ app nếu cần port của app), không lẫn nhau, không cli
-for c in infra-llm infra-shell infra-fs infra-auth infra-session; do
+for c in infra-llm infra-shell infra-fs infra-auth infra-session infra-mcp infra-web; do
   check "$c" 'harxes-core-domain|harxes-app'
 done
 

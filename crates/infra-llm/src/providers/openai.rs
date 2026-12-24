@@ -168,9 +168,26 @@ fn estimate_tokens(messages: &[Message], tools: &[ToolSpec]) -> u64 {
     ((message_bytes + tool_bytes).saturating_add(2) / 3) as u64
 }
 
+/// Hidden reasoning, under either of the names compatible providers use.
+fn reasoning_text(message: &Value) -> Option<&str> {
+    ["reasoning_content", "reasoning"]
+        .iter()
+        .find_map(|key| message.get(key)?.as_str())
+}
+
+/// Some models put their whole answer in the reasoning channel. Its end is
+/// where the answer is.
+fn answer_from_reasoning(reasoning: &str) -> String {
+    const MAX_CHARS: usize = 4_000;
+    let reasoning = reasoning.trim();
+    let skip = reasoning.chars().count().saturating_sub(MAX_CHARS);
+    reasoning.chars().skip(skip).collect()
+}
+
 fn process_stream_event(
     data: &str,
     content: &mut String,
+    reasoning: &mut String,
     tool_calls: &mut BTreeMap<usize, PendingToolCall>,
     usage: &mut Option<(u64, u64)>,
     on_delta: &TextDeltaSink,
@@ -200,12 +217,24 @@ fn process_stream_event(
     else {
         return Ok(());
     };
+    let cut_short = choice.get("finish_reason").and_then(Value::as_str) == Some("length");
+    if cut_short && !tool_calls.is_empty() {
+        return Err(LlmError::Request(
+            "response truncated at max_tokens mid tool call".into(),
+        ));
+    }
     let Some(delta) = choice.get("delta") else {
         return Ok(());
     };
+    if let Some(text) = reasoning_text(delta) {
+        reasoning.push_str(text);
+    }
     if let Some(text) = delta.get("content").and_then(Value::as_str) {
         content.push_str(text);
-        on_delta(text.to_string());
+        // Reported text rules out a retry, so an empty piece must not count.
+        if !text.is_empty() {
+            on_delta(text.to_string());
+        }
     }
     if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
         for (position, call) in calls.iter().enumerate() {
@@ -257,6 +286,10 @@ struct Choice {
 struct ResponseMessage {
     content: Option<String>,
     #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
+    #[serde(default)]
     tool_calls: Vec<ResponseToolCall>,
 }
 
@@ -271,8 +304,7 @@ struct ResponseFunction {
     arguments: String,
 }
 
-#[derive(serde::Deserialize)]
-#[derive(Default)]
+#[derive(serde::Deserialize, Default)]
 struct Usage {
     #[serde(default)]
     prompt_tokens: u64,
@@ -369,7 +401,13 @@ impl LlmPort for OpenAiClient {
                         "response truncated at max_tokens mid tool call".into(),
                     ));
                 }
-                let content = choice.message.content.unwrap_or_default();
+                let mut content = choice.message.content.unwrap_or_default();
+                if content.trim().is_empty() && choice.message.tool_calls.is_empty() {
+                    let reasoning = choice.message.reasoning_content;
+                    if let Some(text) = reasoning.or(choice.message.reasoning) {
+                        content = answer_from_reasoning(&text);
+                    }
+                }
                 let tool_calls = choice
                     .message
                     .tool_calls
@@ -438,18 +476,24 @@ impl LlmPort for OpenAiClient {
         }
 
         let mut content = String::new();
+        let mut reasoning = String::new();
         let mut pending_tools = BTreeMap::new();
         let mut reported_usage = None;
         crate::sse::read_data_events(response, |data| {
             process_stream_event(
                 data,
                 &mut content,
+                &mut reasoning,
                 &mut pending_tools,
                 &mut reported_usage,
                 &on_delta,
             )
         })
         .await?;
+        if content.trim().is_empty() && pending_tools.is_empty() && !reasoning.trim().is_empty() {
+            content = answer_from_reasoning(&reasoning);
+            on_delta(content.clone());
+        }
 
         let tool_calls = pending_tools
             .into_values()
@@ -496,6 +540,58 @@ mod tests {
     use serde_json::json;
     use std::sync::{Arc, Mutex};
 
+    #[tokio::test]
+    async fn an_answer_given_only_as_reasoning_is_kept() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.read(&mut [0; 4096]).await;
+            let event =
+                json!({"choices":[{"delta":{"content":"","reasoning_content":"It is 4."}}]});
+            let reply = format!("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\ndata: {event}\n\n");
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let deltas = Arc::new(Mutex::new(Vec::new()));
+        let captured = deltas.clone();
+        let reply = OpenAiClient::new(url, "key")
+            .generate_stream(
+                &ProviderId::new("p").unwrap(),
+                "m",
+                &[Message::new(Role::User, "2+2?")],
+                &[],
+                None,
+                Arc::new(move |text| captured.lock().unwrap().push(text)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.content, "It is 4.");
+        assert_eq!(*deltas.lock().unwrap(), ["It is 4."]);
+    }
+
+    #[test]
+    fn only_the_end_of_long_reasoning_is_kept() {
+        let text = format!("{}é", "x".repeat(5_000));
+        let answer = answer_from_reasoning(&text);
+        assert_eq!(answer.chars().count(), 4_000);
+        assert!(answer.ends_with('é'));
+    }
+
+    #[test]
+    fn a_tool_call_cut_short_is_an_error() {
+        let mut calls = BTreeMap::from([(0, PendingToolCall::default())]);
+        let result = process_stream_event(
+            &json!({"choices":[{"delta":{},"finish_reason":"length"}]}).to_string(),
+            &mut String::new(),
+            &mut String::new(),
+            &mut calls,
+            &mut None,
+            &(Arc::new(|_| {}) as TextDeltaSink),
+        );
+        assert!(result.is_err());
+    }
+
     #[test]
     fn assembles_streamed_text_tool_calls_and_reported_usage() {
         let mut content = String::new();
@@ -508,6 +604,7 @@ mod tests {
         process_stream_event(
             &json!({"choices":[{"delta":{"content":"Hello "}}]}).to_string(),
             &mut content,
+            &mut String::new(),
             &mut tool_calls,
             &mut usage,
             &on_delta,
@@ -516,6 +613,7 @@ mod tests {
         process_stream_event(
             &json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_","function":{"name":"workspace_","arguments":"{\"path\":"}}]}}]}).to_string(),
             &mut content,
+            &mut String::new(),
             &mut tool_calls,
             &mut usage,
             &on_delta,
@@ -524,6 +622,7 @@ mod tests {
         process_stream_event(
             &json!({"choices":[{"delta":{"content":"world","tool_calls":[{"index":0,"id":"1","function":{"name":"read","arguments":"\"src/lib.rs\"}"}}]}}]}).to_string(),
             &mut content,
+            &mut String::new(),
             &mut tool_calls,
             &mut usage,
             &on_delta,
@@ -532,6 +631,7 @@ mod tests {
         process_stream_event(
             &json!({"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3}}).to_string(),
             &mut content,
+            &mut String::new(),
             &mut tool_calls,
             &mut usage,
             &on_delta,

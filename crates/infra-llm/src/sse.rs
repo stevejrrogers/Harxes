@@ -1,15 +1,31 @@
 use harxes_core_domain::ports::LlmError;
 
+/// A provider can stop mid-reply without closing the connection.
+const IDLE: std::time::Duration = std::time::Duration::from_secs(150);
+
 pub(crate) async fn read_data_events(
+    response: reqwest::Response,
+    on_data: impl FnMut(&str) -> Result<(), LlmError>,
+) -> Result<(), LlmError> {
+    read_events(response, IDLE, on_data).await
+}
+
+async fn read_events(
     mut response: reqwest::Response,
+    idle: std::time::Duration,
     mut on_data: impl FnMut(&str) -> Result<(), LlmError>,
 ) -> Result<(), LlmError> {
     let mut buffer = Vec::new();
     let mut data_lines: Vec<Vec<u8>> = Vec::new();
 
-    while let Some(chunk) = response
-        .chunk()
+    while let Some(chunk) = tokio::time::timeout(idle, response.chunk())
         .await
+        .map_err(|_| {
+            LlmError::Request(format!(
+                "the provider stopped sending for {}s mid-reply",
+                idle.as_secs()
+            ))
+        })?
         .map_err(|error| LlmError::Request(format!("stream read error: {error}")))?
     {
         buffer.extend_from_slice(&chunk);
@@ -69,6 +85,32 @@ fn dispatch_event(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn a_silent_provider_ends_the_reply_with_an_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.read(&mut [0; 2048]).await;
+            let reply = "HTTP/1.1 200 OK\r\ncontent-length: 99\r\n\r\ndata: one\n\n";
+            stream.write_all(reply.as_bytes()).await.unwrap();
+            // Keep the connection open without sending the rest.
+            std::future::pending::<()>().await;
+        });
+        let response = reqwest::get(url).await.unwrap();
+        let mut events = Vec::new();
+        let idle = std::time::Duration::from_millis(200);
+        let result = super::read_events(response, idle, |event| {
+            events.push(event.to_string());
+            Ok(())
+        })
+        .await;
+        server.abort();
+        assert_eq!(events, ["one"]);
+        assert!(result.unwrap_err().to_string().contains("stopped sending"));
+    }
+
     #[test]
     fn dispatches_data_lines_and_ignores_event_metadata() {
         let mut lines = Vec::new();

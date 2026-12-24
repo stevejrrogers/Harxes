@@ -120,6 +120,35 @@ struct ContentBlock {
 struct Usage {
     input_tokens: u64,
     output_tokens: u64,
+    #[serde(default)]
+    cache_creation_input_tokens: Option<u64>,
+    #[serde(default)]
+    cache_read_input_tokens: Option<u64>,
+}
+
+/// Mark the end of the system prompt and of the conversation as cacheable, so
+/// each step of a turn pays full price only for what is new. The first mark
+/// covers the tools too: they come before the system prompt.
+fn with_cache_marks(body: &RequestBody) -> Result<Value, LlmError> {
+    let mut body = serde_json::to_value(body)
+        .map_err(|error| LlmError::Request(format!("invalid request: {error}")))?;
+    let mark = serde_json::json!({ "type": "ephemeral" });
+    if let Some(system) = body["system"].as_str().filter(|text| !text.is_empty()) {
+        body["system"] =
+            serde_json::json!([{ "type": "text", "text": system, "cache_control": mark }]);
+    }
+    let last = body["messages"]
+        .as_array_mut()
+        .and_then(|messages| messages.last_mut())
+        .and_then(|message| message["content"].as_array_mut())
+        .and_then(|content| content.last_mut());
+    if let Some(block) = last {
+        // Empty text cannot carry a mark.
+        if block["type"] == "tool_result" || block["text"].as_str().is_some_and(|t| !t.is_empty()) {
+            block["cache_control"] = mark;
+        }
+    }
+    Ok(body)
 }
 
 #[derive(Default)]
@@ -164,8 +193,15 @@ fn process_stream_event(
             *input_tokens = value
                 .get("message")
                 .and_then(|message| message.get("usage"))
-                .and_then(|usage| usage.get("input_tokens"))
-                .and_then(Value::as_u64);
+                .and_then(|usage| {
+                    // `input_tokens` leaves out what the cache handled.
+                    let count = |key: &str| usage.get(key).and_then(Value::as_u64);
+                    Some(
+                        count("input_tokens")?
+                            + count("cache_creation_input_tokens").unwrap_or(0)
+                            + count("cache_read_input_tokens").unwrap_or(0),
+                    )
+                });
         }
         Some("content_block_start") => {
             if let (Some(index), Some(block)) = (
@@ -217,6 +253,14 @@ fn process_stream_event(
             }
         }
         Some("message_delta") => {
+            let stop = value.pointer("/delta/stop_reason").and_then(Value::as_str);
+            // A tool call cut short is broken JSON, and would make every later
+            // request with this history fail.
+            if stop == Some("max_tokens") && !tool_calls.is_empty() {
+                return Err(LlmError::Request(
+                    "response truncated at max_tokens mid tool call".into(),
+                ));
+            }
             *output_tokens = value
                 .get("usage")
                 .and_then(|usage| usage.get("output_tokens"))
@@ -237,7 +281,8 @@ fn process_stream_event(
     Ok(())
 }
 
-const DEFAULT_MAX_TOKENS: u32 = 4096;
+/// Enough for a large file in one `Write`; every current model allows it.
+const DEFAULT_MAX_TOKENS: u32 = 32_000;
 
 /// Anthropic Messages API driven adapter.
 pub struct AnthropicClient {
@@ -312,7 +357,7 @@ impl LlmPort for AnthropicClient {
             .header("x-api-key", &self.api_key)
             .header("anthropic-version", "2023-06-01")
             .header("content-type", "application/json")
-            .json(&body)
+            .json(&with_cache_marks(&body)?)
             .send()
             .await;
 
@@ -379,7 +424,12 @@ impl LlmPort for AnthropicClient {
         }
         Ok(AgentResponse {
             content: text.join("\n"),
-            usage: TokenUsage::new(rb.usage.input_tokens, rb.usage.output_tokens),
+            usage: TokenUsage::new(
+                rb.usage.input_tokens
+                    + rb.usage.cache_creation_input_tokens.unwrap_or(0)
+                    + rb.usage.cache_read_input_tokens.unwrap_or(0),
+                rb.usage.output_tokens,
+            ),
             tool_calls,
         })
     }
@@ -426,7 +476,7 @@ impl LlmPort for AnthropicClient {
             .header("anthropic-version", "2023-06-01")
             .header("content-type", "application/json")
             .header("accept", "text/event-stream")
-            .json(&body)
+            .json(&with_cache_marks(&body)?)
             .send()
             .await
             .map_err(|error| LlmError::Request(format!("transport error: {error}")))?;
@@ -530,6 +580,50 @@ mod tests {
     }
 
     #[test]
+    fn system_prompt_and_last_block_are_marked_for_caching() {
+        let messages = [
+            Message::new(Role::User, "a"),
+            Message::tool_result("1", "b"),
+        ];
+        let body = |system| RequestBody {
+            model: "m",
+            max_tokens: 1,
+            system,
+            messages: messages
+                .iter()
+                .map(|m| to_api_message(m).unwrap())
+                .collect(),
+            temperature: None,
+            tools: Vec::new(),
+            stream: true,
+        };
+        let sent = with_cache_marks(&body(Some("sys"))).unwrap();
+        let mark = json!({"type": "ephemeral"});
+        assert_eq!(sent["system"][0]["text"], "sys");
+        assert_eq!(sent["system"][0]["cache_control"], mark);
+        assert_eq!(sent["messages"][1]["content"][0]["cache_control"], mark);
+        assert!(sent["messages"][0]["content"][0]
+            .get("cache_control")
+            .is_none());
+        assert!(with_cache_marks(&body(None)).unwrap()["system"].is_null());
+    }
+
+    #[test]
+    fn a_tool_call_cut_short_is_an_error() {
+        let mut calls = BTreeMap::from([(0, PendingToolCall::default())]);
+        let event = json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":5}});
+        let result = process_stream_event(
+            &event.to_string(),
+            &mut String::new(),
+            &mut calls,
+            &mut None,
+            &mut None,
+            &(Arc::new(|_| {}) as TextDeltaSink),
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
     fn assembles_streamed_text_tool_input_and_usage() {
         let mut content = String::new();
         let mut tool_calls = BTreeMap::new();
@@ -540,7 +634,7 @@ mod tests {
         let on_delta: TextDeltaSink = Arc::new(move |text| captured.lock().unwrap().push(text));
 
         for event in [
-            json!({"type":"message_start","message":{"usage":{"input_tokens":11}}}),
+            json!({"type":"message_start","message":{"usage":{"input_tokens":1,"cache_read_input_tokens":8,"cache_creation_input_tokens":2}}}),
             json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tool-1","name":"workspace_read","input":{}}}),
             json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}),
             json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"src/lib.rs\"}"}}),

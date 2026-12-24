@@ -8,16 +8,22 @@ compile sạch; `core-domain` không phụ thuộc infra.
 
 ---
 
-## Baseline (hiện tại)
+## Baseline (24/12/2026, nhánh `desktop-and-terminal`)
 
-- **core-domain**: entities (`Agent`, `Tool`, `ToolKind`), value objects (`Message`, `Role`, `ProviderId`, `ModelId`, `TokenUsage`), ports (`LlmPort`, `ShellPort`, `FileSystemPort`, `ConfigStorePort`, `SecretsVaultPort`)
-- **app**: usecase duy nhất `AgentRunner::run_turn()` (1 lượt LLM); service static `ProviderRegistry` (Anthropic + OpenAI)
-- **infra-shell**: stub -> tokio command shell
-- **infra-auth**: đọc API key từ env vars
-- **infra-session**: config JSON trên disk
-- **cli**: chỉ in banner, chưa wiring
+Đã có:
+- Hai giao diện dùng chung một lõi chat: app desktop (egui) và terminal (ratatui).
+- Vòng lặp agent: Bash, Read (đọc theo khúc), Write, Edit, Search, Agent, Todo, Fetch, WebSearch, MCP.
+- Bốn chế độ quyền, xem diff trước khi ghi, hoàn tác, tiếp tục/tua lại chat, nén ngữ cảnh, ngân sách.
+- Provider: Anthropic, OpenAI và endpoint tương thích, GitHub Copilot.
 
-Thiếu: không có `.git`; chưa adapter LLM thật; Shell/Fs chưa implement; không streaming, không tool-loop.
+Còn thua Claude Code:
+- Chưa có số đo trên việc thật; mọi so sánh hiện nay là cảm nhận.
+- Chưa có ảnh đầu vào, plugin, IDE, điều khiển trình duyệt hay máy ảo dựng sẵn.
+- Lệnh chạy không có sandbox; chỉ dựa vào hỏi quyền.
+- App desktop từng đứng khung hình khi máy quá tải; tin nhắn xếp hàng phải chờ theo.
+- Copilot chạy vòng lặp riêng, nên tính năng của lõi không tự có ở đó.
+
+Phase 1–5 bên dưới là kế hoạch ban đầu, phần lớn đã xong. Việc tiếp theo bắt đầu từ Phase 6.
 
 ---
 
@@ -98,6 +104,95 @@ Tasks:
 4. Cân nhắc telemetry/cost report tóm tắt mỗi phiên.
 
 Done khi: sửa file theo từng hunk có review; UX chững chạc như Claude Code.
+
+---
+
+## Phase 6 — Gộp hai lõi
+
+GitHub `main` có 58 commit phát triển riêng từ 09/08. Chuyển từng tính năng, có test, rồi mới ghi nhận merge.
+
+- [x] Fetch và WebSearch, hỏi quyền theo từng trang; không tự theo chuyển hướng sang trang khác.
+- [x] Công cụ MCP phải được cho phép trước khi chạy.
+- [x] Read theo khúc (`offset`, `limit`).
+- [x] Cache prompt của Anthropic, đếm đúng token đã cache.
+- [x] Bốn commit của Kyro.PM.BOT: lấy ngắt luồng im 150 giây, giữ câu trả lời nằm trong phần suy luận, báo model khi sắp hết bước. Bỏ phần gửi trích đoạn code theo sự kiện, vì giao diện mới đã hiện diff đầy đủ.
+- [ ] Tính giá token cache theo đúng đơn giá (hiện tính như token thường, nên báo cao hơn thật).
+- [ ] Glob; gợi ý đoạn gần giống khi Edit không khớp.
+- [ ] Model dự phòng; chờ 429 theo `retry-after`; lỗi 5xx báo sớm.
+- [ ] Rút gọn kết quả công cụ cũ khi gửi lại.
+- [ ] Mức suy luận (thấp, vừa, cao); ảnh đầu vào.
+- [x] Skills theo yêu cầu: bản trong máy đã có sẵn.
+- [ ] Đưa Fetch và WebSearch sang đường Copilot.
+- [ ] Hooks theo tên công cụ; mẫu lệnh cho phép và cấm.
+- [ ] Quyết định giữ hay bỏ `harxes-core` (lõi nhúng).
+
+Done khi: mỗi tính năng của `main` được chuyển hoặc ghi lý do bỏ; merge xong; toàn bộ test qua.
+
+---
+
+## Phase 7 — Đo thật với Claude Code
+
+1. Bộ 20 việc lấy từ repo thật: sửa lỗi, thêm tính năng, refactor, đọc hiểu; mỗi việc có test chấm tự động.
+2. Chạy Harxes và Claude Code cùng model, cùng repo, mỗi việc 3 lần.
+3. Ghi tỉ lệ đạt, thời gian, token, chi phí, số lần phải hỏi quyền.
+4. Sửa từ việc thua nhiều nhất trước.
+
+Done khi: có bảng số trong `docs/versus.md`; tỉ lệ đạt không thấp hơn Claude Code.
+
+---
+
+## Phase 8 — Không bao giờ mất việc
+
+1. Đưa hàng đợi tin nhắn ra khỏi luồng vẽ, để khung hình đứng vẫn chạy tiếp.
+2. Tắt ngang giữa lượt: mở lại thấy đủ các bước đã xong và nút chạy tiếp.
+3. Mở app và terminal dưới 1 giây; Copilot khởi động ngầm.
+4. Chat 2.000 tin nhắn vẫn cuộn mượt.
+
+Done khi: có test tắt tiến trình ở giữa lượt mà không mất bước nào; có số đo cho mục 3 và 4.
+
+---
+
+## Phase 9 — An toàn hơn hỏi quyền
+
+1. Sandbox lệnh trên macOS và Linux: chỉ ghi trong workspace, mạng tắt mặc định.
+2. Lệnh nằm gọn trong sandbox chạy không cần hỏi; vượt ra mới hỏi.
+3. Điểm khôi phục tự động trước mỗi lượt, gồm cả thay đổi do lệnh gây ra.
+
+Done khi: bộ test thử ghi ra ngoài và gọi mạng đều bị chặn; số lần hỏi giảm rõ ở bộ đo Phase 7.
+
+---
+
+## Phase 10 — Điều khiển trình duyệt và thiết bị
+
+1. Trình duyệt: mở trang, đọc, bấm, gõ, chụp màn hình, đọc console.
+2. Android qua `adb`; iOS Simulator qua `simctl`.
+3. Ảnh chụp hiện ngay trong chat ở app desktop.
+4. Quyền theo từng trang và từng thiết bị; không tự nhập mật khẩu hay thanh toán.
+
+Cần có ảnh đầu vào (Phase 6) trước.
+Done khi: agent tự sửa một lỗi giao diện web và một lỗi app Android, rồi tự chụp ảnh chứng minh.
+
+---
+
+## Phase 11 — Mở rộng
+
+1. Plugin gồm lệnh, skill, hook, MCP; cài và gỡ bằng một lệnh.
+2. Tiện ích VS Code dùng chung chat với app và terminal.
+3. Đọc được `CLAUDE.md`, `.claude/skills`, `.claude/commands` có sẵn để chuyển sang không mất gì.
+
+Done khi: một repo đang dùng Claude Code mở bằng Harxes chạy được ngay.
+
+---
+
+## Phase 12 — Những thứ Claude Code không tập trung
+
+1. Chọn model theo việc: model rẻ để tìm kiếm, model mạnh để sửa; đổi provider giữa chat.
+2. Chạy song song nhiều cách giải trong worktree riêng, tự chấm bằng test, giữ bản tốt nhất.
+3. Rẽ nhánh từ bất kỳ bước nào và so hai nhánh cạnh nhau.
+4. Chi phí hiện theo từng bước, kèm dự báo trước khi chạy việc lớn.
+5. Bắt đầu ở app, làm tiếp ở terminal ngay giữa lượt.
+
+Done khi: từng mục có số đo cho thấy lợi hơn, không chỉ có thêm nút.
 
 ---
 

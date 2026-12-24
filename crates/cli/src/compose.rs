@@ -294,6 +294,7 @@ pub fn assemble_with_workspace(
         .with_bash_approval(require_bash_approval)
         .with_write_approval(tools_enabled)
         .with_tool_hooks(config.pre_tool_hook.clone(), config.post_tool_hook.clone());
+    agent_loop = agent_loop.with_tool_backend(Arc::new(harxes_infra_web::WebBackend::default()));
     // MCP servers: ~/.harxes/mcp.json (and a project-local .harxes/mcp.json wins).
     if let Some(cfg) = load_mcp_config() {
         if !cfg.servers.is_empty() {
@@ -607,6 +608,14 @@ impl harxes_core_domain::ports::PermissionDecider for GateDecider {
     fn decide_write_with_preview(&self, path: &str, preview: &str) -> bool {
         self.gate
             .request_edit(&format!("Review proposed change to {path}:\n{preview}"))
+    }
+    fn decide_tool(&self, approval: &harxes_core_domain::ports::ToolApproval) -> bool {
+        let key = &approval.allow_key;
+        if self.allowed_commands.lock().unwrap().contains(key) {
+            return true;
+        }
+        self.gate
+            .request_with_command(&approval.description, Some(key.clone()))
     }
     fn decide_bash(&self, command: &str) -> bool {
         if is_read_only(command) {

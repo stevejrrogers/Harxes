@@ -12,4 +12,9 @@ pub trait PermissionDecider: Send + Sync {
     }
     /// Called before running a command flagged as potentially dangerous.
     fn decide_bash(&self, command: &str) -> bool;
+    /// Called before an external tool (MCP, web) runs. Refused unless the
+    /// caller knows how to ask.
+    fn decide_tool(&self, _approval: &super::ToolApproval) -> bool {
+        false
+    }
 }

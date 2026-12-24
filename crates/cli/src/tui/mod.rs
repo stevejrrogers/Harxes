@@ -155,7 +155,8 @@ impl Approval {
                 options.push("Yes, and accept all edits in this chat".into());
             }
             (RequestKind::Command, Some(word)) => {
-                options.push(format!("Yes, and never ask again for {word}"));
+                let subject = crate::steps::allow_subject(word);
+                options.push(format!("Yes, and never ask again for {subject}"));
             }
             _ => {}
         }

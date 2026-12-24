@@ -1672,6 +1672,7 @@ dependencies = [
  "harxes-infra-mcp",
  "harxes-infra-session",
  "harxes-infra-shell",
+ "harxes-infra-web",
  "ratatui",
  "rfd",
  "serde_json",
@@ -1719,6 +1720,7 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -1748,6 +1750,17 @@ dependencies = [
  "async-trait",
  "harxes-core-domain",
  "libc",
+ "tokio",
+]
+
+[[package]]
+name = "harxes-infra-web"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "harxes-core-domain",
+ "reqwest 0.12.28",
+ "serde_json",
  "tokio",
 ]
 

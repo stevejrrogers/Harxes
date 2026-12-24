@@ -51,6 +51,9 @@ pub enum ParsedArgs {
     },
     Read {
         path: String,
+        /// First line to return, counting from 1.
+        offset: usize,
+        limit: usize,
     },
     Write {
         path: String,
@@ -140,6 +143,9 @@ pub fn parse_todo(raw: &str) -> Option<Vec<TodoItem>> {
         .collect()
 }
 
+/// Lines `Read` returns when the model gives no limit.
+const READ_LINES: usize = 2_000;
+
 /// Longest tool output handed to the model, in characters.
 const MAX_TOOL_OUTPUT: usize = 30_000;
 
@@ -171,11 +177,13 @@ pub fn all_tool_specs() -> Vec<ToolSpec> {
                 "required": ["command"],
                 "additionalProperties": false
             })),
-        ToolSpec::new("Read", "Read a file from disk by path.")
+        ToolSpec::new("Read", "Read a file from disk by path. Long files come in parts: pass offset and limit to read a given range of lines.")
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string" }
+                    "path": { "type": "string" },
+                    "offset": { "type": "integer", "minimum": 1, "description": "First line to read, counting from 1." },
+                    "limit": { "type": "integer", "minimum": 1, "description": "Most lines to return; 2000 when left out." }
                 },
                 "required": ["path"],
                 "additionalProperties": false
@@ -260,9 +268,18 @@ pub fn parse_args(tool: ToolId, raw: &str) -> ParsedArgs {
                     };
                 }
                 ToolId::Read => {
+                    let number = |key: &str, default: usize| {
+                        obj.get(key)
+                            .and_then(serde_json::Value::as_u64)
+                            .and_then(|value| usize::try_from(value).ok())
+                            .unwrap_or(default)
+                            .max(1)
+                    };
                     return match obj.get("path").and_then(|x| x.as_str()) {
                         Some(path) => ParsedArgs::Read {
                             path: path.to_string(),
+                            offset: number("offset", 1),
+                            limit: number("limit", READ_LINES),
                         },
                         None => ParsedArgs::Invalid {
                             reason: "Read requires a string 'path' argument".into(),
@@ -337,6 +354,8 @@ pub fn parse_args(tool: ToolId, raw: &str) -> ParsedArgs {
         },
         ToolId::Read => ParsedArgs::Read {
             path: raw.trim().to_string(),
+            offset: 1,
+            limit: READ_LINES,
         },
         ToolId::Write => {
             let (path, content) = match raw.split_once('\n') {
@@ -410,7 +429,14 @@ mod tests {
     #[test]
     fn parse_plain_string_fallback() {
         match parse_args(ToolId::Read, "src/main.rs") {
-            ParsedArgs::Read { path } => assert_eq!(path, "src/main.rs"),
+            ParsedArgs::Read {
+                path,
+                offset,
+                limit,
+            } => {
+                assert_eq!(path, "src/main.rs");
+                assert_eq!((offset, limit), (1, READ_LINES));
+            }
             _ => panic!(),
         }
     }

@@ -286,6 +286,7 @@ fn tool_body(
     let Some(output) = output else {
         return vec![note("Running…".into())];
     };
+    let output = steps::shown_output(output);
     match call.name.as_str() {
         "Edit" if !failed => {
             let diff = steps::edit_diff(&call.arguments);

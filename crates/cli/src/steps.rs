@@ -47,7 +47,29 @@ pub fn describe_approval(description: &str) -> (String, String) {
             }
         }
     }
+    if let Some(url) = description.strip_prefix("fetch ") {
+        return ("Open this page?".into(), url.into());
+    }
+    if let Some(query) = description.strip_prefix("search the web for ") {
+        return ("Search the web?".into(), query.into());
+    }
     ("Allow this action?".into(), description.into())
+}
+
+/// A step's output without the parts meant only for the model.
+pub fn shown_output(output: &str) -> &str {
+    output
+        .strip_prefix(harxes_core_domain::ports::WEB_NOTICE)
+        .unwrap_or(output)
+}
+
+/// What an "always allow" answer covers, in words.
+pub fn allow_subject(key: &str) -> String {
+    match key.strip_prefix("web:") {
+        Some(site) => format!("pages on {site}"),
+        None if key == "WebSearch" => "web searches".into(),
+        None => key.into(),
+    }
 }
 
 /// How far along a checklist is.
@@ -119,6 +141,14 @@ mod tests {
             "echo \"hi\""
         );
         assert_eq!(describe_approval("mcp thing\nz").1, "mcp thing\nz");
+        assert_eq!(
+            describe_approval("fetch https://docs.rs/"),
+            ("Open this page?".into(), "https://docs.rs/".into())
+        );
+        assert_eq!(allow_subject("web:docs.rs"), "pages on docs.rs");
+        assert_eq!(allow_subject("cargo"), "cargo");
+        let page = format!("{}Hi", harxes_core_domain::ports::WEB_NOTICE);
+        assert_eq!(shown_output(&page), "Hi");
     }
 
     #[test]

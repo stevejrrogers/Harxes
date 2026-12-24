@@ -164,9 +164,10 @@ impl DesktopApp {
                             self.chat.set_mode(PermissionMode::AcceptEdits);
                         }
                     } else if let Some(word) = gate.pending_command_word() {
-                        let label = format!("Always allow {word}");
+                        let subject = crate::steps::allow_subject(&word);
+                        let label = format!("Always allow {subject}");
                         if widgets::button(ui, &label, Kind::Secondary, true)
-                            .on_hover_text(format!("Never ask again before running {word}"))
+                            .on_hover_text(format!("Never ask again for {subject}"))
                             .clicked()
                         {
                             self.always_allow(word);
@@ -355,6 +356,8 @@ fn describe_tool(name: &str, arguments: &str) -> (Icon, String, String) {
         "Write" => (Icon::Pencil, "Wrote".into(), arg(&["path"])),
         "Edit" => (Icon::Pencil, "Edited".into(), arg(&["path"])),
         "Search" => (Icon::Search, "Searched".into(), arg(&["query"])),
+        "Fetch" => (Icon::File, "Fetched".into(), arg(&["url"])),
+        "WebSearch" => (Icon::Search, "Searched the web".into(), arg(&["query"])),
         "Todo" => {
             let items = parse_todo(arguments).unwrap_or_default();
             (Icon::Check, "Checklist".into(), progress(&items))
@@ -378,6 +381,8 @@ fn tool_card(ui: &mut egui::Ui, call: &ToolCall, output: Option<&str>, live: boo
         // Nothing has changed yet, or it did not work.
         "Bash" => "Run".into(),
         "Search" => "Search".into(),
+        "WebSearch" => "Search the web".into(),
+        "Fetch" => "Fetch".into(),
         "Edit" | "Write" => call.name.clone(),
         _ => done,
     };
@@ -471,6 +476,7 @@ fn tool_card(ui: &mut egui::Ui, call: &ToolCall, output: Option<&str>, live: boo
 }
 
 fn tool_details(ui: &mut egui::Ui, call: &ToolCall, output: &str) {
+    let output = steps::shown_output(output);
     let args: serde_json::Value = serde_json::from_str(&call.arguments).unwrap_or_default();
     let arg = |key: &str| args.get(key).and_then(|value| value.as_str());
     match (
@@ -495,7 +501,7 @@ fn tool_details(ui: &mut egui::Ui, call: &ToolCall, output: &str) {
                 .map_or("text", |(_, extension)| extension);
             markdown::code_block(ui, language, content);
         }
-        ("Read" | "Search", ..) => {}
+        ("Read" | "Search" | "Fetch" | "WebSearch", ..) => {}
         _ => {
             let pretty = serde_json::to_string_pretty(&args).unwrap_or_default();
             markdown::code_block(ui, "json", &pretty);

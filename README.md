@@ -19,7 +19,8 @@ cargo build --release
 | Hard budget | `--budget 2` / `/budget 2`: real per-model pricing, the loop stops mid-run at the cap, warns at 80%. Unknown models priced at the highest tier. |
 | Session replay & fork | `harxes --replay <id>` steps through a session; `f` forks at any step into a resumable session. |
 | Parallel tools & subagents | Tool calls in one turn run concurrently; the `Agent` tool spawns isolated subagents that inherit the remaining budget. |
-| MCP | `.harxes/mcp.json` (or `~/.harxes/mcp.json`) plugs stdio MCP servers into every provider path, Copilot included. |
+| Web | `Fetch` reads a page as text and `WebSearch` searches without a key. Both ask first; allow a site once or always. API-key providers only for now. |
+| MCP | `.harxes/mcp.json` (or `~/.harxes/mcp.json`) plugs stdio MCP servers into every provider path, Copilot included. Each tool asks before it runs. |
 | Hooks | `pre_tool_hook` / `post_tool_hook` in config; a non-zero pre-hook exit blocks the tool. |
 | Skills & commands | `.harxes/skills/<name>/SKILL.md` (progressive disclosure) and `.harxes/commands/<name>.md` → `/name args`. |
 | Safety | Permission modes (ask, accept edits, plan, skip) and per-command allow lists, colored diffs, fail-closed approvals, workspace-confined writes, `/revert` file checkpoints, `/undo` transcript rollback. |

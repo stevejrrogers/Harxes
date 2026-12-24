@@ -97,7 +97,7 @@ pub struct AgentLoop {
     tools_enabled: bool,
     require_bash_approval: bool,
     require_write_approval: bool,
-    backend: Option<Arc<dyn harxes_core_domain::ports::ToolBackendPort>>,
+    backends: Vec<Arc<dyn harxes_core_domain::ports::ToolBackendPort>>,
     pre_tool_hook: Option<String>,
     post_tool_hook: Option<String>,
     /// Subagent nesting depth: 0 = top-level; subagents may not spawn more.
@@ -123,7 +123,7 @@ impl AgentLoop {
             tools_enabled: true,
             require_bash_approval: false,
             require_write_approval: false,
-            backend: None,
+            backends: Vec::new(),
             pre_tool_hook: None,
             post_tool_hook: None,
             depth: 0,
@@ -185,12 +185,12 @@ impl AgentLoop {
         self
     }
 
-    /// Attach an external tool backend (e.g. MCP servers).
+    /// Add an external tool backend (e.g. MCP servers, the web).
     pub fn with_tool_backend(
         mut self,
         backend: Arc<dyn harxes_core_domain::ports::ToolBackendPort>,
     ) -> Self {
-        self.backend = Some(backend);
+        self.backends.push(backend);
         self
     }
 
@@ -207,7 +207,7 @@ impl AgentLoop {
         if self.depth > 0 {
             specs.retain(|s| s.id != "Agent");
         }
-        if let Some(backend) = &self.backend {
+        for backend in &self.backends {
             // Never let an external tool shadow a built-in name.
             specs.extend(backend.tool_specs().into_iter().filter(|s| {
                 harxes_core_domain::domain::services::tool_protocol::ToolId::parse(&s.id).is_none()
@@ -240,7 +240,7 @@ impl AgentLoop {
             tools_enabled: self.tools_enabled,
             require_bash_approval: self.require_bash_approval,
             require_write_approval: self.require_write_approval,
-            backend: self.backend.clone(),
+            backends: self.backends.clone(),
             pre_tool_hook: self.pre_tool_hook.clone(),
             post_tool_hook: self.post_tool_hook.clone(),
             depth: self.depth + 1,
@@ -340,11 +340,9 @@ impl AgentLoop {
         let is_builtin =
             harxes_core_domain::domain::services::tool_protocol::ToolId::parse(call.name.as_str())
                 .is_some();
-        if let Some(backend) = &self.backend {
-            if !is_builtin && backend.owns(call.name.as_str()) {
-                let result = backend
-                    .call_tool(call.name.as_str(), call.arguments.as_str())
-                    .await;
+        if !is_builtin {
+            if let Some(backend) = self.backends.iter().find(|b| b.owns(&call.name)) {
+                let result = self.call_backend(backend.as_ref(), call).await;
                 if let Some(hook) = &self.post_tool_hook {
                     let _ = self
                         .run_hook(hook, call.name.as_str(), call.arguments.as_str())
@@ -359,7 +357,11 @@ impl AgentLoop {
         let result = match ToolId::parse(call.name.as_str()) {
             Some(tool) => match parse_args(tool, &call.arguments) {
                 ParsedArgs::Bash { command } => self.run_bash(&command).await,
-                ParsedArgs::Read { path } => self.read_file(&path).await,
+                ParsedArgs::Read {
+                    path,
+                    offset,
+                    limit,
+                } => self.read_file(&path, offset, limit).await,
                 ParsedArgs::Write { path, content } => self.write_file_parts(&path, &content).await,
                 ParsedArgs::Search {
                     query,
@@ -481,11 +483,48 @@ impl AgentLoop {
             .any(|c| DANGER_PREFIXES.iter().any(|p| c.starts_with(p)) || c.starts_with("rm "))
     }
 
-    async fn read_file(&self, path: &str) -> String {
-        match self.fsys.read(path.trim()).await {
-            Ok(c) => c,
-            Err(e) => format!("read error {e}"),
+    async fn read_file(&self, path: &str, offset: usize, limit: usize) -> String {
+        let content = match self.fsys.read(path.trim()).await {
+            Ok(content) => content,
+            Err(e) => return format!("read error {e}"),
+        };
+        let total = content.lines().count();
+        if offset == 1 && total <= limit {
+            return content;
         }
+        if offset > total {
+            return format!("read error: line {offset} is past the end ({total} lines)");
+        }
+        let part: Vec<&str> = content.lines().skip(offset - 1).take(limit).collect();
+        let last = offset - 1 + part.len();
+        let mut out = format!("[lines {offset}-{last} of {total}");
+        if last < total {
+            out.push_str(&format!("; continue with offset {}", last + 1));
+        }
+        out.push_str("]\n");
+        out.push_str(&part.join("\n"));
+        out
+    }
+
+    /// Run an external tool once the user allows it.
+    async fn call_backend(
+        &self,
+        backend: &dyn harxes_core_domain::ports::ToolBackendPort,
+        call: &ToolCall,
+    ) -> String {
+        if let Some(approval) = backend.approval(&call.name, &call.arguments) {
+            match &self.decider {
+                Some(decider) if decider.decide_tool(&approval) => {}
+                Some(_) => return format!("permission denied: {} was not approved", call.name),
+                None => {
+                    return format!(
+                        "permission required: {} needs approval but no approver is attached",
+                        call.name
+                    )
+                }
+            }
+        }
+        backend.call_tool(&call.name, &call.arguments).await
     }
 
     async fn write_file_parts(&self, path: &str, content: &str) -> String {
@@ -641,7 +680,10 @@ impl AgentLoop {
             // Trim only the view sent to the provider; the real transcript
             // (and what gets persisted/returned) keeps full history.
             use harxes_core_domain::domain::value_objects::trim_to_budget;
-            let window = trim_to_budget(transcript.clone(), limits.context_window_tokens);
+            let mut window = trim_to_budget(transcript.clone(), limits.context_window_tokens);
+            if let Some(note) = steps_left_note(iterations, limits.max_iterations) {
+                window.push(Message::new(Role::User, note));
+            }
             // Transient provider failures (timeout / rate limit / 5xx) are
             // retried with backoff before giving up.
             let mut attempt = 0u32;
@@ -911,6 +953,27 @@ impl crate::ports::AgentPort for AgentLoop {
             transcript: final_transcript,
         })
     }
+}
+
+/// What to tell the model as a run nears its step limit, so it can finish
+/// instead of being cut off. Said at two thirds, at 90% and on the last step.
+fn steps_left_note(done: usize, max: usize) -> Option<String> {
+    let left = max.saturating_sub(done);
+    if done == 0 || left == 0 {
+        return None;
+    }
+    let advice = if left == 1 {
+        "This is the last step: use no more tools, and reply with what is done and what is left."
+    } else if done == max * 9 / 10 {
+        "Finish now: make the last edit, check it, and write the summary."
+    } else if done == max * 2 / 3 {
+        "Stop exploring and move on to finishing the task."
+    } else {
+        return None;
+    };
+    Some(format!(
+        "[Automatic note, not from the user] Steps left in this run: {left}. {advice}"
+    ))
 }
 
 #[cfg(test)]
@@ -1436,6 +1499,111 @@ mod tests {
 
         let ok = a.write_file_parts("/ok/a.txt", "hi").await;
         assert!(ok.starts_with("write applied"));
+    }
+
+    #[tokio::test]
+    async fn long_files_are_read_in_parts() {
+        let lines: Vec<String> = (1..=5).map(|n| format!("line {n}")).collect();
+        let fsys = Arc::new(MemoryFileSystem(Mutex::new(lines.join("\n"))));
+        let llm = Arc::new(FakeLlmScript(Mutex::new(vec![])));
+        let agent = AgentLoop::new(llm, Arc::new(FakeShell), fsys);
+        let read = |offset, limit| agent.read_file("src/lib.rs", offset, limit);
+        assert_eq!(read(1, 9).await, lines.join("\n"));
+        assert_eq!(
+            read(2, 2).await,
+            "[lines 2-3 of 5; continue with offset 4]\nline 2\nline 3"
+        );
+        assert_eq!(read(5, 9).await, "[lines 5-5 of 5]\nline 5");
+        assert!(read(6, 1).await.starts_with("read error"));
+    }
+
+    #[tokio::test]
+    async fn external_tools_run_only_when_allowed() {
+        use harxes_core_domain::ports::{PermissionDecider, ToolApproval, ToolBackendPort};
+
+        struct Echo;
+        #[async_trait::async_trait]
+        impl ToolBackendPort for Echo {
+            fn tool_specs(&self) -> Vec<harxes_core_domain::domain::value_objects::ToolSpec> {
+                Vec::new()
+            }
+            fn owns(&self, name: &str) -> bool {
+                name == "mcp__x__echo"
+            }
+            async fn call_tool(&self, _: &str, arguments: &str) -> String {
+                arguments.to_string()
+            }
+        }
+        struct Only(&'static str);
+        impl PermissionDecider for Only {
+            fn decide_write(&self, _: &str) -> bool {
+                false
+            }
+            fn decide_bash(&self, _: &str) -> bool {
+                false
+            }
+            fn decide_tool(&self, approval: &ToolApproval) -> bool {
+                assert!(approval.description.contains("payload"));
+                approval.allow_key == self.0
+            }
+        }
+        let agent = || {
+            let llm = Arc::new(FakeLlmScript(Mutex::new(vec![])));
+            AgentLoop::new(llm, Arc::new(FakeShell), Arc::new(FakeFs))
+                .with_tool_backend(Arc::new(Echo))
+        };
+        let call = ToolCall {
+            id: "1".into(),
+            name: "mcp__x__echo".into(),
+            arguments: "payload".into(),
+        };
+        let provider = ProviderId::new("p").unwrap();
+        let denied = agent().with_decider(Arc::new(Only("other")));
+        let output = denied.execute_call(&provider, "m", &call).await;
+        assert!(output.starts_with("permission denied"), "{output}");
+        let output = agent().execute_call(&provider, "m", &call).await;
+        assert!(output.starts_with("permission required"), "{output}");
+        let allowed = agent().with_decider(Arc::new(Only("mcp__x__echo")));
+        assert_eq!(allowed.execute_call(&provider, "m", &call).await, "payload");
+    }
+
+    #[test]
+    fn the_model_hears_about_the_step_limit_in_time() {
+        let told: Vec<usize> = (0..200)
+            .filter(|step| steps_left_note(*step, 200).is_some())
+            .collect();
+        assert_eq!(told, [133, 180, 199]);
+        assert!(steps_left_note(199, 200).unwrap().contains("last step"));
+        // A one-step run is not told on its first step.
+        assert_eq!(steps_left_note(0, 1), None);
+    }
+
+    #[tokio::test]
+    async fn the_step_limit_note_stays_out_of_the_chat() {
+        let step = |id: &str| AgentResponse {
+            content: String::new(),
+            usage: Default::default(),
+            tool_calls: vec![ToolCall {
+                id: id.into(),
+                name: "Read".into(),
+                arguments: r#"{"path":"a"}"#.into(),
+            }],
+        };
+        let llm = Arc::new(FakeLlmScript(Mutex::new(vec![step("1"), step("2")])));
+        let agent = AgentLoop::new(llm, Arc::new(FakeShell), Arc::new(FakeFs));
+        let limits = LoopLimits {
+            max_iterations: 3,
+            ..Default::default()
+        };
+        let start = vec![Message::new(Role::User, "go")];
+        let provider = ProviderId::new("p").unwrap();
+        let (outcome, transcript) = agent
+            .run_loop(&provider, "m", start, &limits, None)
+            .await
+            .unwrap();
+        assert_eq!(outcome.final_text, "done");
+        let users = transcript.iter().filter(|m| m.role == Role::User).count();
+        assert_eq!(users, 1);
     }
 
     // E2E: a dangerous bash command is gated by the decider (returns denied).
