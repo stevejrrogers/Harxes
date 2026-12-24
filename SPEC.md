@@ -394,6 +394,11 @@ Mọi phase đều phải đạt chung:
   thời gian, chi phí, số lần phải can thiệp.
 - **Xong khi:** ≥ 15/20 tác vụ Harxes hoàn thành không thua về kết quả; chi
   phí đo được thấp hơn nhờ budget/compact; các mục thua có issue rõ.
+- **Trạng thái:** đợt 1 xong — 8/8 PASS (fix bug, feature, viết test,
+  refactor, giải thích, tạo file mới, tìm kiếm, git commit) qua Copilot
+  one-shot, chấm tự động. Chi tiết `docs/versus.md`. Fail hạ tầng duy nhất
+  (Copilot wait-timeout 180s) đã sửa thành 600s. Còn lại: mở rộng lên 20
+  task + đo chi phí qua provider có usage.
 
 ---
 

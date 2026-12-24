@@ -645,7 +645,7 @@ impl CopilotAgent {
         let session = client.create_session(config).await.map_err(|error| {
             copilot_request_error(format!("could not create Copilot session: {error}"))
         })?;
-        let message = MessageOptions::new(prompt).with_wait_timeout(Duration::from_secs(180));
+        let message = MessageOptions::new(prompt).with_wait_timeout(Duration::from_secs(600));
         let response = if let Some(on_delta) = on_delta {
             let mut events = session.subscribe();
             let response = session.send_and_wait(message);
