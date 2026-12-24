@@ -1298,15 +1298,21 @@ impl DesktopApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("H")
-                            .size(21.0)
-                            .strong()
-                            .color(pal().text),
-                    );
+                    egui::Frame::new()
+                        .fill(pal().accent)
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(7, 3))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("H")
+                                    .size(15.0)
+                                    .strong()
+                                    .color(pal().accent_fg),
+                            );
+                        });
                     ui.label(
                         RichText::new("Harxes")
-                            .size(18.0)
+                            .size(17.0)
                             .strong()
                             .color(pal().text),
                     );
@@ -1316,7 +1322,7 @@ impl DesktopApp {
                     .add_enabled(
                         !self.busy,
                         egui::Button::new(
-                            RichText::new("＋  New chat").color(pal().accent_fg).strong(),
+                            RichText::new("+  New chat").color(pal().accent_fg).strong(),
                         )
                         .fill(pal().accent)
                         .corner_radius(egui::CornerRadius::same(10))
@@ -1376,11 +1382,6 @@ impl DesktopApp {
                     {
                         open_settings = true;
                     }
-                    ui.label(
-                        RichText::new(format!("{} · {}", self.provider_id, self.model))
-                            .size(11.0)
-                            .color(pal().text_faint),
-                    );
                 });
             });
         if open_settings {
@@ -1432,7 +1433,7 @@ impl DesktopApp {
                                 .add_enabled(
                                     !self.busy,
                                     egui::Button::new(format!(
-                                        "{} · {}  ⌄",
+                                        "{} · {}",
                                         self.provider_id, self.model
                                     ))
                                     .fill(Color32::TRANSPARENT)
@@ -1516,6 +1517,9 @@ impl DesktopApp {
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.set_max_width(760.0);
+                    // vertical_centered would center the TextEdit's text too;
+                    // reset to a left-aligned column inside the capped width.
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
                     egui::Frame::new()
                         .fill(pal().input_bg)
                         .stroke(Stroke::new(1.0, pal().border))
@@ -1532,9 +1536,9 @@ impl DesktopApp {
                                             egui::Key::Enter,
                                         )))
                                         .hint_text(if self.coding_mode {
-                                            "Ask Harxes to work in this project...   (Enter to send, Shift+Enter for a new line)"
+                                            "Ask Harxes to work in this project..."
                                         } else {
-                                            "Message Harxes...   (Enter to send, Shift+Enter for a new line)"
+                                            "Message Harxes..."
                                         }),
                                 );
                                 // Enter sends; Shift+Enter inserts a newline.
@@ -1569,25 +1573,35 @@ impl DesktopApp {
                                 };
                                 ui.label(
                                     RichText::new(if self.coding_mode {
-                                        "Code mode · shell not sandboxed"
+                                        "Code mode"
                                     } else {
-                                        "Chat mode · no tools"
+                                        "Chat mode"
                                     })
                                     .size(11.0)
                                     .color(pal().text_faint),
                                 );
-                                ui.label(
-                                    RichText::new(format!(
-                                        "· {total} tok · ${cost:.4} ·"
-                                    ))
-                                    .size(11.0)
-                                    .color(pal().text_faint),
-                                );
-                                ui.label(
-                                    RichText::new(format!("ctx {pct}%"))
+                                if total > 0 {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "· {total} tok · ${cost:.4}"
+                                        ))
                                         .size(11.0)
-                                        .color(ctx_color),
-                                );
+                                        .color(pal().text_faint),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("· ctx {pct}%"))
+                                            .size(11.0)
+                                            .color(ctx_color),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new(
+                                            "· Enter to send · Shift+Enter new line",
+                                        )
+                                        .size(11.0)
+                                        .color(pal().text_faint),
+                                    );
+                                }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if self.busy {
                                         stop_turn = ui.button("Stop").clicked();
@@ -1614,6 +1628,7 @@ impl DesktopApp {
                                 });
                             });
                         });
+                    });
                     ui.add_space(7.0);
                     ui.label(
                         RichText::new(
@@ -1652,8 +1667,17 @@ impl DesktopApp {
                     .stick_to_bottom(true)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.vertical_centered(|ui| {
-                            ui.set_max_width(760.0);
+                        // Center a fixed-width column by hand: vertical_centered
+                        // re-centers every child and lets wide ones overflow the
+                        // left edge, so compute the gutter instead.
+                        let full = ui.available_width();
+                        let col = (full - 48.0).min(760.0).max(200.0);
+                        let gutter = ((full - col) / 2.0).max(24.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(gutter);
+                            ui.vertical(|ui| {
+                            ui.set_width(col);
+                            ui.set_max_width(col);
                             ui.add_space(32.0);
 
                             if self.transcript.iter().all(|message| {
@@ -1680,7 +1704,10 @@ impl DesktopApp {
                             for message in &self.transcript {
                                 match message.role {
                                     Role::User => {
-                                        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                                        // top_down(Max) right-aligns the bubble while
+                                        // keeping a vertical layout, so the label wraps
+                                        // (labels never wrap in right_to_left rows).
+                                        ui.with_layout(Layout::top_down(Align::Max), |ui| {
                                             egui::Frame::new()
                                                 .fill(pal().bubble_user)
                                                 .corner_radius(egui::CornerRadius::same(18))
@@ -1864,6 +1891,7 @@ impl DesktopApp {
                                         });
                                     });
                             }
+                            });
                         });
                     });
             });
@@ -2143,6 +2171,33 @@ fn with_final_response(mut transcript: Vec<Message>, final_text: String) -> Vec<
     transcript
 }
 
+/// Embed Inter (OFL) for a crisper UI; egui's default stays as fallback for
+/// glyphs Inter lacks (emoji, box drawing).
+fn install_fonts(ctx: &egui::Context) {
+    use egui::{FontData, FontDefinitions, FontFamily};
+    let mut fonts = FontDefinitions::default();
+    fonts.font_data.insert(
+        "inter".into(),
+        FontData::from_static(include_bytes!("../../assets/Inter-Regular.ttf")).into(),
+    );
+    fonts.font_data.insert(
+        "inter-semibold".into(),
+        FontData::from_static(include_bytes!("../../assets/Inter-SemiBold.ttf")).into(),
+    );
+    fonts
+        .families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .insert(0, "inter".into());
+    fonts
+        .families
+        .insert(FontFamily::Name("semibold".into()), vec![
+            "inter-semibold".into(),
+            "inter".into(),
+        ]);
+    ctx.set_fonts(fonts);
+}
+
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -2154,7 +2209,10 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Harxes",
         options,
-        Box::new(|_creation_context| Ok(Box::new(DesktopApp::new()))),
+        Box::new(|creation_context| {
+            install_fonts(&creation_context.egui_ctx);
+            Ok(Box::new(DesktopApp::new()))
+        }),
     )
 }
 
