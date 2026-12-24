@@ -332,17 +332,17 @@ pub fn undo_last(root: &Path) -> Option<String> {
             .any(|c| matches!(c, std::path::Component::ParentDir))
     {
         let _ = std::fs::remove_file(last);
-        return Some(format!("skipped unsafe undo entry: {}", entry.path));
+        return Some(format!("Skipped unsafe undo entry: {}", entry.path));
     }
     let target = root.join(&entry.path);
     let what = match &entry.before {
         Some(old) => {
             std::fs::write(&target, old).ok()?;
-            format!("restored {}", entry.path)
+            format!("Restored {}", entry.path)
         }
         None => {
             let _ = std::fs::remove_file(&target);
-            format!("removed {} (was created by the agent)", entry.path)
+            format!("Removed {} (was created by the agent)", entry.path)
         }
     };
     let _ = std::fs::remove_file(last);

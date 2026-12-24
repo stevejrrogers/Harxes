@@ -495,11 +495,6 @@ impl ApprovalGate {
         }
     }
 
-    /// Approve everything for the rest of this session.
-    pub fn allow_session(&self) {
-        self.set_mode(PermissionMode::Auto);
-    }
-
     /// Command word of the most recent pending request, when it is a bash run.
     pub fn pending_command_word(&self) -> Option<String> {
         let q = self.inner.lock().unwrap();
@@ -715,7 +710,7 @@ mod tests {
     #[test]
     fn session_allow_approves_without_asking() {
         let gate = ApprovalGate::default();
-        gate.allow_session();
+        gate.set_mode(PermissionMode::Auto);
         assert!(gate.request("run bash \"rm -rf /tmp/x\""));
         assert!(gate.has_pending().is_none());
     }

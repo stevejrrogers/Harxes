@@ -79,13 +79,8 @@ pub fn unified_preview(path: &str, original: Option<&str>, updated: &str) -> Str
         preview.push_str(line.trim_end_matches('\n').trim_end_matches('\r'));
         preview.push('\n');
     }
-    for line in &old_lines[prefix..old_end] {
-        preview.push('-');
-        preview.push_str(line.trim_end_matches('\n').trim_end_matches('\r'));
-        preview.push('\n');
-    }
-    for line in &new_lines[prefix..new_end] {
-        preview.push('+');
+    for (sign, line) in line_diff(&old_lines[prefix..old_end], &new_lines[prefix..new_end]) {
+        preview.push(sign);
         preview.push_str(line.trim_end_matches('\n').trim_end_matches('\r'));
         preview.push('\n');
     }
@@ -102,9 +97,71 @@ pub fn unified_preview(path: &str, original: Option<&str>, updated: &str) -> Str
     clipped
 }
 
+/// Line-by-line difference: `-` removed, `+` added, a space for kept lines.
+pub fn line_diff<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<(char, &'a str)> {
+    // The table below grows with old times new; past this, show the change as
+    // one block instead of stalling the caller.
+    const MAX_CELLS: usize = 1_000_000;
+    let whole = |sign: char, lines: &[&'a str]| -> Vec<(char, &'a str)> {
+        lines.iter().map(|line| (sign, *line)).collect()
+    };
+    if old.len().saturating_mul(new.len()) > MAX_CELLS {
+        return [whole('-', old), whole('+', new)].concat();
+    }
+    // common[i][j]: longest common run of lines in old[i..] and new[j..].
+    let width = new.len() + 1;
+    let mut common = vec![0u32; (old.len() + 1) * width];
+    for i in (0..old.len()).rev() {
+        for j in (0..new.len()).rev() {
+            common[i * width + j] = if old[i] == new[j] {
+                common[(i + 1) * width + j + 1] + 1
+            } else {
+                common[(i + 1) * width + j].max(common[i * width + j + 1])
+            };
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    let mut out = Vec::new();
+    while i < old.len() && j < new.len() {
+        if old[i] == new[j] {
+            out.push((' ', old[i]));
+            i += 1;
+            j += 1;
+        } else if common[(i + 1) * width + j] >= common[i * width + j + 1] {
+            out.push(('-', old[i]));
+            i += 1;
+        } else {
+            out.push(('+', new[j]));
+            j += 1;
+        }
+    }
+    out.extend(whole('-', &old[i..]));
+    out.extend(whole('+', &new[j..]));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_changed_lines_are_marked() {
+        let diff = line_diff(&["a", "b", "c", "d"], &["a", "x", "c", "d", "e"]);
+        let expected = [
+            (' ', "a"),
+            ('-', "b"),
+            ('+', "x"),
+            (' ', "c"),
+            (' ', "d"),
+            ('+', "e"),
+        ];
+        assert_eq!(diff, expected);
+        let preview = unified_preview("f", Some("1\n2\n3\n4\n"), "0\n2\n3\n5\n");
+        assert!(
+            preview.ends_with("@@ -1,4 +1,4 @@\n-1\n+0\n 2\n 3\n-4\n+5\n"),
+            "{preview}"
+        );
+    }
 
     #[test]
     fn applies_only_unique_nonempty_patches() {

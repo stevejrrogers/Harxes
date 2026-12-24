@@ -8,7 +8,7 @@ use harxes_core_domain::domain::services::tool_protocol::TodoStatus;
 use crate::compose::PermissionMode;
 use crate::theme::{self, pal, semibold};
 use crate::widgets::{self, icon_button, nav_row, Icon, Kind};
-use crate::{age_group, markdown, transcript, ui as figures, unix_seconds, workflow};
+use crate::{age_group, markdown, steps, transcript, unix_seconds, workflow};
 use crate::{DesktopApp, Models, Suggestion};
 
 const HEADER_HEIGHT: f32 = 52.0;
@@ -671,17 +671,8 @@ impl DesktopApp {
     fn usage_label(&self, ui: &mut egui::Ui) {
         let input: u64 = self.chat.usage.iter().map(|turn| turn.1).sum();
         let output: u64 = self.chat.usage.iter().map(|turn| turn.2).sum();
-        let cost: f64 = self
-            .chat
-            .usage
-            .iter()
-            .map(|(model, input, output)| figures::cost_usd(model, *input, *output))
-            .sum();
-        let window = self
-            .chat
-            .context_window
-            .unwrap_or_else(|| figures::context_window(&self.chat.model));
-        let percent = (self.chat.context_tokens.saturating_mul(100) / window.max(1)).min(100);
+        let cost = self.chat.cost_usd();
+        let percent = self.chat.context_percent();
         let mut parts = Vec::new();
         if percent > 0 {
             parts.push(format!("{percent}% context"));
@@ -736,7 +727,7 @@ impl DesktopApp {
                 ui.horizontal(|ui| {
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new(transcript::progress(&items))
+                        RichText::new(steps::progress(&items))
                             .font(theme::medium(12.0))
                             .color(p.text_faint),
                     );

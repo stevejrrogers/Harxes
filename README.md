@@ -22,20 +22,30 @@ cargo build --release
 | MCP | `.harxes/mcp.json` (or `~/.harxes/mcp.json`) plugs stdio MCP servers into every provider path, Copilot included. |
 | Hooks | `pre_tool_hook` / `post_tool_hook` in config; a non-zero pre-hook exit blocks the tool. |
 | Skills & commands | `.harxes/skills/<name>/SKILL.md` (progressive disclosure) and `.harxes/commands/<name>.md` → `/name args`. |
-| Safety | 4-level permission prompts (once / session / always / deny) with colored diffs, fail-closed approvals, workspace-confined writes, `/revert` file checkpoints, `/undo` transcript rollback. |
+| Safety | Permission modes (ask, accept edits, plan, skip) and per-command allow lists, colored diffs, fail-closed approvals, workspace-confined writes, `/revert` file checkpoints, `/undo` transcript rollback. |
 
 Reads `AGENTS.md` (falls back to `CLAUDE.md`) for project conventions.
 
 ## Everyday use
 
-- `@file` fuzzy-attach, `@dir/` attaches a listing; auto-compaction at 80% context.
-- `/resume` picker, `/sessions` with real per-session cost, `/cost` per-turn table.
-- `Esc` cancels a turn; `Ctrl+O` expands tool output; streaming by default.
-- Events log to `~/.harxes/sessions/<id>.events.jsonl` for audit/tooling.
+The terminal and the desktop app share chats, settings and behaviour.
+
+- `@file` attaches a file and `@dir/` a listing; `/` lists the commands.
+- `Shift+Tab` switches between asking first, accepting edits and planning.
+  Plain read-only commands (`ls`, `cat`, `git diff`, ...) never ask.
+- Keep typing while a reply is running: messages queue and send in order.
+- `Esc` stops a reply and keeps the finished steps. `/undo` takes back a
+  message, `/revert` the agent's last file change.
+- Contexts over 80% full are compacted automatically; `/compact` does it now.
+- `harxes-cli -c` continues the latest chat, `--resume` picks one.
+- Terminal: `Ctrl+O` shows full tool output, drag to copy, `/help` for keys.
+- Desktop: several chats run at once; `⌘D` reviews uncommitted changes.
+- Events log to `~/.harxes/sessions/<id>.events.jsonl` for audit and tooling
+  (terminal chats).
 
 ## Configuration
 
-`~/.harxes/config.json` — providers, `allowed_commands`, hooks, desktop theme.
+`~/.harxes/config.json` — providers, `allowed_commands`, hooks, themes.
 API keys come from env vars (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`) or the OS
 keychain; Copilot uses `gh auth login`.
 

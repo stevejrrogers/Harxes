@@ -5,10 +5,11 @@ use harxes_core_domain::domain::services::tool_protocol::{parse_todo, TodoItem, 
 use harxes_core_domain::domain::value_objects::{Message, Role, ToolCall};
 
 use crate::compose::{PermissionMode, RequestKind};
+use crate::steps::{describe_approval, elapsed, failed, progress, replaced, shell_output};
 use crate::theme::{self, pal, semibold};
 use crate::views::column;
 use crate::widgets::{self, icon_button, Icon, Kind};
-use crate::{markdown, workflow, DesktopApp};
+use crate::{markdown, steps, workflow, DesktopApp};
 use harxes_core_domain::ports::ConfigStorePort;
 
 impl DesktopApp {
@@ -216,14 +217,6 @@ impl DesktopApp {
     }
 }
 
-/// `75` seconds as `1m 15s`.
-fn elapsed(seconds: u64) -> String {
-    match seconds {
-        0..=59 => format!("{seconds}s"),
-        _ => format!("{}m {:02}s", seconds / 60, seconds % 60),
-    }
-}
-
 fn preview_frame(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
     let p = pal();
     egui::Frame::new()
@@ -277,17 +270,6 @@ fn show_message(
         Role::Tool | Role::System => {}
     }
     false
-}
-
-/// Whether a newer checklist in the same turn makes this one out of date.
-fn replaced(call: &ToolCall, later: &[Message]) -> bool {
-    later
-        .iter()
-        .take_while(|message| message.role != Role::User)
-        .flat_map(|message| &message.tool_calls)
-        .filter(|other| other.name == "Todo")
-        .last()
-        .is_some_and(|last| last.id != call.id)
 }
 
 fn assistant_text(ui: &mut egui::Ui, message: &Message, live: bool) {
@@ -358,33 +340,6 @@ fn user_bubble(ui: &mut egui::Ui, text: &str, editable: bool) -> bool {
     edit
 }
 
-/// Heading and body for an approval request. Anything unrecognised is shown
-/// verbatim, so no part of what is being approved can go missing.
-fn describe_approval(description: &str) -> (String, String) {
-    if let Some(command) = description
-        .strip_prefix("run bash \"")
-        .and_then(|rest| rest.strip_suffix('"'))
-    {
-        return ("Run this command?".into(), command.into());
-    }
-    if let Some((first, body)) = description.split_once('\n') {
-        for (prefix, verb) in [
-            ("Review proposed edit of ", "Edit"),
-            ("Review proposed write of ", "Write"),
-            ("Review proposed change to ", "Change"),
-        ] {
-            if let Some(path) = first.strip_prefix(prefix) {
-                let path = path.trim_end_matches(':');
-                // The heading already names the file.
-                let header = format!("--- a/{path}\n+++ b/{path}\n");
-                let body = body.strip_prefix(header.as_str()).unwrap_or(body);
-                return (format!("{verb} {path}?"), body.into());
-            }
-        }
-    }
-    ("Allow this action?".into(), description.into())
-}
-
 /// Icon, past-tense action and short subject for a tool call.
 fn describe_tool(name: &str, arguments: &str) -> (Icon, String, String) {
     let args: serde_json::Value = serde_json::from_str(arguments).unwrap_or_default();
@@ -412,40 +367,20 @@ fn describe_tool(name: &str, arguments: &str) -> (Icon, String, String) {
     }
 }
 
-pub(crate) fn progress(items: &[TodoItem]) -> String {
-    let done = items
-        .iter()
-        .filter(|item| item.status == TodoStatus::Completed)
-        .count();
-    format!("{done} of {} done", items.len())
-}
-
-/// Exit code and readable text from a shell result such as
-/// `exit=1 stdout=... stderr=...`.
-fn shell_output(raw: &str) -> Option<(i32, String)> {
-    let (code, rest) = raw.strip_prefix("exit=")?.split_once(" stdout=")?;
-    let (stdout, stderr) = rest.rsplit_once(" stderr=")?;
-    let text = [stdout, stderr]
-        .into_iter()
-        .filter(|part| !part.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
-    Some((code.parse().ok()?, text))
-}
-
-fn failed(name: &str, output: &str) -> bool {
-    output.starts_with("permission denied")
-        || output.starts_with("interrupted before")
-        || output.starts_with("tool error")
-        || output.starts_with(&format!("{} error", name.to_lowercase()))
-        || shell_output(output).is_some_and(|(code, _)| code != 0)
-}
-
 fn tool_card(ui: &mut egui::Ui, call: &ToolCall, output: Option<&str>, live: bool) {
     let p = pal();
     let state = egui::Id::new(("tool-card", &call.id));
     let mut open = ui.data(|d| d.get_temp::<bool>(state)).unwrap_or(false);
-    let (icon, action, subject) = describe_tool(&call.name, &call.arguments);
+    let bad = output.is_some_and(|output| failed(&call.name, output));
+    let (icon, done, subject) = describe_tool(&call.name, &call.arguments);
+    let action = match call.name.as_str() {
+        _ if output.is_some() && !bad => done,
+        // Nothing has changed yet, or it did not work.
+        "Bash" => "Run".into(),
+        "Search" => "Search".into(),
+        "Edit" | "Write" => call.name.clone(),
+        _ => done,
+    };
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::click());
     response.widget_info(|| {
@@ -471,7 +406,6 @@ fn tool_card(ui: &mut egui::Ui, call: &ToolCall, output: Option<&str>, live: boo
         Stroke::new(1.0, p.border),
         egui::StrokeKind::Inside,
     );
-    let bad = output.is_some_and(|output| failed(&call.name, output));
     let y = rect.center().y;
     let ink = if bad { p.err } else { p.text_dim };
     widgets::paint_icon(
@@ -546,12 +480,8 @@ fn tool_details(ui: &mut egui::Ui, call: &ToolCall, output: &str) {
             return;
         }
         ("Bash", Some(command), ..) => markdown::code_block(ui, "bash", command),
-        ("Edit", _, Some(old), _) => {
-            let new = arg("new_string").unwrap_or_default();
-            let lines = |sign: char, text: &str| -> String {
-                text.lines().map(|line| format!("{sign}{line}\n")).collect()
-            };
-            let diff = lines('-', old) + &lines('+', new);
+        ("Edit", _, Some(_), _) => {
+            let diff = steps::edit_diff(&call.arguments);
             preview_frame(ui, |ui| markdown::diff(ui, &diff));
         }
         ("Write", _, _, Some(content)) => {
@@ -608,55 +538,5 @@ pub(crate) fn checklist(ui: &mut egui::Ui, items: &[TodoItem]) {
             ui.label(widgets::elided(ui, &item.text, font, ink, width))
                 .on_hover_text(&item.text);
         });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn approval_shows_every_changed_line() {
-        let diff = "Review proposed edit of a.rs:\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n--- x\n+y";
-        assert_eq!(
-            describe_approval(diff),
-            ("Edit a.rs?".into(), "@@ -1 +1 @@\n--- x\n+y".into())
-        );
-        assert_eq!(
-            describe_approval("run bash \"echo \"hi\"\"").1,
-            "echo \"hi\""
-        );
-        assert_eq!(describe_approval("mcp thing\nz").1, "mcp thing\nz");
-    }
-
-    #[test]
-    fn only_the_latest_checklist_of_a_turn_is_kept() {
-        let call = |id: &str| ToolCall {
-            id: id.into(),
-            name: "Todo".into(),
-            arguments: "{}".into(),
-        };
-        let turn = |id: &str| Message::assistant_with_tools(vec![call(id)]);
-        let messages = [
-            turn("a"),
-            turn("b"),
-            Message::new(Role::User, "hi"),
-            turn("c"),
-        ];
-        assert!(replaced(&call("a"), &messages));
-        assert!(!replaced(&call("b"), &messages[1..]));
-        assert!(!replaced(&call("c"), &messages[3..]));
-    }
-
-    #[test]
-    fn shell_results_are_unpacked() {
-        assert_eq!(
-            shell_output("exit=1 stdout=a\nb stderr=oops"),
-            Some((1, "a\nb\noops".into()))
-        );
-        assert_eq!(shell_output("plain text"), None);
-        assert!(failed("Bash", "exit=1 stdout= stderr=x"));
-        assert!(!failed("Bash", "exit=0 stdout= stderr="));
-        assert!(failed("Edit", "edit error: no match"));
     }
 }

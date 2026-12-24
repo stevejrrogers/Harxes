@@ -1,6 +1,6 @@
 //! Harxes desktop app: state and actions. The views live in `desktop/`.
 
-#[path = "../desktop/chat.rs"]
+#[path = "../chat.rs"]
 mod chat;
 #[allow(dead_code)]
 #[path = "../compose.rs"]
@@ -15,6 +15,8 @@ mod markdown;
 mod md;
 #[path = "../desktop/settings.rs"]
 mod settings;
+#[path = "../steps.rs"]
+mod steps;
 #[path = "../desktop/theme.rs"]
 mod theme;
 #[path = "../desktop/transcript.rs"]
@@ -390,14 +392,7 @@ impl DesktopApp {
                 }
                 let record = self.session_store.load(&id)?;
                 let spoken = |role: &Role| matches!(role, Role::User | Role::Assistant);
-                let title = record.title.clone().unwrap_or_else(|| {
-                    record
-                        .transcript
-                        .iter()
-                        .find(|m| m.role == Role::User)
-                        .map(|m| title_from_message(workflow::typed_text(&m.content)))
-                        .unwrap_or_else(|| "New chat".into())
-                });
+                let title = workflow::session_title(&record);
                 let text = record
                     .transcript
                     .iter()
@@ -551,21 +546,7 @@ impl DesktopApp {
             Some(index) => &mut self.background[index],
             None => &mut self.chat,
         };
-        // Copilot compacts its own sessions; other providers need room made.
-        let window = chat
-            .context_window
-            .unwrap_or_else(|| ui::context_window(&chat.model));
-        let full = chat.context_tokens.saturating_mul(100) >= window.saturating_mul(80);
-        let result = if full && chat.provider_id != "copilot" {
-            chat.queue.insert(0, text);
-            chat.compact(&env)
-        } else {
-            let result = chat.send(&text, &env);
-            if result.is_err() {
-                chat.input = text;
-            }
-            result
-        };
+        let result = chat.start(text, &env);
         if result.is_ok() {
             self.notice = None;
         }
@@ -605,13 +586,16 @@ impl DesktopApp {
             None => &mut self.chat,
         };
         let result = chat.finish(outcome, &self.session_store);
-        let (id, failure) = (chat.id.clone(), chat.error.clone());
+        let (id, failure, notice) = (chat.id.clone(), chat.error.clone(), chat.notice.clone());
         let next = if failure.is_none() && result.is_ok() && !chat.queue.is_empty() {
             Some(chat.queue.remove(0))
         } else {
             None
         };
         self.report(result);
+        if let Some(notice) = notice {
+            self.say(notice);
+        }
         self.refresh_sessions();
         if background.is_none() {
             self.refresh_project();
@@ -653,17 +637,7 @@ impl DesktopApp {
 
     /// Pick up after a failed turn: go on if work was done, else ask again.
     fn try_again(&mut self) {
-        let answered = self
-            .chat
-            .transcript
-            .last()
-            .is_some_and(|message| message.role != Role::User);
-        let text = if answered {
-            Some("Continue from where you stopped.".to_string())
-        } else {
-            workflow::undo_turn(&mut self.chat.transcript)
-        };
-        if let Some(text) = text {
+        if let Some(text) = self.chat.retry_text() {
             self.send(None, text);
         }
     }
@@ -977,6 +951,12 @@ impl eframe::App for DesktopApp {
         self.poll_copilot_login();
         self.poll_background();
         self.poll_turns(ctx);
+        for index in 0..self.background.len() {
+            let saved = self.background[index].checkpoint(&self.session_store);
+            self.report(saved);
+        }
+        let saved = self.chat.checkpoint(&self.session_store);
+        self.report(saved);
         theme::set_dark(self.dark);
         theme::apply(ctx);
         self.update_picker();
@@ -991,16 +971,6 @@ impl eframe::App for DesktopApp {
         self.render_notice(ctx);
         self.handle_shortcuts(ctx);
         ctx.request_repaint_after(Duration::from_millis(100));
-    }
-}
-
-fn title_from_message(message: &str) -> String {
-    let length = message.chars().count();
-    let title: String = message.chars().take(36).collect();
-    if length > 36 {
-        format!("{title}...")
-    } else {
-        title
     }
 }
 
@@ -1060,20 +1030,5 @@ mod tests {
         assert_eq!(age_group(&id(3), now), "Last 7 days");
         assert_eq!(age_group(&id(90), now), "Older");
         assert_eq!(age_group("custom", now), "Older");
-    }
-
-    #[test]
-    fn title_uses_the_first_36_characters() {
-        assert_eq!(title_from_message("A short question"), "A short question");
-        assert_eq!(
-            title_from_message("This is a longer question that should be shortened"),
-            "This is a longer question that shoul..."
-        );
-    }
-
-    #[test]
-    fn title_truncation_respects_unicode_characters() {
-        let title = title_from_message(&"é".repeat(38));
-        assert_eq!(title, format!("{}...", "é".repeat(36)));
     }
 }

@@ -18,6 +18,7 @@ rfd = "0.15"
 async-trait = { workspace = true }
 copilot-sdk = { version = "=2.0.7-preview.2", default-features = false, features = ["bundled-cli"] }
 serde_json = { workspace = true }
+unicode-width = "0.1.14"
 
 [dependencies.clap]
 workspace = true

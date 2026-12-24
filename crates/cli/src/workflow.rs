@@ -6,6 +6,7 @@ use std::process::Command;
 
 use harxes_core_domain::domain::services::tool_protocol::{parse_todo, TodoItem};
 use harxes_core_domain::domain::value_objects::{Message, Role};
+use harxes_core_domain::ports::SessionRecord;
 
 const SUMMARY_PREFIX: &str = "Summary of the conversation so far:\n";
 const ATTACHMENT_MARK: &str = "\n\n[attached ";
@@ -343,6 +344,28 @@ fn parse_diff(diff: &str) -> Vec<FileChange> {
     changes
 }
 
+/// A chat's own title, or one taken from its first message.
+pub fn session_title(record: &SessionRecord) -> String {
+    record.title.clone().unwrap_or_else(|| {
+        record
+            .transcript
+            .iter()
+            .find(|m| m.role == Role::User)
+            .map(|m| title_from_message(typed_text(&m.content)))
+            .unwrap_or_else(|| "New chat".into())
+    })
+}
+
+pub fn title_from_message(message: &str) -> String {
+    let length = message.chars().count();
+    let title: String = message.chars().take(36).collect();
+    if length > 36 {
+        format!("{title}...")
+    } else {
+        title
+    }
+}
+
 /// The conversation as Markdown, for export.
 pub fn export_markdown(title: &str, model: &str, transcript: &[Message]) -> String {
     let mut out = format!("# {title}\n\nModel: {model}\n");
@@ -468,5 +491,20 @@ mod tests {
             Some("Fix issue 12 now")
         );
         assert_eq!(expand_command("/other", &commands), None);
+    }
+
+    #[test]
+    fn title_uses_the_first_36_characters() {
+        assert_eq!(title_from_message("A short question"), "A short question");
+        assert_eq!(
+            title_from_message("This is a longer question that should be shortened"),
+            "This is a longer question that shoul..."
+        );
+    }
+
+    #[test]
+    fn title_truncation_respects_unicode_characters() {
+        let title = title_from_message(&"é".repeat(38));
+        assert_eq!(title, format!("{}...", "é".repeat(36)));
     }
 }

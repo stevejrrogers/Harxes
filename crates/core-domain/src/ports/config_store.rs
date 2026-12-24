@@ -33,6 +33,9 @@ pub struct HarxesConfig {
     /// Desktop app theme: "light" (default) or "dark".
     #[serde(default)]
     pub desktop_theme: Option<String>,
+    /// Terminal app theme: "dark" (default) or "light".
+    #[serde(default)]
+    pub terminal_theme: Option<String>,
 }
 
 /// Driven port (hexagonal): persistence of user preferences (which provider is

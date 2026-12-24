@@ -69,8 +69,14 @@ pub struct Chat {
     /// How full the context is, from the last reply. Zero when unknown.
     pub context_tokens: u64,
     pub context_window: Option<u64>,
+    /// Steps of the running turn already on disk.
+    saved_steps: usize,
     /// Why the last turn failed, until the next one starts.
     pub error: Option<String>,
+    /// Why the last turn stopped early, when it did.
+    pub notice: Option<String>,
+    /// Endpoint to use instead of the provider's own.
+    pub base_url: Option<String>,
 }
 
 pub fn new_session_id() -> String {
@@ -98,17 +104,22 @@ impl Chat {
             mode: PermissionMode::default(),
             context_tokens: 0,
             context_window: None,
+            saved_steps: 0,
             error: None,
+            notice: None,
+            base_url: None,
         }
     }
 
     /// An empty chat with the same settings and no agent yet.
+    #[allow(dead_code)] // Only the desktop app runs several chats.
     pub fn sibling(&self) -> Self {
         Self {
             provider_id: self.provider_id.clone(),
             model: self.model.clone(),
             coding: self.coding,
             workspace: self.workspace.clone(),
+            base_url: self.base_url.clone(),
             ..Self::new()
         }
     }
@@ -125,6 +136,7 @@ impl Chat {
         self.context_tokens = 0;
         self.context_window = None;
         self.error = None;
+        self.notice = None;
         self.set_mode(PermissionMode::default());
         self.reset_live();
     }
@@ -141,6 +153,7 @@ impl Chat {
             && workflow::summary(&self.transcript).is_none()
     }
 
+    #[allow(dead_code)] // The terminal tracks the request it shows.
     pub fn waiting_for_approval(&self) -> bool {
         self.engine
             .as_ref()
@@ -183,7 +196,7 @@ impl Chat {
         };
         let wiring = compose::assemble_with_workspace(
             Some(&self.provider_id),
-            None,
+            self.base_url.as_deref(),
             workspace,
             self.coding,
             self.coding,
@@ -212,6 +225,52 @@ impl Chat {
             if let Ok(mut active) = engine.active_tools.lock() {
                 active.clear();
             }
+        }
+    }
+
+    /// Start a turn, first compacting a nearly full context. When it cannot
+    /// start, the text goes back to the composer.
+    pub fn start(&mut self, text: String, env: &Env) -> Result<(), String> {
+        // Copilot compacts its own sessions; other providers need room made.
+        let full = self.context_percent() >= 80 && self.provider_id != "copilot";
+        if full {
+            self.queue.insert(0, text);
+            return self.compact(env);
+        }
+        let result = self.send(&text, env);
+        if result.is_err() {
+            self.input = text;
+        }
+        result
+    }
+
+    /// How full the context is, 0 to 100.
+    pub fn context_percent(&self) -> u64 {
+        let window = self
+            .context_window
+            .unwrap_or_else(|| crate::ui::context_window(&self.model));
+        (self.context_tokens.saturating_mul(100) / window.max(1)).min(100)
+    }
+
+    /// Cost of the whole chat at list prices.
+    pub fn cost_usd(&self) -> f64 {
+        self.usage
+            .iter()
+            .map(|(model, input, output)| crate::ui::cost_usd(model, *input, *output))
+            .sum()
+    }
+
+    /// What to send to pick up after a failed turn: go on if work was done,
+    /// else ask again.
+    pub fn retry_text(&mut self) -> Option<String> {
+        let answered = self
+            .transcript
+            .last()
+            .is_some_and(|message| message.role != Role::User);
+        if answered {
+            Some("Continue from where you stopped.".to_string())
+        } else {
+            workflow::undo_turn(&mut self.transcript)
         }
     }
 
@@ -254,6 +313,7 @@ impl Chat {
         }
         self.reset_live();
         self.error = None;
+        self.notice = None;
 
         let on_delta: TextDeltaSink = Arc::new(move |text: String| {
             if let Ok(mut live) = live.lock() {
@@ -306,6 +366,7 @@ impl Chat {
             let outcome = work.await;
             let _ = events.send(TurnEvent { turn_id, outcome });
         });
+        self.saved_steps = 0;
         self.turn = Some(Turn {
             id: turn_id,
             started: Instant::now(),
@@ -328,6 +389,13 @@ impl Chat {
                     outcome.input_tokens,
                     outcome.output_tokens,
                 ));
+                self.notice = if let Some(reason) = &outcome.stopped_by_budget {
+                    Some(format!("Stopped by the budget: {reason}"))
+                } else if outcome.truncated_by_guardrail {
+                    Some("Stopped at the step limit. Send \"continue\" to go on.".into())
+                } else {
+                    outcome.budget_warning.clone()
+                };
                 self.context_tokens = outcome.context_tokens;
                 self.context_window = outcome.context_window;
                 self.transcript = with_final_response(transcript, outcome.final_text);
@@ -339,10 +407,14 @@ impl Chat {
                 self.keep_partial(store)
             }
             TurnOutcome::Compacted(Ok(summary)) => {
+                // The name comes from the first message, which goes away.
+                let title = store
+                    .load(&self.id)
+                    .map(|record| workflow::session_title(&record));
                 self.transcript = workflow::compacted(&summary);
                 self.context_tokens = 0;
                 self.reset_live();
-                self.save(store)
+                self.save_as(self.transcript.clone(), title, store)
             }
             TurnOutcome::Compacted(Err(error)) => {
                 self.reset_live();
@@ -388,14 +460,45 @@ impl Chat {
         self.save(store)
     }
 
+    /// Save the running turn's finished steps, so closing the window or a
+    /// crash loses at most the step in progress. Call this regularly.
+    pub fn checkpoint(&mut self, store: &JsonSessionStore) -> Result<(), String> {
+        let (Some(turn), Some(engine)) = (&self.turn, &self.engine) else {
+            return Ok(());
+        };
+        let Ok(live) = engine.live.lock() else {
+            return Ok(());
+        };
+        let steps = live.messages.len();
+        if turn.compacting || steps == self.saved_steps {
+            return Ok(());
+        }
+        let mut partial = live.clone();
+        drop(live);
+        self.saved_steps = steps;
+        let mut transcript = self.transcript.clone();
+        transcript.extend(partial.take_partial());
+        self.save_as(transcript, None, store)
+    }
+
     pub fn save(&self, store: &JsonSessionStore) -> Result<(), String> {
+        self.save_as(self.transcript.clone(), None, store)
+    }
+
+    /// Save with a new title, or the one already stored.
+    fn save_as(
+        &self,
+        transcript: Vec<Message>,
+        title: Option<String>,
+        store: &JsonSessionStore,
+    ) -> Result<(), String> {
         store
             .save(&SessionRecord {
                 id: self.id.clone(),
                 created_at: String::new(),
-                transcript: self.transcript.clone(),
+                transcript,
                 turn_usage: self.usage.clone(),
-                title: None,
+                title,
             })
             .map_err(|error| format!("Could not save this chat: {error}"))
     }
@@ -423,6 +526,20 @@ mod tests {
         let transcript = with_final_response(transcript, "hello".into());
         assert_eq!(transcript.len(), 2);
         assert_eq!(transcript[1].content, "hello");
+    }
+
+    #[test]
+    fn compacting_keeps_the_name_of_the_chat() {
+        let dir = std::env::temp_dir().join(format!("hx-chat-{}", std::process::id()));
+        let store = JsonSessionStore::new(&dir);
+        let mut chat = Chat::new();
+        chat.transcript = vec![Message::new(Role::User, "fix the login page")];
+        chat.save(&store).unwrap();
+        let summary = TurnOutcome::Compacted(Ok("Login was fixed.".into()));
+        chat.finish(summary, &store).unwrap();
+        let record = store.load(&chat.id).unwrap();
+        assert_eq!(workflow::session_title(&record), "fix the login page");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

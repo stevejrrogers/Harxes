@@ -34,7 +34,7 @@ pub struct LiveToolObserver {
 
 /// The running turn so far. Text and finished steps share one lock so a reader
 /// always sees them in the order they happened.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct LiveTurn {
     /// Finished steps: assistant messages with tool calls, and tool results.
     pub messages: Vec<Message>,
