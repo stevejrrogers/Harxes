@@ -1,15 +1,17 @@
 //! One conversation and its running turn. Each chat owns its agent, so several
 //! can work at the same time.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 
 use harxes_app::ports::{AgentPort, ConversationResult};
 use harxes_app::usecases::agent_loop::LoopLimits;
-use harxes_core_domain::domain::value_objects::{Message, ProviderId, Role};
+use harxes_core_domain::domain::value_objects::{ImageRef, Message, ProviderId, Role};
 use harxes_core_domain::ports::{SessionRecord, SessionStorePort, TextDeltaSink};
 use harxes_infra_fs::context::ContextStore;
+use harxes_infra_fs::images::ImageStore;
 use harxes_infra_session::JsonSessionStore;
 
 use crate::compose::{self, ApprovalGate, GateDecider, PermissionMode};
@@ -59,6 +61,8 @@ pub struct Chat {
     pub input: String,
     /// Messages to send, in order, once the running turn ends.
     pub queue: Vec<String>,
+    /// Images attached to this chat, by the number their marker shows.
+    pub images: BTreeMap<usize, ImageRef>,
     pub turn: Option<Turn>,
     pub engine: Option<Engine>,
     pub provider_id: String,
@@ -79,6 +83,22 @@ pub struct Chat {
     pub base_url: Option<String>,
 }
 
+fn image_store() -> ImageStore {
+    ImageStore::new(compose::default_config_dir())
+}
+
+/// The numbered images of a saved chat.
+fn attached_images(transcript: &[Message]) -> BTreeMap<usize, ImageRef> {
+    transcript
+        .iter()
+        .filter(|message| message.role == Role::User)
+        .flat_map(|message| {
+            let numbers = workflow::image_numbers(workflow::typed_text(&message.content));
+            numbers.into_iter().zip(message.images.iter().cloned())
+        })
+        .collect()
+}
+
 pub fn new_session_id() -> String {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -95,6 +115,7 @@ impl Chat {
             usage: Vec::new(),
             input: String::new(),
             queue: Vec::new(),
+            images: BTreeMap::new(),
             turn: None,
             engine: None,
             provider_id: String::new(),
@@ -133,12 +154,51 @@ impl Chat {
         self.usage = usage;
         self.input.clear();
         self.queue.clear();
+        self.images = attached_images(&self.transcript);
         self.context_tokens = 0;
         self.context_window = None;
         self.error = None;
         self.notice = None;
         self.set_mode(PermissionMode::default());
         self.reset_live();
+    }
+
+    /// Attach an image and return the marker that stands for it in the text.
+    fn attach(&mut self, image: ImageRef) -> String {
+        let number = self.images.keys().last().map_or(1, |last| last + 1);
+        self.images.insert(number, image);
+        workflow::image_marker(number)
+    }
+
+    pub fn attach_file(&mut self, path: &Path) -> Result<String, String> {
+        let image = image_store().store_file(path)?;
+        Ok(self.attach(image))
+    }
+
+    /// Attach the image on the clipboard. None when there is no image.
+    pub fn attach_clipboard(&mut self) -> Result<Option<String>, String> {
+        let image = match arboard::Clipboard::new().and_then(|mut board| board.get_image()) {
+            Ok(image) => image,
+            Err(arboard::Error::ContentNotAvailable) => return Ok(None),
+            Err(error) => return Err(format!("Could not read the clipboard: {error}")),
+        };
+        let (width, height) = (image.width, image.height);
+        let stored = image_store().store_pixels(width, height, image.bytes.into_owned())?;
+        Ok(Some(self.attach(stored)))
+    }
+
+    /// Images for a message: those its markers stand for, then `@` mentions.
+    fn images_in(&self, text: &str) -> Result<Vec<ImageRef>, String> {
+        let mut images: Vec<ImageRef> = workflow::image_numbers(text)
+            .iter()
+            .filter_map(|number| self.images.get(number).cloned())
+            .collect();
+        if let Some(root) = self.project() {
+            for path in workflow::image_mentions(root, text) {
+                images.push(image_store().store_file(&path)?);
+            }
+        }
+        Ok(images)
     }
 
     pub fn busy(&self) -> bool {
@@ -291,6 +351,7 @@ impl Chat {
         let commands = workflow::custom_commands(self.project(), Path::new(&config_dir));
         let expanded = workflow::expand_command(prompt, &commands);
         let mut message = expanded.unwrap_or_else(|| prompt.to_string());
+        let images = self.images_in(&message)?;
         if let Some(root) = self.project() {
             message = workflow::expand_file_mentions(root, &message).0;
         }
@@ -302,7 +363,8 @@ impl Chat {
         let mut transcript = self.transcript.clone();
         workflow::set_system_prompt(&mut transcript, system);
         let history = transcript.clone();
-        transcript.push(Message::new(Role::User, message.clone()));
+        let message = Message::new(Role::User, message).with_images(images);
+        transcript.push(message.clone());
 
         let (agent, limits) = (engine.agent.clone(), engine.limits.clone());
         let live = engine.live.clone();
@@ -345,10 +407,10 @@ impl Chat {
         let (model, history) = (self.model.clone(), self.transcript.clone());
         self.reset_live();
         self.spawn(env, true, async move {
-            let prompt = workflow::COMPACT_PROMPT;
+            let prompt = Message::new(Role::User, workflow::COMPACT_PROMPT);
             TurnOutcome::Compacted(
                 agent
-                    .continue_chat(&provider, &model, &history, prompt, &limits)
+                    .continue_chat(&provider, &model, &history, &prompt, &limits)
                     .await
                     .map(|result| result.outcome.final_text)
                     .map_err(|error| error.to_string()),
@@ -539,6 +601,25 @@ pub fn with_final_response(mut transcript: Vec<Message>, final_text: String) -> 
 mod tests {
     use super::*;
     use harxes_core_domain::domain::value_objects::ToolCall;
+
+    #[test]
+    fn attached_images_survive_reopening_a_chat() {
+        let image = |name: &str| ImageRef {
+            path: name.into(),
+            media_type: "image/png".into(),
+        };
+        let mut chat = Chat::new();
+        assert_eq!(chat.attach(image("a")), "[Image 1]");
+        assert_eq!(chat.attach(image("b")), "[Image 2]");
+        // A removed marker drops its image; an unknown one is only text.
+        let text = "see [Image 2] and [Image 9]";
+        let images = chat.images_in(text).unwrap();
+        assert_eq!(images, [image("b")]);
+        let message = Message::new(Role::User, text).with_images(images);
+        chat.images = attached_images(&[message]);
+        assert_eq!(chat.images.get(&2), Some(&image("b")));
+        assert_eq!(chat.attach(image("c")), "[Image 3]");
+    }
 
     #[test]
     fn final_answer_is_added_to_the_saved_transcript_once() {

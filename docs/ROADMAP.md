@@ -18,7 +18,7 @@ compile sạch; `core-domain` không phụ thuộc infra.
 
 Còn thua Claude Code:
 - Chưa có số đo trên việc thật; mọi so sánh hiện nay là cảm nhận.
-- Chưa có ảnh đầu vào, plugin, IDE, điều khiển trình duyệt hay máy ảo dựng sẵn.
+- Chưa có plugin, IDE, điều khiển trình duyệt hay máy ảo dựng sẵn.
 - Lệnh chạy không có sandbox; chỉ dựa vào hỏi quyền.
 - App desktop từng đứng khung hình khi máy quá tải; tin nhắn xếp hàng phải chờ theo.
 - Copilot chạy vòng lặp riêng, nên tính năng của lõi không tự có ở đó.
@@ -120,7 +120,8 @@ GitHub `main` có 58 commit phát triển riêng từ 09/08. Chuyển từng tí
 - [x] Glob; gợi ý đoạn gần giống khi Edit không khớp.
 - [x] Model dự phòng (trừ Copilot); chờ 429 theo `retry-after`; lỗi 5xx báo sớm.
 - [x] Rút gọn kết quả công cụ cũ khi gửi lại.
-- [ ] Mức suy luận (thấp, vừa, cao); ảnh đầu vào.
+- [x] Ảnh đầu vào: dán, kéo thả, `@ảnh`, Read đọc ảnh, ảnh từ công cụ MCP.
+- [ ] Mức suy luận (thấp, vừa, cao).
 - [x] Skills theo yêu cầu: bản trong máy đã có sẵn.
 - [x] Đưa Fetch và WebSearch sang đường Copilot.
 - [ ] Hooks theo tên công cụ; mẫu lệnh cho phép và cấm.

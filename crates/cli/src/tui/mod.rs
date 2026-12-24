@@ -62,6 +62,7 @@ const HELP: &str = "\
 | Shift+Enter, Alt+Enter, Ctrl+J | New line |
 | Esc | Stop the running reply |
 | Shift+Tab | Switch between asking, accepting edits and planning |
+| Ctrl+V | Attach the image on the clipboard; dropping a file works too |
 | Ctrl+O | Show or hide full tool output |
 | PageUp, PageDown, wheel | Scroll |
 | Drag | Select and copy |
@@ -1176,6 +1177,23 @@ impl App {
 
     // ---- Input ----
 
+    fn insert_image(&mut self, marker: Result<String, String>) {
+        match marker {
+            Ok(marker) => self.editor.insert(&format!("{marker} ")),
+            Err(error) => self.say(error),
+        }
+        self.update_suggestions();
+    }
+
+    /// Terminals paste only text themselves, so images have their own key.
+    fn paste_image(&mut self) {
+        match self.chat.attach_clipboard() {
+            Ok(Some(marker)) => self.insert_image(Ok(marker)),
+            Ok(None) => self.say("There is no image on the clipboard."),
+            Err(error) => self.say(error),
+        }
+    }
+
     fn handle(&mut self, event: Event) {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
@@ -1184,6 +1202,10 @@ impl App {
             }
             Event::Paste(text) => {
                 self.delay_approval();
+                if let Some(path) = workflow::pasted_image_path(&text) {
+                    let result = self.chat.attach_file(&path);
+                    return self.insert_image(result);
+                }
                 self.editor
                     .insert(&text.replace("\r\n", "\n").replace('\r', "\n"));
                 self.update_suggestions();
@@ -1375,6 +1397,7 @@ impl App {
             KeyCode::Char('d') if control => self.editor.delete(),
             KeyCode::Char('a') if control => self.editor.home(),
             KeyCode::Char('e') if control => self.editor.end(),
+            KeyCode::Char('v') if control => return self.paste_image(),
             KeyCode::Char('u') if control => self.editor.delete_to_start(),
             KeyCode::Char('k') if control => self.editor.delete_to_end(),
             KeyCode::Char('w') if control => self.editor.delete_word(),

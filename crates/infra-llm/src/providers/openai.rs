@@ -3,7 +3,7 @@
 
 use async_trait::async_trait;
 use harxes_core_domain::domain::value_objects::{
-    Message, ProviderId, Role, TokenUsage, ToolCall, ToolSpec,
+    ImageRef, Message, ProviderId, Role, TokenUsage, ToolCall, ToolSpec,
 };
 use harxes_core_domain::ports::{AgentResponse, LlmError, LlmPort, TextDeltaSink};
 use serde::Serialize;
@@ -46,7 +46,7 @@ struct RequestFunction<'a> {
 struct ApiMessage<'a> {
     role: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    content: Option<String>,
+    content: Option<Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tool_calls: Vec<RequestToolCall<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -58,19 +58,23 @@ fn to_api_message(m: &Message) -> ApiMessage<'_> {
     match m.role {
         Role::System => ApiMessage {
             role: "system",
-            content: Some(m.content.clone()),
+            content: Some(m.content.as_str().into()),
             tool_calls: vec![],
             tool_call_id: None,
         },
         Role::User => ApiMessage {
             role: "user",
-            content: Some(m.content.clone()),
+            content: Some(if m.images.is_empty() {
+                m.content.as_str().into()
+            } else {
+                image_parts(&m.content, &m.images)
+            }),
             tool_calls: vec![],
             tool_call_id: None,
         },
         Role::Tool => ApiMessage {
             role: "tool",
-            content: Some(m.content.clone()),
+            content: Some(m.content.as_str().into()),
             tool_calls: vec![],
             tool_call_id: m.tool_call_id.as_deref(),
         },
@@ -91,7 +95,7 @@ fn to_api_message(m: &Message) -> ApiMessage<'_> {
             let content = if m.content.is_empty() {
                 None
             } else {
-                Some(m.content.clone())
+                Some(m.content.as_str().into())
             };
             ApiMessage {
                 role: "assistant",
@@ -102,11 +106,54 @@ fn to_api_message(m: &Message) -> ApiMessage<'_> {
         }
         Role::Assistant => ApiMessage {
             role: "assistant",
-            content: Some(m.content.clone()),
+            content: Some(m.content.as_str().into()),
             tool_calls: vec![],
             tool_call_id: None,
         },
     }
+}
+
+/// Text and images as one message body.
+fn image_parts(text: &str, images: &[ImageRef]) -> Value {
+    let images = images.iter().map(|image| match super::image_data(image) {
+        Some(data) => {
+            let url = format!("data:{};base64,{data}", image.media_type);
+            serde_json::json!({ "type": "image_url", "image_url": { "url": url } })
+        }
+        None => serde_json::json!({ "type": "text", "text": super::IMAGE_GONE }),
+    });
+    let text = serde_json::json!({ "type": "text", "text": text });
+    images.chain([text]).collect()
+}
+
+fn to_api_messages(messages: &[Message]) -> Vec<ApiMessage<'_>> {
+    let mut out = Vec::with_capacity(messages.len());
+    // Tool messages hold only text here, so their images follow the last of
+    // them as a user message.
+    let mut images = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+        out.push(to_api_message(message));
+        if message.role != Role::Tool {
+            continue;
+        }
+        images.extend(message.images.iter().cloned());
+        let more = messages
+            .get(index + 1)
+            .is_some_and(|m| m.role == Role::Tool);
+        if !more && !images.is_empty() {
+            out.push(ApiMessage {
+                role: "user",
+                content: Some(image_parts(
+                    "[Automatic note, not from the user] Images from the tool results above.",
+                    &images,
+                )),
+                tool_calls: vec![],
+                tool_call_id: None,
+            });
+            images.clear();
+        }
+    }
+    out
 }
 
 fn build_tools(tools: &[ToolSpec]) -> Vec<ToolDef<'_>> {
@@ -348,7 +395,7 @@ impl LlmPort for OpenAiClient {
         tools: &[harxes_core_domain::domain::value_objects::ToolSpec],
         temperature: Option<f64>,
     ) -> Result<AgentResponse, LlmError> {
-        let api_messages = messages.iter().map(to_api_message).collect();
+        let api_messages = to_api_messages(messages);
         let body = RequestBody {
             model: model_id,
             messages: api_messages,
@@ -439,7 +486,7 @@ impl LlmPort for OpenAiClient {
     ) -> Result<AgentResponse, LlmError> {
         let body = RequestBody {
             model: model_id,
-            messages: messages.iter().map(to_api_message).collect(),
+            messages: to_api_messages(messages),
             temperature,
             tools: build_tools(tools),
             stream: true,
@@ -566,6 +613,26 @@ mod tests {
             .unwrap();
         assert_eq!(reply.content, "It is 4.");
         assert_eq!(*deltas.lock().unwrap(), ["It is 4."]);
+    }
+
+    #[test]
+    fn images_from_tools_follow_all_results() {
+        let image = ImageRef {
+            path: "/gone.png".into(),
+            media_type: "image/png".into(),
+        };
+        let messages = [
+            Message::tool_result("1", "a").with_images(vec![image.clone()]),
+            Message::tool_result("2", "b"),
+            Message::new(Role::User, "and this?").with_images(vec![image]),
+            Message::new(Role::User, "plain"),
+        ];
+        let sent = serde_json::to_value(to_api_messages(&messages)).unwrap();
+        let roles: Vec<&str> = (0..5).map(|i| sent[i]["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["tool", "tool", "user", "user", "user"]);
+        assert_eq!(sent[2]["content"].as_array().unwrap().len(), 2);
+        assert_eq!(sent[3]["content"][1]["text"], "and this?");
+        assert_eq!(sent[4]["content"], "plain");
     }
 
     #[test]

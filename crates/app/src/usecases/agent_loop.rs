@@ -96,6 +96,21 @@ async fn pause(seconds: u64) {
     let _ = done.await;
 }
 
+/// What a step gives back to the model.
+struct ToolOutput {
+    text: String,
+    images: Vec<harxes_core_domain::domain::value_objects::ImageRef>,
+}
+
+impl From<String> for ToolOutput {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            images: Vec::new(),
+        }
+    }
+}
+
 /// Shared between a parent loop and its subagents: child token usage drains
 /// back to the parent, and the parent's remaining budget caps every child.
 #[derive(Default)]
@@ -118,6 +133,7 @@ pub struct AgentLoop {
     require_bash_approval: bool,
     require_write_approval: bool,
     fallback_models: Vec<String>,
+    images: Option<Arc<dyn harxes_core_domain::ports::ImageStorePort>>,
     backends: Vec<Arc<dyn harxes_core_domain::ports::ToolBackendPort>>,
     pre_tool_hook: Option<String>,
     post_tool_hook: Option<String>,
@@ -145,6 +161,7 @@ impl AgentLoop {
             require_bash_approval: false,
             require_write_approval: false,
             fallback_models: Vec::new(),
+            images: None,
             backends: Vec::new(),
             pre_tool_hook: None,
             post_tool_hook: None,
@@ -204,6 +221,15 @@ impl AgentLoop {
     /// Attach an observer for live tool-execution feedback.
     pub fn with_observer(mut self, o: Arc<dyn harxes_core_domain::ports::ToolObserver>) -> Self {
         self.observer = Some(o);
+        self
+    }
+
+    /// Where images returned by tools are kept. Without it they are left out.
+    pub fn with_image_store(
+        mut self,
+        images: Arc<dyn harxes_core_domain::ports::ImageStorePort>,
+    ) -> Self {
+        self.images = Some(images);
         self
     }
 
@@ -269,6 +295,7 @@ impl AgentLoop {
             require_bash_approval: self.require_bash_approval,
             require_write_approval: self.require_write_approval,
             fallback_models: self.fallback_models.clone(),
+            images: self.images.clone(),
             backends: self.backends.clone(),
             pre_tool_hook: self.pre_tool_hook.clone(),
             post_tool_hook: self.post_tool_hook.clone(),
@@ -346,7 +373,7 @@ impl AgentLoop {
         provider_id: &ProviderId,
         model_id: &str,
         call: &ToolCall,
-    ) -> String {
+    ) -> ToolOutput {
         use harxes_core_domain::domain::services::tool_protocol::{parse_args, ParsedArgs, ToolId};
         if let Some(obs) = &self.observer {
             obs.on_tool_start(
@@ -363,7 +390,7 @@ impl AgentLoop {
                 if let Some(obs) = &self.observer {
                     obs.on_tool_result(call.name.as_str(), &Self::preview(&blocked, 100));
                 }
-                return blocked;
+                return blocked.into();
             }
         }
         let is_builtin =
@@ -378,19 +405,28 @@ impl AgentLoop {
                         .await;
                 }
                 if let Some(obs) = &self.observer {
-                    obs.on_tool_result(call.name.as_str(), &Self::preview(result.as_str(), 100));
+                    obs.on_tool_result(call.name.as_str(), &Self::preview(&result.text, 100));
                 }
                 return result;
             }
         }
-        let result = match ToolId::parse(call.name.as_str()) {
+        let mut images = Vec::new();
+        let text = match ToolId::parse(call.name.as_str()) {
             Some(tool) => match parse_args(tool, &call.arguments) {
                 ParsedArgs::Bash { command } => self.run_bash(&command).await,
                 ParsedArgs::Read {
                     path,
                     offset,
                     limit,
-                } => self.read_file(&path, offset, limit).await,
+                } => {
+                    if crate::services::listing::is_image(&path) {
+                        let output = self.read_image(&path).await;
+                        images = output.images;
+                        output.text
+                    } else {
+                        self.read_file(&path, offset, limit).await
+                    }
+                }
                 ParsedArgs::Write { path, content } => self.write_file_parts(&path, &content).await,
                 ParsedArgs::Search {
                     query,
@@ -421,13 +457,14 @@ impl AgentLoop {
             },
             None => format!("unknown tool '{}'", call.name),
         };
+        let result = ToolOutput { text, images };
         if let Some(hook) = &self.post_tool_hook {
             let _ = self
                 .run_hook(hook, call.name.as_str(), call.arguments.as_str())
                 .await;
         }
         if let Some(obs) = &self.observer {
-            obs.on_tool_result(call.name.as_str(), &Self::preview(result.as_str(), 100));
+            obs.on_tool_result(call.name.as_str(), &Self::preview(&result.text, 100));
         }
         result
     }
@@ -529,20 +566,58 @@ impl AgentLoop {
         &self,
         backend: &dyn harxes_core_domain::ports::ToolBackendPort,
         call: &ToolCall,
-    ) -> String {
+    ) -> ToolOutput {
         if let Some(approval) = backend.approval(&call.name, &call.arguments) {
             match &self.decider {
                 Some(decider) if decider.decide_tool(&approval) => {}
-                Some(_) => return format!("permission denied: {} was not approved", call.name),
+                Some(_) => {
+                    return format!("permission denied: {} was not approved", call.name).into()
+                }
                 None => {
                     return format!(
                         "permission required: {} needs approval but no approver is attached",
                         call.name
                     )
+                    .into()
                 }
             }
         }
-        backend.call_tool(&call.name, &call.arguments).await
+        let reply = backend.call_tool(&call.name, &call.arguments).await;
+        self.keep_images(reply)
+    }
+
+    async fn read_image(&self, path: &str) -> ToolOutput {
+        match self.fsys.read_bytes(path.trim()).await {
+            Ok(bytes) => self.keep_images(harxes_core_domain::ports::ToolReply {
+                text: String::new(),
+                images: vec![bytes],
+            }),
+            Err(error) => format!("read error {error}").into(),
+        }
+    }
+
+    /// Save the images a tool returned, noting in its text how that went.
+    fn keep_images(&self, reply: harxes_core_domain::ports::ToolReply) -> ToolOutput {
+        let mut output = ToolOutput::from(reply.text);
+        for bytes in reply.images {
+            let stored = match &self.images {
+                Some(store) => store.store(&bytes),
+                None => Err("images are not supported here".into()),
+            };
+            let note = match stored {
+                Ok(image) => {
+                    output.images.push(image);
+                    "[image attached]".to_string()
+                }
+                Err(error) if output.text.is_empty() => format!("read error: {error}"),
+                Err(error) => format!("[image left out: {error}]"),
+            };
+            if !output.text.is_empty() {
+                output.text.push('\n');
+            }
+            output.text.push_str(&note);
+        }
+        output
     }
 
     async fn write_file_parts(&self, path: &str, content: &str) -> String {
@@ -877,16 +952,17 @@ impl AgentLoop {
             transcript.push(step);
             let outputs =
                 futures_util::future::join_all(resp.tool_calls.iter().map(|call| async move {
-                    let output = harxes_core_domain::domain::services::tool_protocol::clip_output(
-                        self.execute_call(provider_id, model, call).await,
+                    let output = self.execute_call(provider_id, model, call).await;
+                    let text = harxes_core_domain::domain::services::tool_protocol::clip_output(
+                        output.text,
                     );
-                    self.publish(&Message::tool_result(call.id.clone(), output.clone()));
-                    output
+                    let message =
+                        Message::tool_result(call.id.clone(), text).with_images(output.images);
+                    self.publish(&message);
+                    message
                 }))
                 .await;
-            for (call, output) in resp.tool_calls.iter().zip(outputs) {
-                transcript.push(Message::tool_result(call.id.clone(), output));
-            }
+            transcript.extend(outputs);
             // Count what subagents spent this round toward our own totals.
             {
                 use std::sync::atomic::Ordering;
@@ -972,11 +1048,11 @@ impl crate::ports::AgentPort for AgentLoop {
         provider_id: &ProviderId,
         model_id: &str,
         history: &[Message],
-        user_prompt: &str,
+        message: &Message,
         limits: &LoopLimits,
     ) -> Result<crate::ports::ConversationResult, LlmError> {
         let mut transcript = history.to_vec();
-        transcript.push(Message::new(Role::User, user_prompt.to_string()));
+        transcript.push(message.clone());
         let (outcome, final_transcript) = self
             .run_loop(provider_id, model_id, transcript, limits, None)
             .await?;
@@ -991,12 +1067,12 @@ impl crate::ports::AgentPort for AgentLoop {
         provider_id: &ProviderId,
         model_id: &str,
         history: &[Message],
-        user_prompt: &str,
+        message: &Message,
         limits: &LoopLimits,
         on_delta: TextDeltaSink,
     ) -> Result<crate::ports::ConversationResult, LlmError> {
         let mut transcript = history.to_vec();
-        transcript.push(Message::new(Role::User, user_prompt.to_string()));
+        transcript.push(message.clone());
         let (outcome, final_transcript) = self
             .run_loop(provider_id, model_id, transcript, limits, Some(on_delta))
             .await?;
@@ -1188,9 +1264,16 @@ mod tests {
         );
         let pid = ProviderId::new("x").unwrap();
         use crate::ports::AgentPort;
-        let res = AgentPort::continue_chat(&a, &pid, "m", &[], "go", &LoopLimits::default())
-            .await
-            .unwrap();
+        let res = AgentPort::continue_chat(
+            &a,
+            &pid,
+            "m",
+            &[],
+            &Message::new(Role::User, "go"),
+            &LoopLimits::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(res.outcome.final_text, "recovered");
     }
 
@@ -1307,9 +1390,16 @@ mod tests {
         let a = agent(script);
         let pid = ProviderId::new("x").unwrap();
         use crate::ports::AgentPort;
-        let res = AgentPort::continue_chat(&a, &pid, "m", &[], "go", &LoopLimits::default())
-            .await
-            .unwrap();
+        let res = AgentPort::continue_chat(
+            &a,
+            &pid,
+            "m",
+            &[],
+            &Message::new(Role::User, "go"),
+            &LoopLimits::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(res.outcome.final_text, "parent done");
         let tool_msg = res
             .transcript
@@ -1364,9 +1454,16 @@ mod tests {
         .with_tool_hooks(Some("block-tools".into()), None);
         let pid = ProviderId::new("x").unwrap();
         use crate::ports::AgentPort;
-        let res = AgentPort::continue_chat(&a, &pid, "m", &[], "go", &LoopLimits::default())
-            .await
-            .unwrap();
+        let res = AgentPort::continue_chat(
+            &a,
+            &pid,
+            "m",
+            &[],
+            &Message::new(Role::User, "go"),
+            &LoopLimits::default(),
+        )
+        .await
+        .unwrap();
         let tool_msg = res
             .transcript
             .iter()
@@ -1493,7 +1590,8 @@ mod tests {
                     arguments: r#"{"query":"needle","path":"src"}"#.into(),
                 },
             )
-            .await;
+            .await
+            .text;
 
         assert_eq!(output, "src/lib.rs:7: found needle");
     }
@@ -1647,6 +1745,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_image_read_by_the_agent_reaches_the_model() {
+        use harxes_core_domain::domain::value_objects::ImageRef;
+
+        struct Pictures;
+        #[async_trait::async_trait]
+        impl FileSystemPort for Pictures {
+            async fn read(&self, _: &str) -> Result<String, FsError> {
+                Err(FsError::Io("not text".into()))
+            }
+            async fn read_bytes(&self, path: &str) -> Result<Vec<u8>, FsError> {
+                Ok(path.as_bytes().to_vec())
+            }
+            async fn write(&self, _: &str, _: &str) -> Result<(), FsError> {
+                Ok(())
+            }
+        }
+        struct Store;
+        impl harxes_core_domain::ports::ImageStorePort for Store {
+            fn store(&self, bytes: &[u8]) -> Result<ImageRef, String> {
+                if bytes == b"bad.png" {
+                    return Err("damaged".into());
+                }
+                Ok(ImageRef {
+                    path: String::from_utf8_lossy(bytes).into(),
+                    media_type: "image/png".into(),
+                })
+            }
+        }
+        let read = |id: &str, path: &str| ToolCall {
+            id: id.into(),
+            name: "Read".into(),
+            arguments: format!(r#"{{"path":"{path}"}}"#),
+        };
+        let step = AgentResponse {
+            content: String::new(),
+            usage: Default::default(),
+            tool_calls: vec![read("1", "ok.PNG"), read("2", "bad.png")],
+        };
+        let llm = Arc::new(FakeLlmScript(Mutex::new(vec![step])));
+        let agent = AgentLoop::new(llm, Arc::new(FakeShell), Arc::new(Pictures))
+            .with_image_store(Arc::new(Store));
+        let start = vec![Message::new(Role::User, "look")];
+        let provider = ProviderId::new("p").unwrap();
+        let (_, transcript) = agent
+            .run_loop(&provider, "m", start, &LoopLimits::default(), None)
+            .await
+            .unwrap();
+        let results: Vec<&Message> = transcript.iter().filter(|m| m.role == Role::Tool).collect();
+        assert_eq!(results[0].images[0].path, "ok.PNG");
+        assert_eq!(results[0].content, "[image attached]");
+        assert!(results[1].images.is_empty());
+        assert_eq!(results[1].content, "read error: damaged");
+    }
+
+    #[tokio::test]
     async fn external_tools_run_only_when_allowed() {
         use harxes_core_domain::ports::{PermissionDecider, ToolApproval, ToolBackendPort};
 
@@ -1659,8 +1812,12 @@ mod tests {
             fn owns(&self, name: &str) -> bool {
                 name == "mcp__x__echo"
             }
-            async fn call_tool(&self, _: &str, arguments: &str) -> String {
-                arguments.to_string()
+            async fn call_tool(
+                &self,
+                _: &str,
+                arguments: &str,
+            ) -> harxes_core_domain::ports::ToolReply {
+                arguments.into()
             }
         }
         struct Only(&'static str);
@@ -1688,12 +1845,15 @@ mod tests {
         };
         let provider = ProviderId::new("p").unwrap();
         let denied = agent().with_decider(Arc::new(Only("other")));
-        let output = denied.execute_call(&provider, "m", &call).await;
+        let output = denied.execute_call(&provider, "m", &call).await.text;
         assert!(output.starts_with("permission denied"), "{output}");
-        let output = agent().execute_call(&provider, "m", &call).await;
+        let output = agent().execute_call(&provider, "m", &call).await.text;
         assert!(output.starts_with("permission required"), "{output}");
         let allowed = agent().with_decider(Arc::new(Only("mcp__x__echo")));
-        assert_eq!(allowed.execute_call(&provider, "m", &call).await, "payload");
+        assert_eq!(
+            allowed.execute_call(&provider, "m", &call).await.text,
+            "payload"
+        );
     }
 
     #[test]
@@ -1818,7 +1978,13 @@ mod tests {
             Message::new(Role::User, "first"),
         ];
         let res = a
-            .continue_chat(&pid, "m", &history, "second", &LoopLimits::default())
+            .continue_chat(
+                &pid,
+                "m",
+                &history,
+                &Message::new(Role::User, "second"),
+                &LoopLimits::default(),
+            )
             .await
             .unwrap();
         assert_eq!(res.outcome.iterations, 1);
@@ -1836,7 +2002,14 @@ mod tests {
         let on_delta: TextDeltaSink = Arc::new(move |text| captured.lock().unwrap().push(text));
 
         let result = a
-            .continue_chat_stream(&pid, "m", &[], "hello", &LoopLimits::default(), on_delta)
+            .continue_chat_stream(
+                &pid,
+                "m",
+                &[],
+                &Message::new(Role::User, "hello"),
+                &LoopLimits::default(),
+                on_delta,
+            )
             .await
             .unwrap();
 

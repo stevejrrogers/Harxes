@@ -30,23 +30,63 @@ enum RequestContentBlock {
     },
     ToolResult {
         tool_use_id: String,
-        content: String,
+        content: ToolResultContent,
     },
+    Image {
+        source: ImageSource,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ToolResultContent {
+    Text(String),
+    Blocks(Vec<RequestContentBlock>),
+}
+
+#[derive(Serialize)]
+struct ImageSource {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    media_type: String,
+    data: String,
+}
+
+/// A message's images, then its text.
+fn with_images(message: &Message) -> Vec<RequestContentBlock> {
+    let images = message
+        .images
+        .iter()
+        .map(|image| match super::image_data(image) {
+            Some(data) => RequestContentBlock::Image {
+                source: ImageSource {
+                    kind: "base64",
+                    media_type: image.media_type.clone(),
+                    data,
+                },
+            },
+            None => RequestContentBlock::Text {
+                text: super::IMAGE_GONE.into(),
+            },
+        });
+    let text = RequestContentBlock::Text {
+        text: message.content.clone(),
+    };
+    images.chain([text]).collect()
 }
 
 fn to_api_message(message: &Message) -> Result<ApiMessage, String> {
     let (role, mut content) = match message.role {
-        Role::User => (
-            "user",
-            vec![RequestContentBlock::Text {
-                text: message.content.clone(),
-            }],
-        ),
+        Role::User => ("user", with_images(message)),
         Role::Tool => {
             let block = match &message.tool_call_id {
                 Some(id) => RequestContentBlock::ToolResult {
                     tool_use_id: id.clone(),
-                    content: message.content.clone(),
+                    content: if message.images.is_empty() {
+                        ToolResultContent::Text(message.content.clone())
+                    } else {
+                        ToolResultContent::Blocks(with_images(message))
+                    },
                 },
                 None => RequestContentBlock::Text {
                     text: message.content.clone(),
@@ -575,6 +615,29 @@ mod tests {
         assert_eq!(result_json["role"], "user");
         assert_eq!(result_json["content"][0]["type"], "tool_result");
         assert_eq!(result_json["content"][0]["tool_use_id"], "call-1");
+    }
+
+    #[test]
+    fn images_go_with_messages_and_results() {
+        let path = std::env::temp_dir().join(format!("harxes-llm-{}.png", std::process::id()));
+        std::fs::write(&path, b"abc").unwrap();
+        let image = |path: String| harxes_core_domain::domain::value_objects::ImageRef {
+            path,
+            media_type: "image/png".into(),
+        };
+        let images = vec![image(path.display().to_string()), image("/gone.png".into())];
+        let user = Message::new(Role::User, "look").with_images(images.clone());
+        let user = serde_json::to_value(to_api_message(&user).unwrap()).unwrap();
+        assert_eq!(
+            user["content"][0],
+            json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"YWJj"}})
+        );
+        assert_eq!(user["content"][1]["text"], super::super::IMAGE_GONE);
+        assert_eq!(user["content"][2]["text"], "look");
+        let result = Message::tool_result("1", "shot").with_images(images);
+        let result = serde_json::to_value(to_api_message(&result).unwrap()).unwrap();
+        assert_eq!(result["content"][0]["content"][0]["type"], "image");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

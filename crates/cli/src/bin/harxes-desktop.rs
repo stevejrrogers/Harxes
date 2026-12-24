@@ -132,6 +132,8 @@ struct DesktopApp {
     pending_send: bool,
     focus_composer: bool,
     cursor_to_end: bool,
+    /// Whether the last press of V reached the app as a key or as text.
+    v_key_seen: bool,
     sidebar_open: bool,
     picker: Picker,
     files: Option<(PathBuf, Vec<String>)>,
@@ -196,6 +198,7 @@ impl DesktopApp {
             pending_send: false,
             focus_composer: true,
             cursor_to_end: false,
+            v_key_seen: false,
             sidebar_open: true,
             picker: Picker::default(),
             files: None,
@@ -510,6 +513,67 @@ impl DesktopApp {
                 self.say(format!("Could not restore the chat: {error}"));
             }
             self.refresh_sessions();
+        }
+    }
+
+    // ---- Images ----
+
+    fn insert_image(&mut self, marker: Result<String, String>) {
+        match marker {
+            Ok(marker) => {
+                let input = &mut self.chat.input;
+                if !input.is_empty() && !input.ends_with(char::is_whitespace) {
+                    input.push(' ');
+                }
+                input.push_str(&format!("{marker} "));
+                self.focus_composer = true;
+                self.cursor_to_end = true;
+            }
+            Err(error) => self.say(error),
+        }
+    }
+
+    fn attach_file(&mut self, path: &Path) {
+        let marker = self.chat.attach_file(path);
+        self.insert_image(marker);
+    }
+
+    /// Take images dropped on the window or pasted into the composer.
+    fn receive_images(&mut self, ctx: &egui::Context) {
+        let (dropped, events) = ctx.input(|i| (i.raw.dropped_files.clone(), i.events.clone()));
+        for path in dropped.into_iter().filter_map(|file| file.path) {
+            if harxes_app::services::listing::is_image(&path.to_string_lossy()) {
+                self.attach_file(&path);
+            } else {
+                self.say("Drop an image here, or type @ to name a file.");
+            }
+        }
+        for event in events {
+            match event {
+                egui::Event::Paste(_) => self.v_key_seen = true,
+                egui::Event::Key {
+                    key: egui::Key::V,
+                    pressed: true,
+                    ..
+                } => self.v_key_seen = true,
+                // The toolkit drops a paste shortcut when the clipboard holds
+                // no text, but still reports that the key was let go.
+                egui::Event::Key {
+                    key: egui::Key::V,
+                    pressed: false,
+                    ..
+                } if !std::mem::take(&mut self.v_key_seen) => {
+                    let composer = egui::Id::new("composer-input");
+                    if ctx.memory(|m| m.focused().is_none_or(|id| id == composer)) {
+                        match self.chat.attach_clipboard() {
+                            Ok(Some(marker)) => self.insert_image(Ok(marker)),
+                            Ok(None) => {}
+                            Err(error) => self.say(error),
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -959,6 +1023,7 @@ impl eframe::App for DesktopApp {
         self.report(saved);
         theme::set_dark(self.dark);
         theme::apply(ctx);
+        self.receive_images(ctx);
         self.update_picker();
         self.handle_picker_keys(ctx);
 

@@ -30,13 +30,13 @@ pub trait AgentPort: Send + Sync {
         limits: &LoopLimits,
     ) -> Result<LoopOutcome, LlmError>;
 
-    /// Continue a conversation from prior history with a new user turn.
+    /// Continue a conversation from prior history with a new user message.
     async fn continue_chat(
         &self,
         provider_id: &ProviderId,
         model_id: &str,
         history: &[Message],
-        user_prompt: &str,
+        message: &Message,
         limits: &LoopLimits,
     ) -> Result<ConversationResult, LlmError>;
 
@@ -51,12 +51,12 @@ pub trait AgentPort: Send + Sync {
         provider_id: &ProviderId,
         model_id: &str,
         history: &[Message],
-        user_prompt: &str,
+        message: &Message,
         limits: &LoopLimits,
         on_delta: TextDeltaSink,
     ) -> Result<ConversationResult, LlmError> {
         let result = self
-            .continue_chat(provider_id, model_id, history, user_prompt, limits)
+            .continue_chat(provider_id, model_id, history, message, limits)
             .await?;
         if !result.outcome.final_text.is_empty() {
             on_delta(result.outcome.final_text.clone());

@@ -196,7 +196,7 @@ pub fn all_tool_specs() -> Vec<ToolSpec> {
                 "required": ["command"],
                 "additionalProperties": false
             })),
-        ToolSpec::new("Read", "Read a file from disk by path. Long files come in parts: pass offset and limit to read a given range of lines.")
+        ToolSpec::new("Read", "Read a file from disk by path; images are shown to you. Long files come in parts: pass offset and limit to read a given range of lines.")
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {

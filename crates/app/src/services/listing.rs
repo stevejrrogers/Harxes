@@ -2,6 +2,16 @@
 
 use harxes_core_domain::ports::FileList;
 
+/// Whether a path names an image a model can look at.
+pub fn is_image(path: &str) -> bool {
+    let extension = path.trim().rsplit_once('.').map(|(_, extension)| extension);
+    extension.is_some_and(|extension| {
+        ["png", "jpg", "jpeg", "gif", "webp"]
+            .iter()
+            .any(|known| extension.eq_ignore_ascii_case(known))
+    })
+}
+
 /// `limit` lines of a file from line `offset` (counting from 1). A part of a
 /// longer file says which part it is.
 pub fn file_part(content: String, offset: usize, limit: usize) -> String {

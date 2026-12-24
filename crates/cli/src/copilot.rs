@@ -4,9 +4,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::prelude::{Engine as _, BASE64_STANDARD};
 use copilot_sdk::tool::ToolHandler;
 use copilot_sdk::types::{
-    CreateSessionOptions, MessageOptions, SystemMessageConfig, Tool, ToolInvocation, ToolResult,
+    Attachment, CreateSessionOptions, MessageOptions, SystemMessageConfig, Tool, ToolBinaryResult,
+    ToolInvocation, ToolResult, ToolResultExpanded,
 };
 use copilot_sdk::{Client, ClientMode, ClientOptions, OwnedRuntimeOptions, RuntimeConnection};
 use harxes_app::ports::{AgentPort, ConversationResult};
@@ -15,11 +17,12 @@ use harxes_core_domain::domain::services::tool_protocol::{
     clip_output, glob_parameters, parse_args, parse_todo, todo_parameters, ParsedArgs, ToolId,
     GLOB_DESCRIPTION, TODO_DESCRIPTION,
 };
-use harxes_core_domain::domain::value_objects::{Message, ProviderId, Role, ToolCall};
+use harxes_core_domain::domain::value_objects::{ImageRef, Message, ProviderId, Role, ToolCall};
 use harxes_core_domain::ports::{
-    CommandOutput, FileSystemPort, ShellExitStatus, ShellPort, TextDeltaSink, ToolBackendPort,
-    ToolObserver,
+    CommandOutput, FileSystemPort, ImageStorePort, ShellExitStatus, ShellPort, TextDeltaSink,
+    ToolBackendPort, ToolObserver,
 };
+use harxes_infra_fs::images::ImageStore;
 use harxes_infra_fs::WorkspaceFileSystem;
 use harxes_infra_shell::TokioCommandShell;
 use serde_json::{json, Value};
@@ -234,6 +237,7 @@ struct WorkspaceTools {
     fs: WorkspaceFileSystem,
     shell: TokioCommandShell,
     web: harxes_infra_web::WebBackend,
+    images: ImageStore,
     approval_gate: Arc<crate::compose::ApprovalGate>,
     decider: Arc<crate::compose::GateDecider>,
 }
@@ -261,7 +265,7 @@ impl WorkspaceTools {
                 .with_skip_permission(true)
                 .with_handler(self.clone()),
             Tool::new("workspace_read")
-                .with_description("Read a UTF-8 file inside the selected workspace. Long files come in parts: pass offset and limit to read a given range of lines.")
+                .with_description("Read a UTF-8 file or look at an image inside the selected workspace. Long files come in parts: pass offset and limit to read a given range of lines.")
                 .with_parameters(json!({
                     "type": "object",
                     "properties": {
@@ -381,6 +385,9 @@ impl WorkspaceTools {
                 else {
                     return Ok(ToolResult::Text("tool error: path must be a string".into()));
                 };
+                if harxes_app::services::listing::is_image(&path) {
+                    return Ok(self.read_image(&path).await);
+                }
                 let result = self.fs.read(&path).await;
                 Ok(ToolResult::Text(match result {
                     Ok(contents) => {
@@ -418,7 +425,8 @@ impl WorkspaceTools {
                         )));
                     }
                 }
-                Ok(ToolResult::Text(self.web.call_tool(&name, &arguments).await))
+                let reply = self.web.call_tool(&name, &arguments).await;
+                Ok(ToolResult::Text(reply.text))
             }
             "workspace_search" => {
                 let Some(query) = invocation.arguments.get("query").and_then(Value::as_str) else {
@@ -527,6 +535,28 @@ impl WorkspaceTools {
                 invocation.tool_name
             ))),
         }
+    }
+
+    async fn read_image(&self, path: &str) -> ToolResult {
+        let bytes = match self.fs.read_bytes(path).await {
+            Ok(bytes) => bytes,
+            Err(error) => return ToolResult::Text(format!("read error: {error}")),
+        };
+        let image = match self.images.store(&bytes) {
+            Ok(image) => image,
+            Err(error) => return ToolResult::Text(format!("read error: {error}")),
+        };
+        let Ok(bytes) = std::fs::read(&image.path) else {
+            return ToolResult::Text("read error: the image could not be loaded".into());
+        };
+        let mut result = ToolResultExpanded::new("[image attached]", "success");
+        result.binary_results_for_llm = Some(vec![ToolBinaryResult {
+            data: BASE64_STANDARD.encode(bytes),
+            mime_type: image.media_type,
+            r#type: "image".into(),
+            description: None,
+        }]);
+        ToolResult::Expanded(result)
     }
 
     async fn read_optional_file(&self, path: &str) -> Result<Option<String>, String> {
@@ -727,9 +757,9 @@ impl TurnLog {
         self.steps[first_new..].to_vec()
     }
 
-    fn into_result(self, history: &[Message], user_prompt: &str) -> ConversationResult {
+    fn into_result(self, history: &[Message], message: &Message) -> ConversationResult {
         let mut transcript = history.to_vec();
-        transcript.push(Message::new(Role::User, user_prompt));
+        transcript.push(message.clone());
         let iterations = 1 + self
             .steps
             .iter()
@@ -753,6 +783,15 @@ impl TurnLog {
             transcript,
         }
     }
+}
+
+/// An image as part of a message. None when its file is gone.
+fn attachment(image: &ImageRef) -> Option<Attachment> {
+    Some(Attachment::Blob {
+        data: BASE64_STANDARD.encode(std::fs::read(&image.path).ok()?),
+        mime_type: image.media_type.clone(),
+        display_name: None,
+    })
 }
 
 /// The name the rest of Harxes uses for a Copilot tool.
@@ -840,7 +879,7 @@ impl CopilotAgent {
         &self,
         model_id: &str,
         history: &[Message],
-        user_prompt: &str,
+        message: &Message,
         limits: &LoopLimits,
         on_delta: Option<TextDeltaSink>,
     ) -> Result<ConversationResult, harxes_core_domain::ports::LlmError> {
@@ -850,7 +889,7 @@ impl CopilotAgent {
         }
         let client = guard.as_ref().expect("client just ensured");
         let result = self
-            .run_session(client, model_id, history, user_prompt, limits, on_delta)
+            .run_session(client, model_id, history, message, limits, on_delta)
             .await;
         if result.is_err() {
             // The runtime may be wedged: stop it (ignore cleanup errors, the
@@ -896,14 +935,15 @@ impl CopilotAgent {
         client: &Client,
         model_id: &str,
         history: &[Message],
-        user_prompt: &str,
+        message: &Message,
         limits: &LoopLimits,
         on_delta: Option<TextDeltaSink>,
     ) -> Result<ConversationResult, harxes_core_domain::ports::LlmError> {
         let warm = self.warm.lock().unwrap().take();
+        let mut attachments = Vec::new();
         let (session, prompt) = match warm {
             Some(warm) if warm.fingerprint == fingerprint(model_id, history) => {
-                (warm.session, user_prompt.to_string())
+                (warm.session, message.content.clone())
             }
             stale => {
                 if let Some(stale) = stale {
@@ -917,13 +957,23 @@ impl CopilotAgent {
                 let session = self
                     .create_session(client, model_id, system_prompt, tool_turn_limit(limits))
                     .await?;
-                (session, format_history(&trimmed, user_prompt))
+                // The newest images of the earlier conversation, oldest first.
+                const MAX_EARLIER_IMAGES: usize = 6;
+                let earlier = trimmed.iter().rev().flat_map(|m| m.images.iter().rev());
+                attachments.extend(earlier.take(MAX_EARLIER_IMAGES).filter_map(attachment));
+                attachments.reverse();
+                (session, format_history(&trimmed, &message.content))
             }
         };
         let running = RunningSession(Some(session));
+        attachments.extend(message.images.iter().filter_map(attachment));
+        let mut prompt = MessageOptions::new(prompt);
+        if !attachments.is_empty() {
+            prompt = prompt.with_attachments(attachments);
+        }
         let log = self.run_turn(running.get(), prompt, on_delta).await?;
         let session = running.finish();
-        let result = log.into_result(history, user_prompt);
+        let result = log.into_result(history, message);
         *self.warm.lock().unwrap() = Some(WarmSession {
             session,
             fingerprint: fingerprint(model_id, &result.transcript),
@@ -983,6 +1033,7 @@ impl CopilotAgent {
                 })?,
                 shell: TokioCommandShell::new(120),
                 web: Default::default(),
+                images: ImageStore::new(crate::compose::default_config_dir()),
                 approval_gate: self.approval_gate.clone(),
                 decider: self.decider.clone(),
             });
@@ -1016,12 +1067,11 @@ impl CopilotAgent {
     async fn run_turn(
         &self,
         session: &copilot_sdk::session::Session,
-        prompt: String,
+        prompt: MessageOptions,
         on_delta: Option<TextDeltaSink>,
     ) -> Result<TurnLog, harxes_core_domain::ports::LlmError> {
         // Generous: the wait includes the time the user takes to approve.
-        let message =
-            MessageOptions::new(prompt).with_wait_timeout(Duration::from_secs(6 * 60 * 60));
+        let message = prompt.with_wait_timeout(Duration::from_secs(6 * 60 * 60));
         let mut log = TurnLog::default();
         let mut events = session.subscribe();
         let response = session.send_and_wait(message);
@@ -1135,7 +1185,8 @@ impl AgentPort for CopilotAgent {
         limits: &LoopLimits,
     ) -> Result<LoopOutcome, harxes_core_domain::ports::LlmError> {
         let history = [Message::new(Role::System, system_prompt)];
-        self.respond(model_id, &history, user_prompt, limits, None)
+        let message = Message::new(Role::User, user_prompt);
+        self.respond(model_id, &history, &message, limits, None)
             .await
             .map(|result| result.outcome)
     }
@@ -1145,11 +1196,10 @@ impl AgentPort for CopilotAgent {
         _provider_id: &ProviderId,
         model_id: &str,
         history: &[Message],
-        user_prompt: &str,
+        message: &Message,
         limits: &LoopLimits,
     ) -> Result<ConversationResult, harxes_core_domain::ports::LlmError> {
-        self.respond(model_id, history, user_prompt, limits, None)
-            .await
+        self.respond(model_id, history, message, limits, None).await
     }
 
     async fn continue_chat_stream(
@@ -1157,11 +1207,11 @@ impl AgentPort for CopilotAgent {
         _provider_id: &ProviderId,
         model_id: &str,
         history: &[Message],
-        user_prompt: &str,
+        message: &Message,
         limits: &LoopLimits,
         on_delta: TextDeltaSink,
     ) -> Result<ConversationResult, harxes_core_domain::ports::LlmError> {
-        self.respond(model_id, history, user_prompt, limits, Some(on_delta))
+        self.respond(model_id, history, message, limits, Some(on_delta))
             .await
     }
 }
@@ -1272,7 +1322,7 @@ mod tests {
         log.record("assistant.message", &json!({"content": "Done."}));
 
         let history = [Message::new(Role::System, "sys")];
-        let result = log.into_result(&history, "list files");
+        let result = log.into_result(&history, &Message::new(Role::User, "list files"));
         let roles: Vec<Role> = result.transcript.iter().map(|m| m.role).collect();
         assert_eq!(
             roles,

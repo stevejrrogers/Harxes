@@ -301,6 +301,7 @@ fn tool_body(
             out.extend(head(&clean(content), 6, view));
             out
         }
+        "Read" if output == "[image attached]" => vec![note("Looked at the image".into())],
         "Read" if !failed && !view.detail => {
             vec![note(format!("Read {} lines", output.lines().count()))]
         }

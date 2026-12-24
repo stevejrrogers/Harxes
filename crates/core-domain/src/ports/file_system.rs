@@ -44,6 +44,10 @@ pub struct FileList {
 #[async_trait]
 pub trait FileSystemPort: Send + Sync {
     async fn read(&self, path: &str) -> Result<String, FsError>;
+    /// A file that is not text.
+    async fn read_bytes(&self, _path: &str) -> Result<Vec<u8>, FsError> {
+        Err(FsError::Io("this filesystem reads only text files".into()))
+    }
     async fn write(&self, path: &str, content: &str) -> Result<(), FsError>;
 
     async fn search_text(

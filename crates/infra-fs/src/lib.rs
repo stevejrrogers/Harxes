@@ -3,6 +3,7 @@
 
 pub mod context;
 mod glob;
+pub mod images;
 
 use async_trait::async_trait;
 use harxes_core_domain::ports::{FileList, FileSystemPort, FsError, TextMatch, TextSearchResult};
@@ -236,6 +237,12 @@ impl FileSystemPort for HostFileSystem {
         }
     }
 
+    async fn read_bytes(&self, path: &str) -> Result<Vec<u8>, FsError> {
+        tokio::fs::read(path)
+            .await
+            .map_err(|error| map_io_error(Path::new(path), error))
+    }
+
     async fn write(&self, path: &str, content: &str) -> Result<(), FsError> {
         tokio::fs::write(path, content)
             .await
@@ -459,6 +466,13 @@ impl WorkspaceFileSystem {
 
 #[async_trait]
 impl FileSystemPort for WorkspaceFileSystem {
+    async fn read_bytes(&self, path: &str) -> Result<Vec<u8>, FsError> {
+        let path = self.resolve_read(path).await?;
+        tokio::fs::read(&path)
+            .await
+            .map_err(|error| map_io_error(&path, error))
+    }
+
     async fn read(&self, path: &str) -> Result<String, FsError> {
         let resolved = self.resolve_read(path).await?;
         tokio::fs::read_to_string(resolved)

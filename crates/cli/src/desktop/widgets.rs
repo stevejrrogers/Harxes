@@ -236,6 +236,44 @@ pub fn elided(
     ui.painter().layout_job(job)
 }
 
+/// A picture that opens when clicked, or `label` when it cannot be shown.
+pub fn thumbnail(ui: &mut Ui, path: &str, side: f32, label: &str) -> Response {
+    let id = egui::Id::new(("thumbnail", path));
+    let known: Option<Option<egui::TextureHandle>> = ui.data(|data| data.get_temp(id));
+    let texture = known.unwrap_or_else(|| {
+        // Sharp on dense screens at the largest size used.
+        let small = harxes_infra_fs::images::thumbnail(std::path::Path::new(path), 480);
+        let texture = small.map(|(width, height, pixels)| {
+            let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &pixels);
+            ui.ctx().load_texture(path, image, Default::default())
+        });
+        ui.data_mut(|data| data.insert_temp(id, texture.clone()));
+        texture
+    });
+    let p = pal();
+    let response = match texture {
+        Some(texture) => {
+            let size = texture.size_vec2();
+            let size = size * (side / size.max_elem().max(1.0)).min(1.0);
+            let image = egui::Image::new((texture.id(), size)).corner_radius(CornerRadius::same(8));
+            let response = ui.add(image.sense(Sense::click()));
+            ui.painter().rect_stroke(
+                response.rect,
+                CornerRadius::same(8),
+                Stroke::new(1.0, p.border),
+                StrokeKind::Inside,
+            );
+            response
+        }
+        None => chip(ui, Some(Icon::File), label, false, true),
+    };
+    if response.clicked() {
+        ui.ctx()
+            .open_url(egui::OpenUrl::new_tab(format!("file://{path}")));
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 pub fn icon_button(ui: &mut Ui, icon: Icon, size: f32, label: &str) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::click());
     let p = pal();

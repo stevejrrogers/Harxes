@@ -3,7 +3,7 @@
 //! flood the model's context.
 
 use harxes_core_domain::domain::value_objects::ToolSpec;
-use harxes_core_domain::ports::{ToolApproval, ToolBackendPort, WEB_NOTICE};
+use harxes_core_domain::ports::{ToolApproval, ToolBackendPort, ToolReply, WEB_NOTICE};
 use reqwest::Url;
 
 const MAX_BODY_BYTES: usize = 2_000_000;
@@ -105,7 +105,7 @@ impl ToolBackendPort for WebBackend {
         })
     }
 
-    async fn call_tool(&self, name: &str, arguments: &str) -> String {
+    async fn call_tool(&self, name: &str, arguments: &str) -> ToolReply {
         let result = if name == "Fetch" {
             self.fetch(arguments).await
         } else {
@@ -115,6 +115,7 @@ impl ToolBackendPort for WebBackend {
             Ok(text) => format!("{WEB_NOTICE}{text}"),
             Err(error) => format!("{} error: {error}", name.to_lowercase()),
         }
+        .into()
     }
 }
 
@@ -415,7 +416,7 @@ mod tests {
         let web = WebBackend::default();
         for url in ["file:///etc/passwd", "ftp://x", "nonsense"] {
             let arguments = serde_json::json!({ "url": url }).to_string();
-            let output = web.call_tool("Fetch", &arguments).await;
+            let output = web.call_tool("Fetch", &arguments).await.text;
             assert!(output.starts_with("fetch error"), "{output}");
         }
     }
@@ -440,7 +441,10 @@ mod tests {
         )
         .await;
         let arguments = format!(r#"{{"url":"http://127.0.0.1:{port}/"}}"#);
-        let output = WebBackend::default().call_tool("Fetch", &arguments).await;
+        let output = WebBackend::default()
+            .call_tool("Fetch", &arguments)
+            .await
+            .text;
         assert!(output.contains("moved to http://other.test/"), "{output}");
     }
 
@@ -451,7 +455,10 @@ mod tests {
         )
         .await;
         let arguments = format!(r#"{{"url":"http://127.0.0.1:{port}/"}}"#);
-        let output = WebBackend::default().call_tool("Fetch", &arguments).await;
+        let output = WebBackend::default()
+            .call_tool("Fetch", &arguments)
+            .await
+            .text;
         assert!(
             output.starts_with("[From the web") && output.ends_with("\nHi"),
             "{output}"
@@ -465,14 +472,16 @@ mod tests {
         let web = WebBackend::default();
         let output = web
             .call_tool("WebSearch", r#"{"query":"rust programming language"}"#)
-            .await;
+            .await
+            .text;
         assert!(
             output.contains("\n1. ") && output.contains("http"),
             "{output}"
         );
         let output = web
             .call_tool("Fetch", r#"{"url":"https://www.rust-lang.org/"}"#)
-            .await;
+            .await
+            .text;
         assert!(output.contains("Rust"), "{output}");
     }
 }

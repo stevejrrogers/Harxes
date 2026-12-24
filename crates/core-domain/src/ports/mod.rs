@@ -19,5 +19,5 @@ pub use permission_decider::PermissionDecider;
 pub use secrets_vault::{keys, SecretsVaultPort};
 pub use session::{SessionRecord, SessionStoreError, SessionStorePort};
 pub use shell::{CommandOutput, ShellError, ShellExitStatus, ShellPort};
-pub use tool_backend::{ToolApproval, ToolBackendPort, WEB_NOTICE};
+pub use tool_backend::{ImageStorePort, ToolApproval, ToolBackendPort, ToolReply, WEB_NOTICE};
 pub use tool_observer::ToolObserver;

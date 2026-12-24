@@ -252,7 +252,13 @@ fn show_message(
     live: bool,
 ) -> bool {
     match message.role {
-        Role::User => return user_bubble(ui, workflow::typed_text(&message.content), editable),
+        Role::User => {
+            if !message.images.is_empty() {
+                ui.add_space(10.0);
+                images(ui, message, Layout::right_to_left(Align::Min));
+            }
+            return user_bubble(ui, workflow::typed_text(&message.content), editable);
+        }
         Role::Assistant => {
             if !message.content.trim().is_empty() {
                 assistant_text(ui, message, live);
@@ -261,11 +267,15 @@ fn show_message(
                 if call.name == "Todo" && (live || replaced(call, later)) {
                     continue;
                 }
-                let output = later
+                let result = later
                     .iter()
-                    .find(|m| m.tool_call_id.as_deref() == Some(call.id.as_str()))
-                    .map(|m| m.content.as_str());
-                tool_card(ui, call, output, live);
+                    .find(|m| m.tool_call_id.as_deref() == Some(call.id.as_str()));
+                tool_card(ui, call, result.map(|m| m.content.as_str()), live);
+                if let Some(result) = result.filter(|m| !m.images.is_empty()) {
+                    ui.add_space(4.0);
+                    images(ui, result, Layout::left_to_right(Align::Min));
+                    ui.add_space(4.0);
+                }
             }
         }
         // Tool output is shown inside the card of the call that made it.
@@ -294,6 +304,22 @@ fn assistant_text(ui: &mut egui::Ui, message: &Message, live: bool) {
         );
         widgets::copy_button(&mut actions, &message.content, "Copy reply");
     }
+}
+
+fn images(ui: &mut egui::Ui, message: &Message, layout: Layout) {
+    let height = 160.0;
+    ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 0.0), layout, |ui| {
+        ui.set_max_height(height);
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let room = (ui.available_width() / message.images.len() as f32 - 8.0).clamp(40.0, height);
+        // Laid out from the right, so the last one comes first.
+        let reversed = layout.main_dir() == egui::Direction::RightToLeft;
+        let count = message.images.len();
+        for index in 0..count {
+            let index = if reversed { count - 1 - index } else { index };
+            widgets::thumbnail(ui, &message.images[index].path, room, "Image");
+        }
+    });
 }
 
 fn user_bubble(ui: &mut egui::Ui, text: &str, editable: bool) -> bool {

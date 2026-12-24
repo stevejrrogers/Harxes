@@ -8,8 +8,9 @@ use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::Arc;
 
+use base64::prelude::{Engine as _, BASE64_STANDARD};
 use harxes_core_domain::domain::value_objects::ToolSpec;
-use harxes_core_domain::ports::ToolBackendPort;
+use harxes_core_domain::ports::{ToolBackendPort, ToolReply};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
@@ -124,8 +125,7 @@ impl Connection {
     }
 
     fn notify(&mut self, method: &str) -> Result<(), String> {
-        let mut line =
-            serde_json::to_string(&json!({"jsonrpc": "2.0", "method": method})).unwrap();
+        let mut line = serde_json::to_string(&json!({"jsonrpc": "2.0", "method": method})).unwrap();
         line.push('\n');
         self.stdin
             .write_all(line.as_bytes())
@@ -248,27 +248,29 @@ impl ToolBackendPort for McpBackend {
         split_name(name).is_some_and(|(server, _)| self.servers.contains_key(server))
     }
 
-    async fn call_tool(&self, name: &str, arguments: &str) -> String {
+    async fn call_tool(&self, name: &str, arguments: &str) -> ToolReply {
         let Some((server_name, tool)) = split_name(name) else {
-            return format!("not an mcp tool: {name}");
+            return format!("not an mcp tool: {name}").into();
         };
         let Some(server) = self.servers.get(server_name) else {
-            return format!("unknown mcp server: {server_name}");
+            return format!("unknown mcp server: {server_name}").into();
         };
         let args: Value = match serde_json::from_str(arguments) {
             Ok(v) => v,
             Err(e) => {
-                return format!("invalid arguments for {name}: {e}");
+                return format!("invalid arguments for {name}: {e}").into();
             }
         };
         let mut guard = server.conn.lock().unwrap();
         let Some(conn) = guard.as_mut() else {
-            return format!("mcp server '{server_name}' is not connected");
+            return format!("mcp server '{server_name}' is not connected").into();
         };
         match conn.request("tools/call", json!({"name": tool, "arguments": args})) {
             Ok(result) => {
-                // MCP returns { content: [{type:"text", text:"..."}], isError? }
+                // MCP returns { content: [{type:"text", text:"..."} or
+                // {type:"image", data:"<base64>"}], isError? }
                 let mut out = String::new();
+                let mut images = Vec::new();
                 if let Some(items) = result.get("content").and_then(Value::as_array) {
                     for item in items {
                         if let Some(text) = item.get("text").and_then(Value::as_str) {
@@ -277,18 +279,21 @@ impl ToolBackendPort for McpBackend {
                             }
                             out.push_str(text);
                         }
+                        if item.get("type").and_then(Value::as_str) == Some("image") {
+                            let data = item.get("data").and_then(Value::as_str);
+                            images.extend(data.and_then(|data| BASE64_STANDARD.decode(data).ok()));
+                        }
                     }
                 }
-                if out.is_empty() {
+                if out.is_empty() && images.is_empty() {
                     out = result.to_string();
                 }
                 if result.get("isError").and_then(Value::as_bool) == Some(true) {
-                    format!("mcp tool error: {out}")
-                } else {
-                    out
+                    out = format!("mcp tool error: {out}");
                 }
+                ToolReply { text: out, images }
             }
-            Err(e) => format!("mcp call failed: {e}"),
+            Err(e) => format!("mcp call failed: {e}").into(),
         }
     }
 }
@@ -351,6 +356,6 @@ for line in sys.stdin:
         let out = backend
             .call_tool("mcp__fake__echo", r#"{"text":"hi"}"#)
             .await;
-        assert_eq!(out, "echo: hi");
+        assert_eq!(out.text, "echo: hi");
     }
 }

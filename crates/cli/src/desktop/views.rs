@@ -386,6 +386,7 @@ impl DesktopApp {
         let input_id = egui::Id::new("composer-input");
         let focused = ui.memory(|memory| memory.has_focus(input_id));
         let mut choose_workspace = false;
+        let mut add_image = false;
         let card = egui::Frame::new()
             .fill(p.surface)
             .stroke(Stroke::new(
@@ -402,6 +403,7 @@ impl DesktopApp {
             })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                self.attached_images(ui);
                 egui::ScrollArea::vertical()
                     .id_salt("composer-scroll")
                     .max_height(200.0)
@@ -410,6 +412,7 @@ impl DesktopApp {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
+                    add_image = widgets::icon_button(ui, Icon::Plus, 28.0, "Add images").clicked();
                     if self.chat.coding {
                         let (name, path) = match self.chat.workspace.as_deref() {
                             Some(path) => (
@@ -457,6 +460,49 @@ impl DesktopApp {
         if choose_workspace {
             self.choose_workspace();
         }
+        if add_image {
+            let files = rfd::FileDialog::new()
+                .add_filter("Images", &["png", "jpg", "jpeg", "gif", "webp"])
+                .pick_files();
+            for path in files.unwrap_or_default() {
+                self.attach_file(&path);
+            }
+        }
+    }
+
+    /// Images the text being written refers to, each removable.
+    fn attached_images(&mut self, ui: &mut egui::Ui) {
+        let shown: Vec<(usize, String)> = workflow::image_numbers(&self.chat.input)
+            .into_iter()
+            .filter_map(|number| Some((number, self.chat.images.get(&number)?.path.clone())))
+            .collect();
+        if shown.is_empty() {
+            return;
+        }
+        let mut remove = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+            for (number, path) in &shown {
+                let marker = workflow::image_marker(*number);
+                let image = widgets::thumbnail(ui, path, 64.0, &marker);
+                if ui.rect_contains_pointer(image.rect) {
+                    let spot = egui::Rect::from_min_size(
+                        image.rect.right_top() + egui::vec2(-22.0, 2.0),
+                        egui::vec2(20.0, 20.0),
+                    );
+                    ui.painter().rect_filled(spot, 6.0, pal().surface);
+                    let mut corner = ui.new_child(egui::UiBuilder::new().max_rect(spot));
+                    if widgets::icon_button(&mut corner, Icon::Close, 20.0, "Remove").clicked() {
+                        remove = Some(marker);
+                    }
+                }
+            }
+        });
+        if let Some(marker) = remove {
+            let text = self.chat.input.replace(&format!("{marker} "), "");
+            self.chat.input = text.replace(&marker, "");
+        }
+        ui.add_space(8.0);
     }
 
     fn input_field(&mut self, ui: &mut egui::Ui, id: egui::Id, rows: usize, focused: bool) {

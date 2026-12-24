@@ -39,6 +39,9 @@ The terminal and the desktop app share chats, settings and behaviour.
   message, `/revert` the agent's last file change.
 - Contexts over 80% full are compacted automatically; `/compact` does it now.
 - `harxes-cli -c` continues the latest chat, `--resume` picks one.
+- Images: paste them (`⌘V` in the app, `Ctrl+V` in the terminal), drop files on
+  the window, or name one as `@shot.png`. A copy is kept in `~/.harxes/images`,
+  also after its chat is deleted.
 - Terminal: `Ctrl+O` shows full tool output, drag to copy, `/help` for keys.
 - Desktop: several chats run at once; `⌘D` reviews uncommitted changes.
 - Events log to `~/.harxes/sessions/<id>.events.jsonl` for audit and tooling

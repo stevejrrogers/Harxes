@@ -10,7 +10,8 @@ pub fn estimate_tokens(text: &str) -> u64 {
 
 /// Estimated tokens for a whole message.
 pub fn message_tokens(m: &Message) -> u64 {
-    let mut n = estimate_tokens(&m.content);
+    const IMAGE_TOKENS: u64 = 1_600;
+    let mut n = estimate_tokens(&m.content) + m.images.len() as u64 * IMAGE_TOKENS;
     for tc in &m.tool_calls {
         n += estimate_tokens(&tc.name) + estimate_tokens(&tc.arguments);
     }
@@ -45,9 +46,10 @@ pub fn shorten_old_results(messages: &mut [Message]) {
         .filter(|m| m.role == Role::Tool)
         .take(old)
     {
-        if message.content.chars().nth(MIN_CHARS).is_none() {
+        if message.content.chars().nth(MIN_CHARS).is_none() && message.images.is_empty() {
             continue;
         }
+        message.images.clear();
         let head: String = message.content.chars().take(HEAD_CHARS).collect();
         message.content =
             format!("{head}\n[older output removed to save space; run the tool again if needed]");

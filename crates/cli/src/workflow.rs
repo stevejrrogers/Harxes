@@ -92,6 +92,73 @@ pub fn current_todo<'a>(messages: impl DoubleEndedIterator<Item = &'a Message>) 
         .unwrap_or_default()
 }
 
+/// The text that stands for an attached image in a message.
+pub fn image_marker(number: usize) -> String {
+    format!("[Image {number}]")
+}
+
+/// Numbers of the images a message mentions, in order, each once.
+pub fn image_numbers(text: &str) -> Vec<usize> {
+    let mut numbers = Vec::new();
+    for part in text.split("[Image ").skip(1) {
+        let number = part.split_once(']').and_then(|(n, _)| n.parse().ok());
+        if let Some(number) = number.filter(|number| !numbers.contains(number)) {
+            numbers.push(number);
+        }
+    }
+    numbers
+}
+
+/// The path when `text` is just the path of an existing image, as terminals
+/// paste a file dropped on them: quoted, or with escaped spaces.
+pub fn pasted_image_path(text: &str) -> Option<std::path::PathBuf> {
+    let text = text.trim();
+    if text.contains('\n')
+        || !harxes_app::services::listing::is_image(text.trim_matches(['\'', '"']))
+    {
+        return None;
+    }
+    let quoted = ['\'', '"']
+        .iter()
+        .find_map(|mark| text.strip_prefix(*mark)?.strip_suffix(*mark));
+    let path = match quoted {
+        Some(path) => path.to_string(),
+        None if cfg!(windows) => text.to_string(),
+        None => {
+            let mut path = String::new();
+            let mut letters = text.chars();
+            while let Some(letter) = letters.next() {
+                match letter {
+                    '\\' => path.extend(letters.next()),
+                    letter => path.push(letter),
+                }
+            }
+            path
+        }
+    };
+    let path = std::path::PathBuf::from(path);
+    (path.is_absolute() && path.is_file()).then_some(path)
+}
+
+/// Images named as `@path` in a prompt.
+pub fn image_mentions(root: &Path, prompt: &str) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for token in prompt.split_whitespace() {
+        let Some(path) = token.strip_prefix('@') else {
+            continue;
+        };
+        let path = path.trim_end_matches([',', ';', ')', ']', '.', '?', '!', ':']);
+        let target = root.join(path);
+        if harxes_app::services::listing::is_image(path)
+            && target.is_file()
+            && !found.contains(&target)
+        {
+            found.push(target);
+        }
+    }
+    found
+}
+
 /// Attach the files and folders named as `@path` below the prompt.
 pub fn expand_file_mentions(root: &Path, prompt: &str) -> (String, Vec<String>) {
     const MAX_CHARS: usize = 20_000;
@@ -358,6 +425,16 @@ pub fn session_title(record: &SessionRecord) -> String {
 
 pub fn title_from_message(message: &str) -> String {
     const LONGEST: usize = 48;
+    // An image says nothing in a title, unless there is nothing else.
+    let mut words = message.to_string();
+    for number in image_numbers(message) {
+        words = words.replace(&image_marker(number), "");
+    }
+    let message = if words.trim().is_empty() {
+        message
+    } else {
+        &words
+    };
     let line = message.lines().find(|line| !line.trim().is_empty());
     let line = line.unwrap_or_default().trim_start_matches(['#', '>', ' ']);
     let text = line.replace('`', "");
@@ -425,6 +502,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn images_are_found_in_text() {
+        assert_eq!(
+            image_numbers("[Image 2] and [Image 1], [Image 2] [Image x]"),
+            [2, 1]
+        );
+        assert_eq!(title_from_message("[Image 1] what broke?"), "What broke?");
+        assert_eq!(title_from_message("[Image 1]"), "[Image 1]");
+
+        let dir = temp_dir("images");
+        let file = dir.join("my shot.png");
+        std::fs::write(&file, "x").unwrap();
+        let path = file.display().to_string();
+        for pasted in [
+            format!("{} ", path.replace(' ', "\\ ")),
+            format!("'{path}'"),
+        ] {
+            assert_eq!(pasted_image_path(&pasted).as_ref(), Some(&file), "{pasted}");
+        }
+        assert_eq!(pasted_image_path("see /tmp/none.png"), None);
+        std::fs::write(dir.join("a.png"), "x").unwrap();
+        assert_eq!(
+            image_mentions(&dir, "look at @a.png, @a.png and @b.png"),
+            [dir.join("a.png")]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

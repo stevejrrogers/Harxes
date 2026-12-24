@@ -1,7 +1,29 @@
 //! Driven port: external tool providers (e.g. MCP servers) whose tools are
 //! merged into the agent's tool list and dispatched by name.
 
-use crate::domain::value_objects::ToolSpec;
+use crate::domain::value_objects::{ImageRef, ToolSpec};
+
+/// What a tool returns: text, and images as encoded files.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolReply {
+    pub text: String,
+    pub images: Vec<Vec<u8>>,
+}
+
+impl<T: Into<String>> From<T> for ToolReply {
+    fn from(text: T) -> Self {
+        Self {
+            text: text.into(),
+            images: Vec::new(),
+        }
+    }
+}
+
+/// Keeps images for a chat to refer to.
+pub trait ImageStorePort: Send + Sync {
+    /// Save an encoded image, made small enough for a model.
+    fn store(&self, bytes: &[u8]) -> Result<ImageRef, String>;
+}
 
 /// First line of anything read from the web, addressed to the model: pages are
 /// written by strangers. The user interfaces leave it out.
@@ -30,6 +52,6 @@ pub trait ToolBackendPort: Send + Sync {
             allow_key: name.to_string(),
         })
     }
-    /// Execute one call; the returned string goes back to the model verbatim.
-    async fn call_tool(&self, name: &str, arguments: &str) -> String;
+    /// Execute one call; the reply goes back to the model verbatim.
+    async fn call_tool(&self, name: &str, arguments: &str) -> ToolReply;
 }
