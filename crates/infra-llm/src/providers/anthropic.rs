@@ -334,7 +334,9 @@ impl LlmPort for AnthropicClient {
             });
         }
         if !resp.status().is_success() {
-            return Err(LlmError::Request(format!("HTTP {}", resp.status())));
+            return Err(LlmError::Http {
+                status: resp.status().as_u16(),
+            });
         }
 
         let parsed: Result<ResponseBody, _> = resp.json().await;

@@ -151,6 +151,14 @@ fn override_url(rp: ResolvedProvider, url: &str) -> ResolvedProvider {
     }
 }
 
+/// MCP server config: project-local `.harxes/mcp.json` wins over the global
+/// `~/.harxes/mcp.json`. One loader for every provider path.
+pub fn load_mcp_config() -> Option<harxes_infra_mcp::McpConfig> {
+    let project = std::path::Path::new(".harxes").join("mcp.json");
+    let global = std::path::Path::new(&default_config_dir()).join("mcp.json");
+    harxes_infra_mcp::load_config(&project).or_else(|| harxes_infra_mcp::load_config(&global))
+}
+
 pub fn build_llm(rp: &ResolvedProvider) -> Result<Arc<dyn LlmPort>, String> {
     let vault = EnvSecretsVault;
     match rp {
@@ -276,11 +284,7 @@ pub fn assemble_with_workspace(
         .with_write_approval(tools_enabled)
         .with_tool_hooks(config.pre_tool_hook.clone(), config.post_tool_hook.clone());
     // MCP servers: ~/.harxes/mcp.json (and a project-local .harxes/mcp.json wins).
-    let mcp_path = std::path::Path::new(".harxes").join("mcp.json");
-    let global_mcp = std::path::Path::new(&default_config_dir()).join("mcp.json");
-    let mcp_cfg = harxes_infra_mcp::load_config(&mcp_path)
-        .or_else(|| harxes_infra_mcp::load_config(&global_mcp));
-    if let Some(cfg) = mcp_cfg {
+    if let Some(cfg) = load_mcp_config() {
         if !cfg.servers.is_empty() {
             let backend = harxes_infra_mcp::McpBackend::connect(cfg);
             agent_loop = agent_loop.with_tool_backend(Arc::new(backend));

@@ -49,18 +49,12 @@ pub struct LoopOutcome {
 fn is_transient(e: &LlmError) -> bool {
     match e {
         LlmError::Timeout | LlmError::RateLimited { .. } => true,
+        LlmError::Http { status } => *status >= 500 || *status == 429,
         LlmError::Auth { .. } => false,
+        // Transport-level failures arrive as free text; match conservatively.
         LlmError::Request(msg) => {
             let m = msg.to_ascii_lowercase();
-            m.contains("429")
-                || m.contains("500")
-                || m.contains("502")
-                || m.contains("503")
-                || m.contains("529")
-                || m.contains("timed out")
-                || m.contains("timeout")
-                || m.contains("overloaded")
-                || m.contains("connection")
+            m.contains("timed out") || m.contains("timeout") || m.contains("connection")
         }
     }
 }
@@ -633,16 +627,26 @@ impl AgentLoop {
             // retried with backoff before giving up.
             let mut attempt = 0u32;
             let resp = loop {
+                // Count deltas: once partial text reached the UI, a retry
+                // would replay it duplicated, so we stop retrying then.
+                let streamed = Arc::new(std::sync::atomic::AtomicU64::new(0));
                 let result = match &on_delta {
                     Some(on_delta) => {
+                        let inner = on_delta.clone();
+                        let counter = streamed.clone();
+                        let counting: harxes_core_domain::ports::TextDeltaSink =
+                            Arc::new(move |text: String| {
+                                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                inner(text);
+                            });
                         self.llm
                             .generate_stream(
                                 provider_id,
                                 model_id,
-                                &transcript,
+                                &window,
                                 &tools,
                                 None,
-                                on_delta.clone(),
+                                counting,
                             )
                             .await
                     }
@@ -654,7 +658,11 @@ impl AgentLoop {
                 };
                 match result {
                     Ok(resp) => break resp,
-                    Err(e) if attempt < 2 && is_transient(&e) => {
+                    Err(e)
+                        if attempt < 2
+                            && is_transient(&e)
+                            && streamed.load(std::sync::atomic::Ordering::Relaxed) == 0 =>
+                    {
                         attempt += 1;
                         let wait = retry_delay_secs(&e, attempt);
                         if let Some(obs) = &self.observer {
@@ -1047,8 +1055,11 @@ mod tests {
     fn transient_classification() {
         assert!(is_transient(&LlmError::Timeout));
         assert!(is_transient(&LlmError::RateLimited { retry_after: None }));
-        assert!(is_transient(&LlmError::Request("HTTP 503 upstream".into())));
-        assert!(!is_transient(&LlmError::Request("HTTP 400 bad request".into())));
+        assert!(is_transient(&LlmError::Http { status: 503 }));
+        assert!(is_transient(&LlmError::Http { status: 429 }));
+        assert!(!is_transient(&LlmError::Http { status: 400 }));
+        assert!(is_transient(&LlmError::Request("connection reset".into())));
+        assert!(!is_transient(&LlmError::Request("bad request".into())));
         assert!(!is_transient(&LlmError::Auth {
             provider: ProviderId::new("x").unwrap()
         }));

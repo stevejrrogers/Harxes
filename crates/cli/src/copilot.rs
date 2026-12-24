@@ -535,6 +535,9 @@ pub struct CopilotAgent {
     workspace: Option<PathBuf>,
     approval_gate: Arc<crate::compose::ApprovalGate>,
     decider: Arc<crate::compose::GateDecider>,
+    /// Lazily started Copilot runtime, reused across turns to avoid paying
+    /// process startup latency on every message. Reset on error.
+    client: tokio::sync::Mutex<Option<Client>>,
 }
 
 impl CopilotAgent {
@@ -549,6 +552,7 @@ impl CopilotAgent {
             workspace,
             approval_gate,
             decider,
+            client: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -582,12 +586,17 @@ impl CopilotAgent {
         });
         options = options.with_runtime(runtime);
 
-        let client = Client::start(options)
-            .await
-            .map_err(|error| copilot_request_error(format!("could not start Copilot: {error}")))?;
+        let mut guard = self.client.lock().await;
+        if guard.is_none() {
+            let started = Client::start(options).await.map_err(|error| {
+                copilot_request_error(format!("could not start Copilot: {error}"))
+            })?;
+            *guard = Some(started);
+        }
+        let client = guard.as_ref().expect("client just ensured");
         let result = self
             .run_session(
-                &client,
+                client,
                 model_id,
                 system_prompt,
                 prompt,
@@ -595,13 +604,16 @@ impl CopilotAgent {
                 on_delta,
             )
             .await;
-        let stopped = client.stop().await;
-        match (result, stopped) {
-            (Ok(response), Ok(())) => Ok(response),
-            (Err(error), _) => Err(error),
-            (Ok(_), Err(error)) => Err(copilot_request_error(format!(
-                "Copilot runtime did not shut down cleanly: {error}"
-            ))),
+        match result {
+            Ok(response) => Ok(response),
+            Err(error) => {
+                // The runtime may be wedged: stop it (ignore cleanup errors —
+                // the turn already failed) and start fresh next turn.
+                if let Some(client) = guard.take() {
+                    let _ = client.stop().await;
+                }
+                Err(error)
+            }
         }
     }
 
@@ -628,12 +640,7 @@ impl CopilotAgent {
         // MCP servers from .harxes/mcp.json (project) or ~/.harxes/mcp.json:
         // the Copilot runtime manages them natively.
         {
-            let project = std::path::Path::new(".harxes").join("mcp.json");
-            let global =
-                std::path::Path::new(&crate::compose::default_config_dir()).join("mcp.json");
-            let mcp_cfg = harxes_infra_mcp::load_config(&project)
-                .or_else(|| harxes_infra_mcp::load_config(&global));
-            if let Some(cfg) = mcp_cfg {
+            if let Some(cfg) = crate::compose::load_mcp_config() {
                 if !cfg.servers.is_empty() {
                     let mut servers = copilot_sdk::IndexMap::new();
                     for (name, sc) in cfg.servers {

@@ -26,6 +26,9 @@ impl AgentResponse {
 #[derive(Debug)]
 pub enum LlmError {
     Request(String),
+    /// Non-success HTTP status from the provider, kept typed so retry logic
+    /// can decide by status instead of substring-matching free text.
+    Http { status: u16 },
     Auth { provider: ProviderId },
     RateLimited { retry_after: Option<u64> },
     Timeout,
@@ -35,6 +38,7 @@ impl std::fmt::Display for LlmError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Request(msg) => write!(f, "request error: {msg}"),
+            Self::Http { status } => write!(f, "provider returned HTTP {status}"),
             Self::Auth { provider } => write!(
                 f,
                 "authentication failed for {}; check API key",
