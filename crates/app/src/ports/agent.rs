@@ -40,6 +40,12 @@ pub trait AgentPort: Send + Sync {
         limits: &LoopLimits,
     ) -> Result<ConversationResult, LlmError>;
 
+    /// Models the signed-in account can use, as (id, name). Empty when the
+    /// provider cannot list them.
+    async fn models(&self) -> Result<Vec<(String, String)>, String> {
+        Ok(Vec::new())
+    }
+
     async fn continue_chat_stream(
         &self,
         provider_id: &ProviderId,

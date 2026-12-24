@@ -15,6 +15,9 @@ pub struct SessionRecord {
     /// price a session without replaying it.
     #[serde(default)]
     pub turn_usage: Vec<(String, u64, u64)>,
+    /// Name given by the user. Saving None keeps the stored one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 /// Driven port for storing/loading [`SessionRecord`]s on disk.

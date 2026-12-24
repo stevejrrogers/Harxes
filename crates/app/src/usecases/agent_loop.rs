@@ -21,8 +21,10 @@ pub struct LoopLimits {
 impl Default for LoopLimits {
     fn default() -> Self {
         Self {
-            max_iterations: 25,
-            max_total_tokens: 128_000,
+            // Real tasks need many steps. These only stop a runaway loop; the
+            // user's own cap is `budget`.
+            max_iterations: 200,
+            max_total_tokens: 5_000_000,
             context_window_tokens: 96_000,
             budget: Default::default(),
         }
@@ -37,6 +39,10 @@ pub struct LoopOutcome {
     pub usage_total_tokens: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// Prompt size of the last model call: how full the context is now.
+    pub context_tokens: u64,
+    /// Context limit reported by the provider, when it reports one.
+    pub context_window: Option<u64>,
     pub truncated_by_guardrail: bool,
     /// Set when the loop stopped because a budget cap was spent.
     pub stopped_by_budget: Option<String>,
@@ -203,12 +209,9 @@ impl AgentLoop {
         }
         if let Some(backend) = &self.backend {
             // Never let an external tool shadow a built-in name.
-            specs.extend(
-                backend
-                    .tool_specs()
-                    .into_iter()
-                    .filter(|s| harxes_core_domain::domain::services::tool_protocol::ToolId::parse(&s.id).is_none()),
-            );
+            specs.extend(backend.tool_specs().into_iter().filter(|s| {
+                harxes_core_domain::domain::services::tool_protocol::ToolId::parse(&s.id).is_none()
+            }));
         }
         specs
     }
@@ -323,7 +326,10 @@ impl AgentLoop {
             );
         }
         if let Some(hook) = &self.pre_tool_hook {
-            if let Err(output) = self.run_hook(hook, call.name.as_str(), call.arguments.as_str()).await {
+            if let Err(output) = self
+                .run_hook(hook, call.name.as_str(), call.arguments.as_str())
+                .await
+            {
                 let blocked = format!("blocked by pre-tool hook: {output}");
                 if let Some(obs) = &self.observer {
                     obs.on_tool_result(call.name.as_str(), &Self::preview(&blocked, 100));
@@ -340,7 +346,9 @@ impl AgentLoop {
                     .call_tool(call.name.as_str(), call.arguments.as_str())
                     .await;
                 if let Some(hook) = &self.post_tool_hook {
-                    let _ = self.run_hook(hook, call.name.as_str(), call.arguments.as_str()).await;
+                    let _ = self
+                        .run_hook(hook, call.name.as_str(), call.arguments.as_str())
+                        .await;
                 }
                 if let Some(obs) = &self.observer {
                     obs.on_tool_result(call.name.as_str(), &Self::preview(result.as_str(), 100));
@@ -373,6 +381,7 @@ impl AgentLoop {
                     self.run_subagent(provider_id, model_id, &description, &prompt)
                         .await
                 }
+                ParsedArgs::Todo { .. } => "Checklist updated.".to_string(),
                 ParsedArgs::Invalid { reason } => format!("invalid arguments: {reason}"),
             },
             None => format!("unknown tool '{}'", call.name),
@@ -386,6 +395,15 @@ impl AgentLoop {
             obs.on_tool_result(call.name.as_str(), &Self::preview(result.as_str(), 100));
         }
         result
+    }
+
+    /// Report a finished step. A subagent's steps stay private to it.
+    fn publish(&self, message: &Message) {
+        if self.depth == 0 {
+            if let Some(observer) = &self.observer {
+                observer.on_message(message);
+            }
+        }
     }
 
     fn preview(raw: &str, max: usize) -> String {
@@ -608,6 +626,7 @@ impl AgentLoop {
         let mut total_tokens = 0u64;
         let mut total_input = 0u64;
         let mut total_output = 0u64;
+        let mut context_tokens = 0u64;
         let mut truncated = false;
         let mut stopped_by_budget: Option<String> = None;
         let mut budget_warning: Option<String> = None;
@@ -640,14 +659,7 @@ impl AgentLoop {
                                 inner(text);
                             });
                         self.llm
-                            .generate_stream(
-                                provider_id,
-                                model_id,
-                                &window,
-                                &tools,
-                                None,
-                                counting,
-                            )
+                            .generate_stream(provider_id, model_id, &window, &tools, None, counting)
                             .await
                     }
                     None => {
@@ -686,6 +698,7 @@ impl AgentLoop {
             total_tokens += resp.usage.total_tokens;
             total_input += resp.usage.input_tokens;
             total_output += resp.usage.output_tokens;
+            context_tokens = resp.usage.input_tokens;
             // Cap checks: the response is already paid for, so when the model
             // answered with text only, keep that answer and just mark why we
             // stopped — discard only pending tool work.
@@ -694,7 +707,9 @@ impl AgentLoop {
                 cap_hit = true;
             }
             {
-                use harxes_core_domain::domain::value_objects::{check_budget, usage_cost, BudgetVerdict};
+                use harxes_core_domain::domain::value_objects::{
+                    check_budget, usage_cost, BudgetVerdict,
+                };
                 let cost = usage_cost(pricing, total_input, total_output);
                 match check_budget(cost, total_tokens, &limits.budget) {
                     BudgetVerdict::Exceeded(reason) => {
@@ -716,6 +731,8 @@ impl AgentLoop {
                         usage_total_tokens: total_tokens,
                         input_tokens: total_input,
                         output_tokens: total_output,
+                        context_tokens,
+                        context_window: None,
                         truncated_by_guardrail: stopped_by_budget.is_none(),
                         stopped_by_budget,
                         budget_warning,
@@ -735,6 +752,8 @@ impl AgentLoop {
                     usage_total_tokens: total_tokens,
                     input_tokens: total_input,
                     output_tokens: total_output,
+                    context_tokens,
+                    context_window: None,
                     truncated_by_guardrail: truncated,
                     stopped_by_budget: stopped_by_budget.clone(),
                     budget_warning: budget_warning.clone(),
@@ -758,13 +777,19 @@ impl AgentLoop {
             }
             // Feed tool calls + results back into the transcript. Independent
             // calls in one turn run concurrently (results keep call order).
-            transcript.push(Message::assistant_with_tools(resp.tool_calls.clone()));
-            let outputs = futures_util::future::join_all(
-                resp.tool_calls
-                    .iter()
-                    .map(|call| self.execute_call(provider_id, model_id, call)),
-            )
-            .await;
+            let mut step = Message::assistant_with_tools(resp.tool_calls.clone());
+            step.content = resp.content.clone();
+            self.publish(&step);
+            transcript.push(step);
+            let outputs =
+                futures_util::future::join_all(resp.tool_calls.iter().map(|call| async move {
+                    let output = harxes_core_domain::domain::services::tool_protocol::clip_output(
+                        self.execute_call(provider_id, model_id, call).await,
+                    );
+                    self.publish(&Message::tool_result(call.id.clone(), output.clone()));
+                    output
+                }))
+                .await;
             for (call, output) in resp.tool_calls.iter().zip(outputs) {
                 transcript.push(Message::tool_result(call.id.clone(), output));
             }
@@ -790,6 +815,8 @@ impl AgentLoop {
                 usage_total_tokens: total_tokens,
                 input_tokens: total_input,
                 output_tokens: total_output,
+                context_tokens,
+                context_window: None,
                 truncated_by_guardrail: truncated,
                 stopped_by_budget,
                 budget_warning,
@@ -825,6 +852,7 @@ impl AgentLoop {
                 transcript: transcript.to_vec(),
                 // Keep whatever usage log the CLI has already stored.
                 turn_usage: store.load(id).map(|r| r.turn_usage).unwrap_or_default(),
+                title: None,
             };
             let _ = store.save(&rec);
         }

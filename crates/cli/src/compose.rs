@@ -8,11 +8,11 @@ use harxes_app::ports::AgentPort;
 use harxes_app::services::provider_registry::{ProviderDescriptor, ProviderRegistry};
 use harxes_app::usecases::agent_loop::{AgentLoop, LoopLimits};
 use harxes_core_domain::ports::ProviderConfig;
-use harxes_core_domain::ports::{ConfigStorePort, LlmPort, SecretsVaultPort, SessionStorePort};
+use harxes_core_domain::ports::{ConfigStorePort, LlmPort, SecretsVaultPort};
 use harxes_infra_auth::EnvSecretsVault;
 use harxes_infra_fs::{HostFileSystem, WorkspaceFileSystem};
 use harxes_infra_llm::providers::{anthropic::AnthropicClient, openai::OpenAiClient};
-use harxes_infra_session::{JsonConfigStore, JsonSessionStore};
+use harxes_infra_session::JsonConfigStore;
 use harxes_infra_shell::TokioCommandShell;
 
 /// A resolved provider target: either a built-in one or one defined by user
@@ -203,6 +203,8 @@ pub struct Wiring {
     pub limits: LoopLimits,
     /// Live view of tools currently executing (shared with the TUI).
     pub active_tools: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// The running turn so far, for drawing steps as they happen.
+    pub live: Arc<std::sync::Mutex<crate::ui::LiveTurn>>,
     /// Interactive approval gate for dangerous operations.
     pub approval_gate: Arc<ApprovalGate>,
     /// Permission decider behind the gate (carries the "always allow" list).
@@ -245,17 +247,24 @@ pub fn assemble_with_workspace(
         let approval_gate = Arc::new(ApprovalGate::default());
         let decider = Arc::new(GateDecider::new(approval_gate.clone()));
         let active_tools = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let live = Arc::new(std::sync::Mutex::new(crate::ui::LiveTurn::default()));
+        let observer = Arc::new(crate::ui::LiveToolObserver {
+            active: active_tools.clone(),
+            live: live.clone(),
+        });
         let agent: Arc<dyn AgentPort> = Arc::new(crate::copilot::CopilotAgent::new(
             token,
             workspace,
             approval_gate.clone(),
             decider.clone(),
+            observer,
         ));
         return Ok(Wiring {
             agent,
             provider_id: pid,
             limits: LoopLimits::default(),
             active_tools,
+            live,
             approval_gate,
             decider,
         });
@@ -271,8 +280,10 @@ pub fn assemble_with_workspace(
     };
     let active_tools: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let live = Arc::new(std::sync::Mutex::new(crate::ui::LiveTurn::default()));
     let observer = crate::ui::LiveToolObserver {
         active: active_tools.clone(),
+        live: live.clone(),
     };
     let approval_gate = Arc::new(ApprovalGate::default());
     let decider = Arc::new(GateDecider::new(approval_gate.clone()));
@@ -291,19 +302,17 @@ pub fn assemble_with_workspace(
         }
     }
     let agent: Arc<dyn AgentPort> = Arc::new(
-        AgentLoop::with_session(
-            agent_loop,
-            Arc::new(JsonSessionStore::new(default_config_dir())) as Arc<dyn SessionStorePort>,
-            pid.clone(),
-        )
-        .with_decider(decider.clone())
-        .with_observer(Arc::new(observer)),
+        // Each UI saves its own session, so the loop itself persists nothing.
+        agent_loop
+            .with_decider(decider.clone())
+            .with_observer(Arc::new(observer)),
     );
     Ok(Wiring {
         agent,
         provider_id: pid.clone(),
         limits: LoopLimits::default(),
         active_tools,
+        live,
         approval_gate,
         decider,
     })
@@ -328,19 +337,89 @@ pub fn available_providers() -> Vec<String> {
         .collect()
 }
 
+/// How much the agent may do without asking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PermissionMode {
+    /// Ask before edits and before commands that can change something.
+    #[default]
+    Ask,
+    /// Apply file edits without asking; still ask before commands.
+    AcceptEdits,
+    /// Research only: edits are refused, commands still ask.
+    Plan,
+    /// Never ask.
+    Auto,
+}
+
+impl PermissionMode {
+    pub const ALL: [Self; 4] = [Self::Ask, Self::AcceptEdits, Self::Plan, Self::Auto];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ask => "Ask first",
+            Self::AcceptEdits => "Accept edits",
+            Self::Plan => "Plan",
+            Self::Auto => "Skip approvals",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Ask => "Ask before edits and commands",
+            Self::AcceptEdits => "Edit files freely, ask before commands",
+            Self::Plan => "Explore and propose a plan, no edits",
+            Self::Auto => "Run everything without asking",
+        }
+    }
+
+    /// The next mode when cycling with Shift+Tab. `Auto` is left out: it must
+    /// be a deliberate choice, not one keypress too many.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Ask => Self::AcceptEdits,
+            Self::AcceptEdits => Self::Plan,
+            Self::Plan | Self::Auto => Self::Ask,
+        }
+    }
+
+    /// Extra system prompt for this mode.
+    pub fn instructions(self) -> &'static str {
+        match self {
+            Self::Plan => "\n\nPlan mode is on. Do not edit files or run commands that change anything; edits are refused. Investigate with the read and search tools, then reply with a concrete step-by-step plan and the files it touches, and wait for the user to approve it.",
+            _ => "",
+        }
+    }
+
+    /// The answer this mode gives without asking, if it has one.
+    fn answer(self, kind: RequestKind) -> Option<bool> {
+        match (self, kind) {
+            (Self::Auto, _) | (Self::AcceptEdits, RequestKind::Edit) => Some(true),
+            (Self::Plan, RequestKind::Edit) => Some(false),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RequestKind {
+    Edit,
+    #[default]
+    Command,
+}
+
 /// Interactive approval gate: blocks an operation until the TUI user replies.
 #[derive(Debug, Default)]
 pub struct ApprovalGate {
     inner: std::sync::Mutex<Vec<Request>>,
     wake: std::sync::Condvar,
     next_id: std::sync::atomic::AtomicU64,
-    /// "Allow for this session": every later request is approved silently.
-    session_allow: std::sync::atomic::AtomicBool,
+    mode: std::sync::Mutex<PermissionMode>,
 }
 
 #[derive(Debug, Default)]
 struct Request {
     id: u64,
+    kind: RequestKind,
     description: String,
     /// First token of the shell command, when the request is a bash run.
     /// Lets the UI offer "always allow this command" persistence.
@@ -355,18 +434,50 @@ impl ApprovalGate {
         self.request_with_command(description, None)
     }
 
+    /// Request approval for a file edit.
+    pub fn request_edit(&self, description: &str) -> bool {
+        self.ask(RequestKind::Edit, description, None)
+    }
+
+    pub fn mode(&self) -> PermissionMode {
+        *self.mode.lock().unwrap()
+    }
+
+    /// Switch mode. Requests already waiting that the new mode decides are
+    /// answered too.
+    pub fn set_mode(&self, mode: PermissionMode) {
+        let mut q = self.inner.lock().unwrap();
+        *self.mode.lock().unwrap() = mode;
+        for r in q.iter_mut().filter(|r| r.allowed.is_none()) {
+            r.allowed = mode.answer(r.kind);
+        }
+        self.wake.notify_all();
+    }
+
+    /// Kind of the most recent pending request.
+    pub fn pending_kind(&self) -> Option<RequestKind> {
+        let q = self.inner.lock().unwrap();
+        q.iter().rev().find(|r| r.allowed.is_none()).map(|r| r.kind)
+    }
+
     /// Like [`Self::request`], carrying the shell command word so the UI can
     /// offer to allow that command permanently.
     pub fn request_with_command(&self, description: &str, command_word: Option<String>) -> bool {
-        if self.session_allow.load(std::sync::atomic::Ordering::Relaxed) {
-            return true;
-        }
+        self.ask(RequestKind::Command, description, command_word)
+    }
+
+    fn ask(&self, kind: RequestKind, description: &str, command_word: Option<String>) -> bool {
         let id = self
             .next_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut q = self.inner.lock().unwrap();
+        // Read under the queue lock, so a mode switch cannot slip in between.
+        if let Some(answer) = self.mode().answer(kind) {
+            return answer;
+        }
         q.push(Request {
             id,
+            kind,
             description: description.to_string(),
             command_word,
             allowed: None,
@@ -386,16 +497,7 @@ impl ApprovalGate {
 
     /// Approve everything for the rest of this session.
     pub fn allow_session(&self) {
-        self.session_allow
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        // Approve everything already waiting, not only future requests.
-        let mut q = self.inner.lock().unwrap();
-        for r in q.iter_mut() {
-            if r.allowed.is_none() {
-                r.allowed = Some(true);
-            }
-        }
-        self.wake.notify_all();
+        self.set_mode(PermissionMode::Auto);
     }
 
     /// Command word of the most recent pending request, when it is a bash run.
@@ -468,24 +570,53 @@ impl GateDecider {
 /// compound commands (`;`, `&&`, pipes, substitution, redirects, newlines):
 /// "always allow ls" must never auto-approve `ls && rm -rf ~`.
 pub fn command_word(command: &str) -> Option<String> {
-    if command
-        .chars()
-        .any(|c| matches!(c, ';' | '&' | '|' | '`' | '$' | '(' | ')' | '<' | '>' | '\n'))
-    {
+    if command.chars().any(|c| {
+        matches!(
+            c,
+            ';' | '&' | '|' | '`' | '$' | '(' | ')' | '<' | '>' | '\n'
+        )
+    }) {
         return None;
     }
     command.split_whitespace().next().map(str::to_string)
 }
 
+/// Commands that only look at files inside the workspace, run without asking.
+/// Deliberately narrow: one plain command, relative paths, no option that
+/// writes a file or starts another program.
+pub fn is_read_only(command: &str) -> bool {
+    if command_word(command).is_none() || command.contains(['\\', '{', '~', '"', '\'']) {
+        return false;
+    }
+    let mut words = command.split_whitespace();
+    let known = match words.next() {
+        Some("ls" | "pwd" | "wc" | "head" | "cat" | "grep" | "stat" | "du") => true,
+        Some("git") => matches!(words.next(), Some("status" | "diff" | "log" | "show")),
+        _ => false,
+    };
+    known
+        && words.all(|word| {
+            !word.starts_with('/')
+                && !word.split('/').any(|part| part == "..")
+                && !(word.starts_with('-') && (word.contains('/') || word.contains("..")))
+                && !word.starts_with("--out")
+                && !word.starts_with("--ext")
+                && !word.starts_with("--no-index")
+        })
+}
+
 impl harxes_core_domain::ports::PermissionDecider for GateDecider {
     fn decide_write(&self, path: &str) -> bool {
-        self.gate.request(&format!("write {path}"))
+        self.gate.request_edit(&format!("write {path}"))
     }
     fn decide_write_with_preview(&self, path: &str, preview: &str) -> bool {
         self.gate
-            .request(&format!("Review proposed change to {path}:\n{preview}"))
+            .request_edit(&format!("Review proposed change to {path}:\n{preview}"))
     }
     fn decide_bash(&self, command: &str) -> bool {
+        if is_read_only(command) {
+            return true;
+        }
         let word = command_word(command);
         if let Some(w) = &word {
             if self.allowed_commands.lock().unwrap().contains(w) {
@@ -519,6 +650,57 @@ mod tests {
     }
 
     #[test]
+    fn only_plain_workspace_reads_skip_approval() {
+        for cmd in [
+            "ls -la src",
+            "git status",
+            "git diff --stat HEAD",
+            "grep -rn main src",
+        ] {
+            assert!(is_read_only(cmd), "{cmd}");
+        }
+        for cmd in [
+            "cat /etc/passwd",
+            "cat ../secret",
+            "cat ~/.ssh/id_rsa",
+            "cat src/../../x",
+            "cat '/etc/passwd'",
+            "cat {/etc/passwd,x}",
+            "grep -f/etc/passwd x",
+            "git diff --output=x",
+            "git diff --no-index a b",
+            "git push",
+            "git",
+            "ls; rm x",
+            "rm x",
+            "env rm x",
+        ] {
+            assert!(!is_read_only(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn modes_decide_edits_and_commands_separately() {
+        let gate = Arc::new(ApprovalGate::default());
+        gate.set_mode(PermissionMode::Plan);
+        assert!(!gate.request_edit("edit"));
+
+        // Switching to accept-edits answers a waiting edit, not a command.
+        gate.set_mode(PermissionMode::Ask);
+        let (g1, g2) = (gate.clone(), gate.clone());
+        let edit = std::thread::spawn(move || g1.request_edit("edit"));
+        let command = std::thread::spawn(move || g2.request("command"));
+        while gate.inner.lock().unwrap().len() < 2 {
+            std::thread::yield_now();
+        }
+        gate.set_mode(PermissionMode::AcceptEdits);
+        assert!(edit.join().unwrap());
+        assert_eq!(gate.has_pending().as_deref(), Some("command"));
+        gate.resolve(false);
+        assert!(!command.join().unwrap());
+    }
+
+    #[test]
     fn approval_gate_blocks_then_resolves() {
         let gate = Arc::new(ApprovalGate::default());
         let g2 = gate.clone();
@@ -544,13 +726,14 @@ mod tests {
         let decider = GateDecider {
             gate: gate.clone(),
             allowed_commands: Arc::new(std::sync::Mutex::new(
-                ["ls".to_string()].into_iter().collect(),
+                ["cargo".to_string()].into_iter().collect(),
             )),
         };
         // No resolver thread: a gate hit would block forever, so returning at
         // all proves the allowlist short-circuited.
         assert!(harxes_core_domain::ports::PermissionDecider::decide_bash(
-            &decider, "ls -la src"
+            &decider,
+            "cargo build"
         ));
         // A different command still goes through the gate.
         let worker = std::thread::spawn(move || {

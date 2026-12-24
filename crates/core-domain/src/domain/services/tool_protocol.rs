@@ -14,6 +14,7 @@ pub enum ToolId {
     Search,
     Edit,
     Agent,
+    Todo,
 }
 
 impl ToolId {
@@ -25,6 +26,7 @@ impl ToolId {
             ToolId::Search => "Search",
             ToolId::Edit => "Edit",
             ToolId::Agent => "Agent",
+            ToolId::Todo => "Todo",
         }
     }
     pub fn parse(name: &str) -> Option<ToolId> {
@@ -35,6 +37,7 @@ impl ToolId {
             "Search" | "search" => Some(ToolId::Search),
             "Edit" | "edit" => Some(ToolId::Edit),
             "Agent" | "agent" | "Task" => Some(ToolId::Agent),
+            "Todo" | "todo" | "TodoWrite" => Some(ToolId::Todo),
             _ => None,
         }
     }
@@ -67,11 +70,93 @@ pub enum ParsedArgs {
         description: String,
         prompt: String,
     },
+    /// The agent's checklist, replaced as a whole on every call.
+    Todo {
+        items: Vec<TodoItem>,
+    },
     /// Arguments did not parse or a required key is missing. The reason goes
     /// back to the model as the tool result so it can correct itself.
     Invalid {
         reason: String,
     },
+}
+
+/// One step of the agent's visible checklist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TodoItem {
+    pub text: String,
+    pub status: TodoStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TodoStatus {
+    Pending,
+    InProgress,
+    Completed,
+}
+
+pub const TODO_DESCRIPTION: &str = "Show the user a checklist of the steps for the current task. Use it for work with three or more steps: send the full list each time, keep exactly one item in_progress, and mark items completed as soon as they are done. Skip it for simple requests.";
+
+pub fn todo_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "items": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "text": { "type": "string" },
+                        "status": { "type": "string", "enum": ["pending", "in_progress", "completed"] }
+                    },
+                    "required": ["text", "status"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "required": ["items"],
+        "additionalProperties": false
+    })
+}
+
+/// Read a checklist out of raw `Todo` arguments. None when malformed.
+pub fn parse_todo(raw: &str) -> Option<Vec<TodoItem>> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    value
+        .get("items")?
+        .as_array()?
+        .iter()
+        .map(|item| {
+            Some(TodoItem {
+                text: item.get("text")?.as_str()?.to_string(),
+                status: match item.get("status")?.as_str()? {
+                    "pending" => TodoStatus::Pending,
+                    "in_progress" => TodoStatus::InProgress,
+                    "completed" => TodoStatus::Completed,
+                    _ => return None,
+                },
+            })
+        })
+        .collect()
+}
+
+/// Longest tool output handed to the model, in characters.
+const MAX_TOOL_OUTPUT: usize = 30_000;
+
+/// Keep the head and tail of oversized tool output: errors and summaries sit
+/// at the ends, and one huge log must not fill the context window.
+pub fn clip_output(output: String) -> String {
+    let total = output.chars().count();
+    if total <= MAX_TOOL_OUTPUT {
+        return output;
+    }
+    let half = MAX_TOOL_OUTPUT / 2;
+    let head: String = output.chars().take(half).collect();
+    let tail: String = output.chars().skip(total - half).collect();
+    format!(
+        "{head}\n\n[... {} characters omitted; narrow the command or read a smaller part ...]\n\n{tail}",
+        total - 2 * half
+    )
 }
 
 /// The full set of tool specifications offered to the model.
@@ -146,6 +231,7 @@ pub fn all_tool_specs() -> Vec<ToolSpec> {
             "required": ["description", "prompt"],
             "additionalProperties": false
         })),
+        ToolSpec::new("Todo", TODO_DESCRIPTION).with_parameters(todo_parameters()),
     ]
 }
 
@@ -155,6 +241,14 @@ pub fn parse_args(tool: ToolId, raw: &str) -> ParsedArgs {
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
         if let Some(obj) = v.as_object() {
             match tool {
+                ToolId::Todo => {
+                    return match parse_todo(raw) {
+                        Some(items) => ParsedArgs::Todo { items },
+                        None => ParsedArgs::Invalid {
+                            reason: "Todo requires 'items', each with 'text' and a 'status' of pending, in_progress or completed".into(),
+                        },
+                    };
+                }
                 ToolId::Bash => {
                     return match obj.get("command").and_then(|x| x.as_str()) {
                         Some(command) => ParsedArgs::Bash {
@@ -265,12 +359,34 @@ pub fn parse_args(tool: ToolId, raw: &str) -> ParsedArgs {
             old_string: String::new(),
             new_string: String::new(),
         },
+        ToolId::Todo => ParsedArgs::Invalid {
+            reason: "Todo requires a JSON object with 'items'".into(),
+        },
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn todo_items_parse_and_reject_unknown_status() {
+        let items = parse_todo(r#"{"items":[{"text":"a","status":"in_progress"}]}"#).unwrap();
+        assert_eq!(items[0].status, TodoStatus::InProgress);
+        assert!(parse_todo(r#"{"items":[{"text":"a","status":"later"}]}"#).is_none());
+        assert!(matches!(
+            parse_args(ToolId::Todo, "{}"),
+            ParsedArgs::Invalid { .. }
+        ));
+    }
+
+    #[test]
+    fn long_output_keeps_both_ends() {
+        let clipped = clip_output(format!("start{}end", "é".repeat(MAX_TOOL_OUTPUT)));
+        assert!(clipped.starts_with("start") && clipped.ends_with("end"));
+        assert!(clipped.contains("characters omitted"));
+        assert_eq!(clip_output("short".into()), "short");
+    }
 
     #[test]
     fn parse_json_bash_args() {

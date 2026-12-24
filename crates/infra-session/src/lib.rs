@@ -81,9 +81,10 @@ impl JsonSessionStore {
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
             .take(64)
             .collect();
-        self.config_dir
-            .join("sessions")
-            .join(format!("{}.json", if safe.is_empty() { "invalid" } else { &safe }))
+        self.config_dir.join("sessions").join(format!(
+            "{}.json",
+            if safe.is_empty() { "invalid" } else { &safe }
+        ))
     }
 
     /// List all saved session ids (sorted by newest mtime first).
@@ -107,6 +108,26 @@ impl JsonSessionStore {
         });
         out
     }
+
+    /// When the session was last saved.
+    pub fn modified(&self, id: &str) -> Option<std::time::SystemTime> {
+        fs::metadata(self.path_for(id)).ok()?.modified().ok()
+    }
+
+    /// Hide a session by moving it to `sessions/deleted`, so it can come back.
+    pub fn delete(&self, id: &str) -> std::io::Result<()> {
+        let path = self.path_for(id);
+        let bin = self.config_dir.join("sessions").join("deleted");
+        fs::create_dir_all(&bin)?;
+        fs::rename(&path, bin.join(path.file_name().unwrap_or_default()))
+    }
+
+    /// Bring back a deleted session.
+    pub fn restore(&self, id: &str) -> std::io::Result<()> {
+        let path = self.path_for(id);
+        let bin = self.config_dir.join("sessions").join("deleted");
+        fs::rename(bin.join(path.file_name().unwrap_or_default()), &path)
+    }
 }
 
 impl SessionStorePort for JsonSessionStore {
@@ -129,6 +150,9 @@ impl SessionStorePort for JsonSessionStore {
                         .map(|d| d.as_secs().to_string())
                         .unwrap_or_default()
                 });
+        }
+        if session.title.is_none() {
+            session.title = self.load(&session.id).and_then(|r| r.title);
         }
         let session = &session;
         let raw = serde_json::to_string_pretty(session)
@@ -162,9 +186,23 @@ mod session_tests {
                 Message::new(Role::User, "hi"),
             ],
             turn_usage: vec![],
+            title: None,
         };
         store.save(&rec).unwrap();
         let loaded = store.load("s1").expect("should load");
         assert_eq!(loaded.transcript.len(), 2);
+
+        // A rename survives later saves that do not mention the title.
+        let mut named = rec.clone();
+        named.title = Some("Named".into());
+        store.save(&named).unwrap();
+        store.save(&rec).unwrap();
+        assert_eq!(store.load("s1").unwrap().title.as_deref(), Some("Named"));
+
+        store.delete("s1").unwrap();
+        assert!(store.load("s1").is_none());
+        assert!(!store.list().contains(&"s1".to_string()));
+        store.restore("s1").unwrap();
+        assert!(store.load("s1").is_some());
     }
 }

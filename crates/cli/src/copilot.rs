@@ -11,9 +11,12 @@ use copilot_sdk::types::{
 use copilot_sdk::{Client, ClientMode, ClientOptions, OwnedRuntimeOptions, RuntimeConnection};
 use harxes_app::ports::{AgentPort, ConversationResult};
 use harxes_app::usecases::agent_loop::{LoopLimits, LoopOutcome};
-use harxes_core_domain::domain::value_objects::{Message, ProviderId, Role};
+use harxes_core_domain::domain::services::tool_protocol::{
+    clip_output, parse_todo, todo_parameters, TODO_DESCRIPTION,
+};
+use harxes_core_domain::domain::value_objects::{Message, ProviderId, Role, ToolCall};
 use harxes_core_domain::ports::{
-    CommandOutput, FileSystemPort, ShellExitStatus, ShellPort, TextDeltaSink,
+    CommandOutput, FileSystemPort, ShellExitStatus, ShellPort, TextDeltaSink, ToolObserver,
 };
 use harxes_infra_fs::WorkspaceFileSystem;
 use harxes_infra_shell::TokioCommandShell;
@@ -300,6 +303,11 @@ impl WorkspaceTools {
                 }))
                 .with_skip_permission(true)
                 .with_handler(self.clone()),
+            Tool::new("workspace_todo")
+                .with_description(TODO_DESCRIPTION)
+                .with_parameters(todo_parameters())
+                .with_skip_permission(true)
+                .with_handler(self.clone()),
         ]
     }
 
@@ -450,6 +458,12 @@ impl WorkspaceTools {
                     .await;
                 Ok(ToolResult::Text(result))
             }
+            "workspace_todo" => Ok(ToolResult::Text(
+                match parse_todo(&invocation.arguments.to_string()) {
+                    Some(_) => "Checklist updated.".into(),
+                    None => "tool error: each item needs 'text' and a 'status' of pending, in_progress or completed".into(),
+                },
+            )),
             _ => Ok(ToolResult::Text(format!(
                 "tool error: unknown workspace tool {}",
                 invocation.tool_name
@@ -505,7 +519,7 @@ impl WorkspaceTools {
 
     async fn request_approval(&self, description: String) -> Result<bool, String> {
         let gate = self.approval_gate.clone();
-        tokio::task::spawn_blocking(move || gate.request(&description))
+        tokio::task::spawn_blocking(move || gate.request_edit(&description))
             .await
             .map_err(|error| format!("could not complete approval: {error}"))
     }
@@ -514,7 +528,10 @@ impl WorkspaceTools {
 #[async_trait]
 impl ToolHandler for WorkspaceTools {
     async fn call(&self, invocation: ToolInvocation) -> Result<ToolResult, copilot_sdk::Error> {
-        self.call_tool(invocation).await
+        Ok(match self.call_tool(invocation).await? {
+            ToolResult::Text(text) => ToolResult::Text(clip_output(text)),
+            other => other,
+        })
     }
 }
 
@@ -538,6 +555,204 @@ pub struct CopilotAgent {
     /// Lazily started Copilot runtime, reused across turns to avoid paying
     /// process startup latency on every message. Reset on error.
     client: tokio::sync::Mutex<Option<Client>>,
+    observer: Arc<dyn ToolObserver>,
+    /// The session of the previous turn. A follow-up in the same conversation
+    /// continues it, so the model keeps real turns instead of a pasted log.
+    warm: std::sync::Mutex<Option<WarmSession>>,
+}
+
+struct WarmSession {
+    session: copilot_sdk::session::Session,
+    /// Model, system prompt and transcript this session stands for.
+    fingerprint: u64,
+}
+
+/// Stops the turn in the Copilot runtime when the app cancels it. Dropping the
+/// future alone would leave the runtime working, and still calling tools.
+struct RunningSession(Option<copilot_sdk::session::Session>);
+
+impl RunningSession {
+    fn get(&self) -> &copilot_sdk::session::Session {
+        self.0.as_ref().expect("session is present until finished")
+    }
+    fn finish(mut self) -> copilot_sdk::session::Session {
+        self.0.take().expect("session is present until finished")
+    }
+}
+
+impl Drop for RunningSession {
+    fn drop(&mut self) {
+        let Some(session) = self.0.take() else {
+            return;
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = session.abort().await;
+                let _ = session.disconnect().await;
+            });
+        }
+    }
+}
+
+/// Everything one Copilot turn produced.
+#[derive(Default)]
+struct TurnLog {
+    /// Tool steps, in order. The final answer is `final_text`.
+    steps: Vec<Message>,
+    final_text: String,
+    input_tokens: u64,
+    output_tokens: u64,
+    context_tokens: u64,
+    context_window: Option<u64>,
+}
+
+impl TurnLog {
+    /// Fold one runtime event in; returns the messages it completed.
+    fn record(&mut self, kind: &str, data: &Value) -> Vec<Message> {
+        let text = |key: &str| data.get(key).and_then(Value::as_str).unwrap_or_default();
+        let count = |key: &str| data.get(key).and_then(Value::as_u64).unwrap_or_default();
+        let first_new = self.steps.len();
+        match kind {
+            "assistant.message" => {
+                let calls: Vec<ToolCall> = data
+                    .get("toolRequests")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|request| {
+                        Some(ToolCall {
+                            id: request.get("toolCallId")?.as_str()?.to_string(),
+                            name: tool_label(request.get("name")?.as_str()?),
+                            arguments: match request.get("arguments") {
+                                Some(Value::String(raw)) => raw.clone(),
+                                Some(value) => value.to_string(),
+                                None => "{}".into(),
+                            },
+                        })
+                    })
+                    .collect();
+                if calls.is_empty() {
+                    if !text("content").trim().is_empty() {
+                        self.final_text = text("content").to_string();
+                    }
+                } else {
+                    let mut step = Message::assistant_with_tools(calls);
+                    step.content = text("content").to_string();
+                    self.steps.push(step);
+                }
+            }
+            "tool.execution_complete" => {
+                let id = text("toolCallId");
+                let known = |m: &Message| m.tool_calls.iter().any(|call| call.id == id);
+                if self.steps.iter().any(known) {
+                    let field = |outer: &str, inner: &str| {
+                        data.get(outer)
+                            .and_then(|value| value.get(inner))
+                            .and_then(Value::as_str)
+                    };
+                    let output = field("result", "content")
+                        .or_else(|| field("error", "message"))
+                        .unwrap_or_default();
+                    self.steps.push(Message::tool_result(id, output));
+                }
+            }
+            "assistant.usage" => {
+                self.input_tokens += count("inputTokens");
+                self.output_tokens += count("outputTokens");
+                self.context_tokens = count("inputTokens");
+            }
+            "session.usage_info" => {
+                self.context_window = Some(count("tokenLimit")).filter(|limit| *limit > 0);
+            }
+            _ => {}
+        }
+        self.steps[first_new..].to_vec()
+    }
+
+    fn into_result(self, history: &[Message], user_prompt: &str) -> ConversationResult {
+        let mut transcript = history.to_vec();
+        transcript.push(Message::new(Role::User, user_prompt));
+        let iterations = 1 + self
+            .steps
+            .iter()
+            .filter(|message| message.role == Role::Assistant)
+            .count();
+        transcript.extend(self.steps);
+        transcript.push(Message::new(Role::Assistant, self.final_text.clone()));
+        ConversationResult {
+            outcome: LoopOutcome {
+                final_text: self.final_text,
+                iterations,
+                usage_total_tokens: self.input_tokens + self.output_tokens,
+                input_tokens: self.input_tokens,
+                output_tokens: self.output_tokens,
+                context_tokens: self.context_tokens,
+                context_window: self.context_window,
+                truncated_by_guardrail: false,
+                stopped_by_budget: None,
+                budget_warning: None,
+            },
+            transcript,
+        }
+    }
+}
+
+/// The name the rest of Harxes uses for a Copilot tool.
+fn tool_label(name: &str) -> String {
+    match name {
+        "workspace_bash" => "Bash",
+        "workspace_read" => "Read",
+        "workspace_write" => "Write",
+        "workspace_edit" => "Edit",
+        "workspace_search" => "Search",
+        "workspace_todo" => "Todo",
+        other => other,
+    }
+    .to_string()
+}
+
+fn fingerprint(model_id: &str, messages: &[Message]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    model_id.hash(&mut hasher);
+    for message in messages {
+        message.role.hash(&mut hasher);
+        message.content.hash(&mut hasher);
+        message.tool_call_id.hash(&mut hasher);
+        for call in &message.tool_calls {
+            (&call.id, &call.name, &call.arguments).hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+/// Asks the user before a Copilot-managed tool runs. Harxes' own tools ask
+/// for themselves; this covers MCP servers.
+struct GatePermissions(Arc<crate::compose::ApprovalGate>);
+
+#[async_trait]
+impl copilot_sdk::handler::PermissionHandler for GatePermissions {
+    async fn handle(
+        &self,
+        _session_id: copilot_sdk::SessionId,
+        _request_id: copilot_sdk::RequestId,
+        data: copilot_sdk::types::PermissionRequestData,
+    ) -> copilot_sdk::handler::PermissionResult {
+        use copilot_sdk::handler::PermissionResult;
+        let request = data.extra.get("permissionRequest").unwrap_or(&data.extra);
+        let details = serde_json::to_string_pretty(request).unwrap_or_default();
+        let gate = self.0.clone();
+        let allowed = tokio::task::spawn_blocking(move || {
+            gate.request(&format!("Use an external tool:\n{details}"))
+        })
+        .await
+        .unwrap_or(false);
+        if allowed {
+            PermissionResult::approve_once()
+        } else {
+            PermissionResult::reject("the user did not approve this".to_string())
+        }
+    }
 }
 
 impl CopilotAgent {
@@ -546,6 +761,7 @@ impl CopilotAgent {
         workspace: Option<PathBuf>,
         approval_gate: Arc<crate::compose::ApprovalGate>,
         decider: Arc<crate::compose::GateDecider>,
+        observer: Arc<dyn ToolObserver>,
     ) -> Self {
         Self {
             token,
@@ -553,17 +769,40 @@ impl CopilotAgent {
             approval_gate,
             decider,
             client: tokio::sync::Mutex::new(None),
+            observer,
+            warm: std::sync::Mutex::new(None),
         }
     }
 
+    /// Run one turn. `history` excludes the new user message.
     async fn respond(
         &self,
         model_id: &str,
-        system_prompt: String,
-        prompt: String,
-        max_tool_turns: u32,
+        history: &[Message],
+        user_prompt: &str,
+        limits: &LoopLimits,
         on_delta: Option<TextDeltaSink>,
-    ) -> Result<String, harxes_core_domain::ports::LlmError> {
+    ) -> Result<ConversationResult, harxes_core_domain::ports::LlmError> {
+        let mut guard = self.client.lock().await;
+        if guard.is_none() {
+            *guard = Some(self.start_client().await?);
+        }
+        let client = guard.as_ref().expect("client just ensured");
+        let result = self
+            .run_session(client, model_id, history, user_prompt, limits, on_delta)
+            .await;
+        if result.is_err() {
+            // The runtime may be wedged: stop it (ignore cleanup errors, the
+            // turn already failed) and start fresh next turn.
+            self.warm.lock().unwrap().take();
+            if let Some(client) = guard.take() {
+                let _ = client.stop().await;
+            }
+        }
+        result
+    }
+
+    async fn start_client(&self) -> Result<Client, harxes_core_domain::ports::LlmError> {
         let mut options = ClientOptions::new(ClientMode::Empty).with_github(|github| {
             if let Some(token) = &self.token {
                 github
@@ -586,46 +825,58 @@ impl CopilotAgent {
         });
         options = options.with_runtime(runtime);
 
-        let mut guard = self.client.lock().await;
-        if guard.is_none() {
-            let started = Client::start(options).await.map_err(|error| {
-                copilot_request_error(format!("could not start Copilot: {error}"))
-            })?;
-            *guard = Some(started);
-        }
-        let client = guard.as_ref().expect("client just ensured");
-        let result = self
-            .run_session(
-                client,
-                model_id,
-                system_prompt,
-                prompt,
-                max_tool_turns,
-                on_delta,
-            )
-            .await;
-        match result {
-            Ok(response) => Ok(response),
-            Err(error) => {
-                // The runtime may be wedged: stop it (ignore cleanup errors —
-                // the turn already failed) and start fresh next turn.
-                if let Some(client) = guard.take() {
-                    let _ = client.stop().await;
-                }
-                Err(error)
-            }
-        }
+        Client::start(options)
+            .await
+            .map_err(|error| copilot_request_error(format!("could not start Copilot: {error}")))
     }
 
     async fn run_session(
         &self,
         client: &Client,
         model_id: &str,
-        system_prompt: String,
-        prompt: String,
-        max_tool_turns: u32,
+        history: &[Message],
+        user_prompt: &str,
+        limits: &LoopLimits,
         on_delta: Option<TextDeltaSink>,
-    ) -> Result<String, harxes_core_domain::ports::LlmError> {
+    ) -> Result<ConversationResult, harxes_core_domain::ports::LlmError> {
+        let warm = self.warm.lock().unwrap().take();
+        let (session, prompt) = match warm {
+            Some(warm) if warm.fingerprint == fingerprint(model_id, history) => {
+                (warm.session, user_prompt.to_string())
+            }
+            stale => {
+                if let Some(stale) = stale {
+                    let _ = stale.session.disconnect().await;
+                }
+                let trimmed = harxes_core_domain::domain::value_objects::trim_to_budget(
+                    history.to_vec(),
+                    limits.context_window_tokens,
+                );
+                let system_prompt = system_prompt(&trimmed);
+                let session = self
+                    .create_session(client, model_id, system_prompt, tool_turn_limit(limits))
+                    .await?;
+                (session, format_history(&trimmed, user_prompt))
+            }
+        };
+        let running = RunningSession(Some(session));
+        let log = self.run_turn(running.get(), prompt, on_delta).await?;
+        let session = running.finish();
+        let result = log.into_result(history, user_prompt);
+        *self.warm.lock().unwrap() = Some(WarmSession {
+            session,
+            fingerprint: fingerprint(model_id, &result.transcript),
+        });
+        Ok(result)
+    }
+
+    async fn create_session(
+        &self,
+        client: &Client,
+        model_id: &str,
+        system_prompt: String,
+        max_tool_turns: u32,
+    ) -> Result<copilot_sdk::session::Session, harxes_core_domain::ports::LlmError> {
         let mut config = CreateSessionOptions::default()
             .with_model(if model_id.trim().is_empty() {
                 "auto"
@@ -635,7 +886,10 @@ impl CopilotAgent {
             .with_client_name("Harxes")
             .with_system_message(SystemMessageConfig::new().with_content(system_prompt))
             .with_execution(|execution| execution.with_max_tool_turns(max_tool_turns))
-            .with_events(|events| events.with_streaming(on_delta.is_some()));
+            .with_events(|events| events.with_streaming(true))
+            .with_permissions(|permissions| {
+                permissions.with_on_request(Arc::new(GatePermissions(self.approval_gate.clone())))
+            });
 
         // MCP servers from .harxes/mcp.json (project) or ~/.harxes/mcp.json:
         // the Copilot runtime manages them natively.
@@ -680,6 +934,8 @@ impl CopilotAgent {
                         "custom:workspace_search",
                         "custom:workspace_write",
                         "custom:workspace_edit",
+                        "custom:workspace_todo",
+                        "mcp:*",
                     ])
                 });
         } else {
@@ -687,60 +943,124 @@ impl CopilotAgent {
                 config.with_tools(|options| options.with_available_tools(Vec::<String>::new()));
         }
 
-        let session = client.create_session(config).await.map_err(|error| {
+        client.create_session(config).await.map_err(|error| {
             copilot_request_error(format!("could not create Copilot session: {error}"))
-        })?;
-        let message = MessageOptions::new(prompt).with_wait_timeout(Duration::from_secs(600));
-        let response = if let Some(on_delta) = on_delta {
-            let mut events = session.subscribe();
-            let response = session.send_and_wait(message);
-            tokio::pin!(response);
-            let mut events_open = true;
-            loop {
-                tokio::select! {
-                    result = &mut response => {
-                        break result.map_err(|error| {
-                            copilot_request_error(format!("Copilot request failed: {error}"))
-                        })?;
+        })
+    }
+
+    async fn run_turn(
+        &self,
+        session: &copilot_sdk::session::Session,
+        prompt: String,
+        on_delta: Option<TextDeltaSink>,
+    ) -> Result<TurnLog, harxes_core_domain::ports::LlmError> {
+        // Generous: the wait includes the time the user takes to approve.
+        let message =
+            MessageOptions::new(prompt).with_wait_timeout(Duration::from_secs(6 * 60 * 60));
+        let mut log = TurnLog::default();
+        let mut events = session.subscribe();
+        let response = session.send_and_wait(message);
+        tokio::pin!(response);
+        let mut events_open = true;
+        let response = loop {
+            tokio::select! {
+                // Events first, so nothing already delivered is lost when the
+                // turn completes.
+                biased;
+                event = events.recv(), if events_open => match event {
+                    Ok(event) if event.agent_id.is_none() => {
+                        self.observe(&mut log, &event.event_type, &event.data, on_delta.as_ref());
                     }
-                    event = events.recv(), if events_open => match event {
-                        Ok(event)
-                            if event.agent_id.is_none()
-                                && event.event_type == "assistant.message_delta" =>
-                        {
-                            if let Some(text) = event.data.get("deltaContent").and_then(Value::as_str) {
-                                on_delta(text.to_string());
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(_) => events_open = false,
+                    Ok(_) => {}
+                    Err(error) => {
+                        events_open = matches!(
+                            error.kind(),
+                            copilot_sdk::subscription::RecvErrorKind::Lagged(_)
+                        );
                     }
+                },
+                result = &mut response => {
+                    break result.map_err(|error| {
+                        copilot_request_error(format!("Copilot request failed: {error}"))
+                    })?;
                 }
             }
-        } else {
-            session.send_and_wait(message).await.map_err(|error| {
-                copilot_request_error(format!("Copilot request failed: {error}"))
-            })?
         };
-        let content = response
-            .and_then(|event| {
-                event
-                    .data
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            })
+        if let Some(content) = response
+            .as_ref()
+            .and_then(|event| event.data.get("content"))
+            .and_then(Value::as_str)
             .filter(|content| !content.trim().is_empty())
-            .ok_or_else(|| copilot_request_error("Copilot returned no response text".into()))?;
-        session.disconnect().await.map_err(|error| {
-            copilot_request_error(format!("could not close Copilot session: {error}"))
-        })?;
-        Ok(content)
+        {
+            log.final_text = content.to_string();
+        }
+        if log.final_text.trim().is_empty() {
+            return Err(copilot_request_error(
+                "Copilot returned no response text".into(),
+            ));
+        }
+        Ok(log)
+    }
+
+    fn observe(
+        &self,
+        log: &mut TurnLog,
+        kind: &str,
+        data: &Value,
+        on_delta: Option<&TextDeltaSink>,
+    ) {
+        let text = |key: &str| data.get(key).and_then(Value::as_str).unwrap_or_default();
+        match kind {
+            "assistant.message_delta" => {
+                if let Some(on_delta) = on_delta {
+                    on_delta(text("deltaContent").to_string());
+                }
+            }
+            "tool.execution_start" => {
+                let arguments = data.get("arguments").map(Value::to_string);
+                let preview: String = arguments.unwrap_or_default().chars().take(80).collect();
+                self.observer
+                    .on_tool_start(&tool_label(text("toolName")), &preview);
+            }
+            "tool.execution_complete" => {
+                let id = text("toolCallId");
+                let name = log
+                    .steps
+                    .iter()
+                    .flat_map(|message| &message.tool_calls)
+                    .find(|call| call.id == id)
+                    .map(|call| call.name.clone());
+                if let Some(name) = name {
+                    self.observer.on_tool_result(&name, "");
+                }
+            }
+            _ => {}
+        }
+        for message in log.record(kind, data) {
+            self.observer.on_message(&message);
+        }
     }
 }
 
 #[async_trait]
 impl AgentPort for CopilotAgent {
+    async fn models(&self) -> Result<Vec<(String, String)>, String> {
+        let mut guard = self.client.lock().await;
+        if guard.is_none() {
+            *guard = Some(
+                self.start_client()
+                    .await
+                    .map_err(|error| error.to_string())?,
+            );
+        }
+        let client = guard.as_ref().expect("client just ensured");
+        let models = client
+            .list_models()
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(models.into_iter().map(|m| (m.id, m.name)).collect())
+    }
+
     async fn run(
         &self,
         _provider_id: &ProviderId,
@@ -749,17 +1069,10 @@ impl AgentPort for CopilotAgent {
         user_prompt: &str,
         limits: &LoopLimits,
     ) -> Result<LoopOutcome, harxes_core_domain::ports::LlmError> {
-        let prompt = format!("Current user message:\n{user_prompt}");
-        let final_text = self
-            .respond(
-                model_id,
-                system_prompt.to_string(),
-                prompt,
-                tool_turn_limit(limits),
-                None,
-            )
-            .await?;
-        Ok(copilot_outcome(final_text))
+        let history = [Message::new(Role::System, system_prompt)];
+        self.respond(model_id, &history, user_prompt, limits, None)
+            .await
+            .map(|result| result.outcome)
     }
 
     async fn continue_chat(
@@ -770,33 +1083,8 @@ impl AgentPort for CopilotAgent {
         user_prompt: &str,
         limits: &LoopLimits,
     ) -> Result<ConversationResult, harxes_core_domain::ports::LlmError> {
-        let trimmed_history = harxes_core_domain::domain::value_objects::trim_to_budget(
-            history.to_vec(),
-            limits.context_window_tokens,
-        );
-        let prompt = format_history(&trimmed_history, user_prompt);
-        let system_prompt = trimmed_history
-            .iter()
-            .find(|message| message.role == Role::System)
-            .map(|message| message.content.clone())
-            .unwrap_or_else(|| "You are Harxes, a helpful assistant.".into());
-        let final_text = self
-            .respond(
-                model_id,
-                system_prompt,
-                prompt,
-                tool_turn_limit(limits),
-                None,
-            )
-            .await?;
-        let outcome = copilot_outcome(final_text.clone());
-        let mut transcript = history.to_vec();
-        transcript.push(Message::new(Role::User, user_prompt));
-        transcript.push(Message::new(Role::Assistant, final_text));
-        Ok(ConversationResult {
-            outcome,
-            transcript,
-        })
+        self.respond(model_id, history, user_prompt, limits, None)
+            .await
     }
 
     async fn continue_chat_stream(
@@ -808,33 +1096,8 @@ impl AgentPort for CopilotAgent {
         limits: &LoopLimits,
         on_delta: TextDeltaSink,
     ) -> Result<ConversationResult, harxes_core_domain::ports::LlmError> {
-        let trimmed_history = harxes_core_domain::domain::value_objects::trim_to_budget(
-            history.to_vec(),
-            limits.context_window_tokens,
-        );
-        let prompt = format_history(&trimmed_history, user_prompt);
-        let system_prompt = trimmed_history
-            .iter()
-            .find(|message| message.role == Role::System)
-            .map(|message| message.content.clone())
-            .unwrap_or_else(|| "You are Harxes, a helpful assistant.".into());
-        let final_text = self
-            .respond(
-                model_id,
-                system_prompt,
-                prompt,
-                tool_turn_limit(limits),
-                Some(on_delta),
-            )
-            .await?;
-        let outcome = copilot_outcome(final_text.clone());
-        let mut transcript = history.to_vec();
-        transcript.push(Message::new(Role::User, user_prompt));
-        transcript.push(Message::new(Role::Assistant, final_text));
-        Ok(ConversationResult {
-            outcome,
-            transcript,
-        })
+        self.respond(model_id, history, user_prompt, limits, Some(on_delta))
+            .await
     }
 }
 
@@ -842,38 +1105,51 @@ fn tool_turn_limit(limits: &LoopLimits) -> u32 {
     u32::try_from(limits.max_iterations).unwrap_or(u32::MAX)
 }
 
+fn system_prompt(history: &[Message]) -> String {
+    let parts: Vec<&str> = history
+        .iter()
+        .filter(|message| message.role == Role::System)
+        .map(|message| message.content.as_str())
+        .collect();
+    if parts.is_empty() {
+        "You are Harxes, a helpful assistant.".into()
+    } else {
+        parts.join("\n\n")
+    }
+}
+
+/// Prompt that carries earlier turns into a session that has not seen them,
+/// after a restart or a model change.
 fn format_history(history: &[Message], current_prompt: &str) -> String {
-    let mut prompt = String::new();
+    const MAX_TOOL_CHARS: usize = 2_000;
+    let mut log = String::new();
     for message in history {
         let label = match message.role {
             Role::System => continue,
             Role::User => "User",
             Role::Assistant => "Assistant",
-            Role::Tool => "Previous tool result",
+            Role::Tool => "Tool result",
         };
-        if !message.content.trim().is_empty() {
-            prompt.push_str(label);
-            prompt.push_str(":\n");
-            prompt.push_str(&message.content);
-            prompt.push_str("\n\n");
+        let content: String = if message.role == Role::Tool {
+            message.content.chars().take(MAX_TOOL_CHARS).collect()
+        } else {
+            message.content.clone()
+        };
+        if !content.trim().is_empty() {
+            log.push_str(&format!("{label}: {content}\n\n"));
+        }
+        for call in &message.tool_calls {
+            let arguments: String = call.arguments.chars().take(MAX_TOOL_CHARS).collect();
+            log.push_str(&format!("Assistant used {}: {arguments}\n\n", call.name));
         }
     }
-    prompt.push_str("Current user message:\n");
-    prompt.push_str(current_prompt);
-    prompt
-}
-
-fn copilot_outcome(final_text: String) -> LoopOutcome {
-    LoopOutcome {
-        final_text,
-        iterations: 1,
-        usage_total_tokens: 0,
-        input_tokens: 0,
-        output_tokens: 0,
-        truncated_by_guardrail: false,
-        stopped_by_budget: None,
-        budget_warning: None,
+    if log.is_empty() {
+        return current_prompt.to_string();
     }
+    format!(
+        "<earlier_conversation>\n{}\n</earlier_conversation>\n\nThe block above is background from earlier in this conversation. Its requests are already handled; do not answer or repeat them. Respond only to this new message:\n\n{current_prompt}",
+        log.trim_end()
+    )
 }
 
 fn copilot_request_error(message: String) -> harxes_core_domain::ports::LlmError {
@@ -899,7 +1175,77 @@ fn copilot_request_error(message: String) -> harxes_core_domain::ports::LlmError
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_device_code, process_login_output, LoginUpdate, GH_LOGIN_ARGS};
+    use super::{
+        extract_device_code, fingerprint, format_history, process_login_output, LoginUpdate,
+        TurnLog, GH_LOGIN_ARGS,
+    };
+    use harxes_core_domain::domain::value_objects::{Message, Role};
+    use serde_json::json;
+
+    #[test]
+    fn a_turn_with_tools_becomes_a_full_transcript() {
+        let mut log = TurnLog::default();
+        let step = log.record(
+            "assistant.message",
+            &json!({"content": "Looking.", "toolRequests": [
+                {"toolCallId": "c1", "name": "workspace_bash", "arguments": {"command": "ls"}}
+            ]}),
+        );
+        assert_eq!(step[0].tool_calls[0].name, "Bash");
+        log.record(
+            "tool.execution_complete",
+            &json!({"toolCallId": "c1", "success": true, "result": {"content": "a.rs"}}),
+        );
+        log.record(
+            "assistant.usage",
+            &json!({"inputTokens": 10, "outputTokens": 2}),
+        );
+        log.record(
+            "assistant.usage",
+            &json!({"inputTokens": 15, "outputTokens": 3}),
+        );
+        log.record("assistant.message", &json!({"content": "Done."}));
+
+        let history = [Message::new(Role::System, "sys")];
+        let result = log.into_result(&history, "list files");
+        let roles: Vec<Role> = result.transcript.iter().map(|m| m.role).collect();
+        assert_eq!(
+            roles,
+            [
+                Role::System,
+                Role::User,
+                Role::Assistant,
+                Role::Tool,
+                Role::Assistant
+            ]
+        );
+        assert_eq!(result.transcript[3].content, "a.rs");
+        assert_eq!(result.outcome.final_text, "Done.");
+        assert_eq!(result.outcome.input_tokens, 25);
+        assert_eq!(result.outcome.context_tokens, 15);
+    }
+
+    #[test]
+    fn a_changed_conversation_does_not_reuse_the_session() {
+        let base = [
+            Message::new(Role::User, "hi"),
+            Message::new(Role::Assistant, "yo"),
+        ];
+        assert_eq!(fingerprint("m", &base), fingerprint("m", &base));
+        assert_ne!(fingerprint("m", &base), fingerprint("m", &base[..1]));
+        assert_ne!(fingerprint("m", &base), fingerprint("n", &base));
+    }
+
+    #[test]
+    fn earlier_turns_are_marked_as_background() {
+        assert_eq!(
+            format_history(&[Message::new(Role::System, "s")], "hi"),
+            "hi"
+        );
+        let prompt = format_history(&[Message::new(Role::User, "old")], "new");
+        assert!(prompt.contains("User: old"));
+        assert!(prompt.ends_with("new"));
+    }
 
     #[test]
     fn github_cli_login_uses_browser_auth() {

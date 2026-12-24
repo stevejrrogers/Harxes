@@ -31,6 +31,9 @@ impl ContextStore {
     pub fn ensure_session(&self, id: &str) -> std::io::Result<PathBuf> {
         let dir = self.session_dir(id);
         fs::create_dir_all(&dir)?;
+        if let Some(sessions) = dir.parent() {
+            crate::ignore_in_git(sessions);
+        }
         Ok(dir)
     }
     /// Read the current session CONTEXT.md, or an empty string if absent.

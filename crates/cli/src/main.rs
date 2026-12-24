@@ -6,9 +6,9 @@
 //! resumed later via a persisted session.
 
 mod compose;
-mod md;
 #[allow(dead_code)]
 mod copilot;
+mod md;
 mod tui;
 mod ui;
 
@@ -245,7 +245,9 @@ fn run_repl(wiring: compose::Wiring, cli: &Cli) {
     };
     let mut state = tui::AppState::new(&wiring.borrow().provider_id, &model);
     state.active_tools = wiring.borrow().active_tools.clone();
-    let custom_commands = Rc::new(load_custom_commands(std::path::Path::new(&compose::default_config_dir())));
+    let custom_commands = Rc::new(load_custom_commands(std::path::Path::new(
+        &compose::default_config_dir(),
+    )));
     state.extra_commands = custom_commands
         .iter()
         .map(|(n, _)| format!("/{n} "))
@@ -382,20 +384,14 @@ fn run_repl(wiring: compose::Wiring, cli: &Cli) {
                 }
                 "/cost" => {
                     let turns = turns_cell.borrow();
-                    let mut body = String::from(
-                        "| # | model | in | out | cost |\n|---|---|---|---|---|\n",
-                    );
+                    let mut body =
+                        String::from("| # | model | in | out | cost |\n|---|---|---|---|---|\n");
                     for (i, (m, ti, to, c)) in turns.iter().enumerate() {
-                        body.push_str(&format!(
-                            "| {} | {m} | {ti} | {to} | ${c:.4} |\n",
-                            i + 1
-                        ));
+                        body.push_str(&format!("| {} | {m} | {ti} | {to} | ${c:.4} |\n", i + 1));
                     }
                     let total = st.status.total_tokens;
                     let spent = st.status.total_cost;
-                    body.push_str(&format!(
-                        "\n**total:** {total} tokens · ${spent:.4}",
-                    ));
+                    body.push_str(&format!("\n**total:** {total} tokens · ${spent:.4}",));
                     if let Some(cap) = *budget_cell.borrow() {
                         body.push_str(&format!(" / budget ${cap:.2}"));
                     }
@@ -461,9 +457,7 @@ fn run_repl(wiring: compose::Wiring, cli: &Cli) {
                                         .transcript
                                         .iter()
                                         .find(|m| m.role == Role::User)
-                                        .map(|m| {
-                                            m.content.chars().take(48).collect::<String>()
-                                        })
+                                        .map(|m| m.content.chars().take(48).collect::<String>())
                                         .unwrap_or_default();
                                     (r.transcript.len(), first.replace('\n', " "))
                                 })
@@ -482,9 +476,8 @@ fn run_repl(wiring: compose::Wiring, cli: &Cli) {
                             match ids.get(n - 1) {
                                 Some(picked) => picked.clone(),
                                 None => {
-                                    st.lines.push(tui::ChatLine::Agent(format!(
-                                        "no session #{n}"
-                                    )));
+                                    st.lines
+                                        .push(tui::ChatLine::Agent(format!("no session #{n}")));
                                     return;
                                 }
                             }
@@ -695,7 +688,13 @@ fn run_repl(wiring: compose::Wiring, cli: &Cli) {
                     }
                     st.processing = true;
                     let cur_model = model_cell.borrow().clone();
-                    match compact_transcript(&rt, &wiring.borrow(), &make_pid(&wiring.borrow()), &cur_model, &mut tb) {
+                    match compact_transcript(
+                        &rt,
+                        &wiring.borrow(),
+                        &make_pid(&wiring.borrow()),
+                        &cur_model,
+                        &mut tb,
+                    ) {
                         Ok(summary) => {
                             st.lines
                                 .push(tui::ChatLine::Tool("context compacted".into()));
@@ -764,7 +763,8 @@ fn run_repl(wiring: compose::Wiring, cli: &Cli) {
                 };
                 match custom_commands.iter().find(|(n, _)| n == name) {
                     Some((_, body)) => {
-                        st.lines.push(tui::ChatLine::User(format!("/{name} {args}")));
+                        st.lines
+                            .push(tui::ChatLine::User(format!("/{name} {args}")));
                         body.replace("$ARGUMENTS", args)
                     }
                     None => return,
@@ -779,8 +779,12 @@ fn run_repl(wiring: compose::Wiring, cli: &Cli) {
             if st.plan.is_empty() && t.split_whitespace().count() > 2 {
                 let cur_model2 = model_cell.borrow().clone();
                 let pid3 = make_pid(&wiring.borrow());
-                let labels =
-                    rt.block_on(generate_plan(wiring.borrow().agent.clone(), &pid3, &cur_model2, &t));
+                let labels = rt.block_on(generate_plan(
+                    wiring.borrow().agent.clone(),
+                    &pid3,
+                    &cur_model2,
+                    &t,
+                ));
                 if !labels.is_empty() {
                     st.set_plan(labels);
                     for (i, it) in st.plan.iter().enumerate() {
@@ -802,16 +806,22 @@ fn run_repl(wiring: compose::Wiring, cli: &Cli) {
                     let cur_model = model_cell.borrow().clone();
                     let mut tb = trx.borrow_mut();
                     if !tb.is_empty() {
-                        match compact_transcript(&rt, &wiring.borrow(), &make_pid(&wiring.borrow()), &cur_model, &mut tb) {
+                        match compact_transcript(
+                            &rt,
+                            &wiring.borrow(),
+                            &make_pid(&wiring.borrow()),
+                            &cur_model,
+                            &mut tb,
+                        ) {
                             Ok(_) => {
                                 st.status.last_input_tokens = 0;
                                 st.lines.push(tui::ChatLine::Tool(
                                     "context ≥ 80% — auto-compacted".into(),
                                 ));
                             }
-                            Err(e) => st.lines.push(tui::ChatLine::Tool(format!(
-                                "auto-compact failed: {e}"
-                            ))),
+                            Err(e) => st
+                                .lines
+                                .push(tui::ChatLine::Tool(format!("auto-compact failed: {e}"))),
                         }
                     }
                 }
@@ -1035,6 +1045,7 @@ async fn run_turn_owned(
                 created_at: String::new(),
                 transcript: new_hist.clone(),
                 turn_usage,
+                title: None,
             });
             append_events(&session_id, &model, in_tok, out_tok, &new_hist);
             // Emit what the agent did and said, in chronological order.
@@ -1107,7 +1118,10 @@ fn expand_file_mentions(prompt: &str) -> (String, Vec<String>) {
                 for e in rd.flatten() {
                     let p = e.path();
                     let name = p.display().to_string();
-                    if name.contains("/.git") || name.contains("/target") || name.contains("/node_modules") {
+                    if name.contains("/.git")
+                        || name.contains("/target")
+                        || name.contains("/node_modules")
+                    {
                         continue;
                     }
                     if p.is_dir() {
@@ -1199,7 +1213,11 @@ fn append_events(session_id: &str, model: &str, in_tok: u64, out_tok: u64, hist:
     }));
     // Count prior tool lines so only this turn's calls are appended.
     let already = std::fs::read_to_string(&path)
-        .map(|t| t.lines().filter(|l| l.contains("\"type\":\"tool\"")).count())
+        .map(|t| {
+            t.lines()
+                .filter(|l| l.contains("\"type\":\"tool\""))
+                .count()
+        })
         .unwrap_or(0);
     let mut seen = 0usize;
     for m in hist {
@@ -1217,7 +1235,11 @@ fn append_events(session_id: &str, model: &str, in_tok: u64, out_tok: u64, hist:
         }
     }
     use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
         for l in lines {
             let _ = writeln!(f, "{l}");
         }
@@ -1376,6 +1398,7 @@ fn run_replay(id: &str) {
             created_at: String::new(),
             transcript: record.transcript[..cut].to_vec(),
             turn_usage: vec![],
+            title: None,
         };
         match store.save(&forked) {
             Ok(()) => println!(

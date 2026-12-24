@@ -266,6 +266,14 @@ pub struct UndoEntry {
 
 const UNDO_CAP: usize = 50;
 
+/// Keep per-machine agent state out of the project's git history.
+pub(crate) fn ignore_in_git(dir: &Path) {
+    let marker = dir.join(".gitignore");
+    if !marker.exists() {
+        let _ = std::fs::write(marker, "*\n");
+    }
+}
+
 fn undo_dir(root: &Path) -> PathBuf {
     root.join(".harxes").join("undo")
 }
@@ -276,6 +284,7 @@ fn push_undo(root: &Path, path: &str, before: Option<String>) {
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
+    ignore_in_git(&dir);
     let entry = UndoEntry {
         path: path.to_string(),
         before,
@@ -508,6 +517,7 @@ mod workspace_tests {
         fs.write("b.txt", "created").await.unwrap();
         assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "new");
         // Undo newest first: b.txt was created, so it is removed.
+        assert!(root.join(".harxes/undo/.gitignore").is_file());
         let msg = undo_last(&std::fs::canonicalize(&root).unwrap()).unwrap();
         assert!(msg.contains("b.txt"), "{msg}");
         assert!(!root.join("b.txt").exists());

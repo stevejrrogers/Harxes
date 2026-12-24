@@ -1,6 +1,7 @@
 //! Terminal UI helpers: live tool-feedback observer, ANSI styling, banners,
 //! turn dividers and syntax highlighting for code blocks.
 
+use harxes_core_domain::domain::value_objects::{Message, Role};
 use harxes_core_domain::ports::ToolObserver;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -28,7 +29,51 @@ impl C {
 /// mirrors the currently-executing tools into a shared buffer the TUI renders.
 pub struct LiveToolObserver {
     pub active: Arc<Mutex<Vec<String>>>,
+    pub live: Arc<Mutex<LiveTurn>>,
 }
+
+/// The running turn so far. Text and finished steps share one lock so a reader
+/// always sees them in the order they happened.
+#[derive(Default)]
+pub struct LiveTurn {
+    /// Finished steps: assistant messages with tool calls, and tool results.
+    pub messages: Vec<Message>,
+    /// Text of the assistant message still being written.
+    pub text: String,
+}
+
+impl LiveTurn {
+    pub fn push(&mut self, message: &Message) {
+        if message.role == Role::Assistant {
+            self.text.clear();
+        }
+        self.messages.push(message.clone());
+    }
+
+    /// Take everything that happened, as a valid transcript tail. Providers
+    /// reject a tool call without a result, so unfinished calls get one.
+    pub fn take_partial(&mut self) -> Vec<Message> {
+        let mut out = std::mem::take(&mut self.messages);
+        let answered: Vec<String> = out
+            .iter()
+            .filter_map(|message| message.tool_call_id.clone())
+            .collect();
+        // Only the last step can still be running, so appending keeps order.
+        let missing: Vec<Message> = out
+            .iter()
+            .flat_map(|message| &message.tool_calls)
+            .filter(|call| !answered.contains(&call.id))
+            .map(|call| Message::tool_result(call.id.clone(), "interrupted before it finished"))
+            .collect();
+        out.extend(missing);
+        let text = std::mem::take(&mut self.text);
+        if !text.trim().is_empty() {
+            out.push(Message::new(Role::Assistant, text));
+        }
+        out
+    }
+}
+
 impl ToolObserver for LiveToolObserver {
     fn on_tool_start(&self, name: &str, args_preview: &str) {
         if let Ok(mut a) = self.active.lock() {
@@ -43,6 +88,11 @@ impl ToolObserver for LiveToolObserver {
             C::bold(name),
             C::dim(args_preview)
         );
+    }
+    fn on_message(&self, message: &Message) {
+        if let Ok(mut live) = self.live.lock() {
+            live.push(message);
+        }
     }
     fn on_tool_result(&self, name: &str, _result_preview: &str) {
         if let Ok(mut active) = self.active.lock() {

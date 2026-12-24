@@ -27,6 +27,9 @@ pub enum Icon {
     Search,
     Pencil,
     Sidebar,
+    More,
+    Diff,
+    Shield,
 }
 
 /// Paint `icon` centred on `center`, designed on a 16×16 grid.
@@ -147,16 +150,50 @@ pub fn paint_icon(painter: &Painter, icon: Icon, center: Pos2, size: f32, color:
         }
         Icon::Pencil => {
             painter.add(Shape::closed_line(
-                [(2.8, 13.2), (3.4, 10.3), (10.8, 2.9), (13.1, 5.2), (5.7, 12.6)]
-                    .iter()
-                    .map(|(x, y)| at(*x, *y))
-                    .collect(),
+                [
+                    (2.8, 13.2),
+                    (3.4, 10.3),
+                    (10.8, 2.9),
+                    (13.1, 5.2),
+                    (5.7, 12.6),
+                ]
+                .iter()
+                .map(|(x, y)| at(*x, *y))
+                .collect(),
                 stroke,
             ));
         }
         Icon::Sidebar => {
             rect(2.0, 3.0, 14.0, 13.0, 2);
             line(&[(6.3, 3.0), (6.3, 13.0)]);
+        }
+        Icon::More => {
+            for x in [3.5, 8.0, 12.5] {
+                painter.circle_filled(at(x, 8.0), 1.4 * k, color);
+            }
+        }
+        Icon::Diff => {
+            line(&[(8.0, 2.5), (8.0, 9.5)]);
+            line(&[(4.5, 6.0), (11.5, 6.0)]);
+            line(&[(4.5, 13.0), (11.5, 13.0)]);
+        }
+        Icon::Shield => {
+            painter.add(Shape::closed_line(
+                [
+                    (8.0, 1.8),
+                    (13.2, 3.8),
+                    (13.0, 8.4),
+                    (11.2, 11.8),
+                    (8.0, 14.2),
+                    (4.8, 11.8),
+                    (3.0, 8.4),
+                    (2.8, 3.8),
+                ]
+                .iter()
+                .map(|(x, y)| at(*x, *y))
+                .collect(),
+                stroke,
+            ));
         }
     }
 }
@@ -206,7 +243,11 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, size: f32, label: &str) -> Response 
         ui.painter()
             .rect_filled(rect, CornerRadius::same(8), p.hover);
     }
-    let ink = if response.hovered() { p.text } else { p.text_dim };
+    let ink = if response.hovered() {
+        p.text
+    } else {
+        p.text_dim
+    };
     paint_icon(ui.painter(), icon, rect.center(), 16.0, ink);
     finish(ui, response, true, label, 8).on_hover_text(label)
 }
@@ -234,8 +275,7 @@ pub fn nav_row(
     enabled: bool,
 ) -> Response {
     let p = pal();
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), 34.0), sense(enabled));
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), sense(enabled));
     let hot = enabled && response.hovered();
     if selected || hot {
         ui.painter().rect_filled(
@@ -307,7 +347,9 @@ pub fn button(ui: &mut Ui, text: &str, kind: Kind, enabled: bool) -> Response {
 /// Compact borderless control with an optional icon and dropdown chevron.
 pub fn chip(ui: &mut Ui, icon: Option<Icon>, text: &str, chevron: bool, enabled: bool) -> Response {
     let p = pal();
-    let galley = elided(ui, text, medium(12.5), Color32::PLACEHOLDER, 240.0);
+    // Chips share a row, so long names give way in a narrow window.
+    let room = (ui.max_rect().width() * 0.28).clamp(60.0, 240.0);
+    let galley = elided(ui, text, medium(12.5), Color32::PLACEHOLDER, room);
     let mut width = galley.size().x + 18.0;
     if icon.is_some() {
         width += 20.0;
@@ -348,6 +390,59 @@ pub fn chip(ui: &mut Ui, icon: Option<Icon>, text: &str, chevron: bool, enabled:
         );
     }
     finish(ui, response, enabled, text, 8)
+}
+
+/// Menu or picker row: a label, a quieter detail, and a tick when current.
+pub fn menu_row(
+    ui: &mut Ui,
+    label: &str,
+    detail: &str,
+    highlighted: bool,
+    ticked: bool,
+) -> Response {
+    let p = pal();
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+    if highlighted || response.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(7), p.selected);
+    }
+    let right = rect.right() - if ticked { 30.0 } else { 10.0 };
+    let y = rect.center().y;
+    let title = elided(ui, label, medium(13.0), p.text, right - rect.left() - 10.0);
+    let detail_x = rect.left() + 10.0 + title.size().x + 10.0;
+    ui.painter().galley(
+        pos2(rect.left() + 10.0, y - title.size().y / 2.0),
+        title,
+        p.text,
+    );
+    if !detail.is_empty() && right - detail_x > 24.0 {
+        let detail = elided(ui, detail, regular(12.5), p.text_faint, right - detail_x);
+        ui.painter().galley(
+            pos2(detail_x, y - detail.size().y / 2.0),
+            detail,
+            p.text_faint,
+        );
+    }
+    if ticked {
+        paint_icon(
+            ui.painter(),
+            Icon::Check,
+            pos2(rect.right() - 16.0, y),
+            14.0,
+            p.accent,
+        );
+    }
+    finish(ui, response, true, label, 7)
+}
+
+pub fn menu_frame() -> egui::Frame {
+    let p = pal();
+    egui::Frame::new()
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0, p.border_strong))
+        .corner_radius(CornerRadius::same(12))
+        .shadow(super::theme::shadow())
+        .inner_margin(egui::Margin::same(6))
 }
 
 /// Round filled action (send / stop).
@@ -396,13 +491,30 @@ pub fn segmented(ui: &mut Ui, labels: &[&str], current: usize, enabled: bool) ->
         } else {
             p.text_faint
         };
-        ui.painter()
-            .text(cell.center(), Align2::CENTER_CENTER, label, medium(13.0), ink);
+        ui.painter().text(
+            cell.center(),
+            Align2::CENTER_CENTER,
+            label,
+            medium(13.0),
+            ink,
+        );
         if finish(ui, response, enabled, label, 8).clicked() {
             clicked = Some(i);
         }
     }
     clicked
+}
+
+/// One pulsing dot, for a row whose work is still running.
+pub fn busy_dot(ui: &Ui, center: Pos2) {
+    let wave = ((ui.input(|i| i.time) as f32 * 4.0).sin() + 1.0) / 2.0;
+    ui.painter().circle_filled(
+        center,
+        3.0 + wave,
+        pal().accent.gamma_multiply(0.4 + 0.6 * wave),
+    );
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(33));
 }
 
 /// Three dots pulsing in sequence.
