@@ -58,6 +58,7 @@ static DARK_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 struct Pal {
     sidebar_bg: Color32,
     panel_bg: Color32,
+    input_bg: Color32,
     bubble: Color32,
     bubble_user: Color32,
     inline_code_bg: Color32,
@@ -86,6 +87,7 @@ fn pal() -> Pal {
         Pal {
             sidebar_bg: Color32::from_rgb(22, 22, 24),
             panel_bg: Color32::from_rgb(28, 28, 30),
+            input_bg: Color32::from_rgb(40, 40, 44),
             bubble: Color32::from_rgb(38, 38, 42),
             bubble_user: Color32::from_rgb(50, 50, 56),
             inline_code_bg: Color32::from_rgb(48, 48, 54),
@@ -112,6 +114,7 @@ fn pal() -> Pal {
         Pal {
             sidebar_bg: Color32::from_rgb(244, 242, 236),
             panel_bg: Color32::from_rgb(250, 249, 246),
+            input_bg: Color32::WHITE,
             bubble: Color32::from_rgb(239, 237, 230),
             bubble_user: Color32::from_rgb(231, 228, 220),
             inline_code_bg: Color32::from_rgb(235, 232, 224),
@@ -1499,7 +1502,7 @@ impl DesktopApp {
                 ui.vertical_centered(|ui| {
                     ui.set_max_width(760.0);
                     egui::Frame::new()
-                        .fill(Color32::WHITE)
+                        .fill(pal().input_bg)
                         .stroke(Stroke::new(1.0, pal().border))
                         .corner_radius(egui::CornerRadius::same(14))
                         .inner_margin(egui::Margin::same(12))
