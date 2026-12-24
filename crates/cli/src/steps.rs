@@ -85,9 +85,19 @@ pub fn shell_output(raw: &str) -> Option<(i32, String)> {
     Some((code.parse().ok()?, text))
 }
 
+/// What to call a step the user kept from finishing. Not an error.
+pub fn cancelled(output: &str) -> Option<&'static str> {
+    if output.starts_with("permission denied") {
+        Some("denied")
+    } else if output.starts_with("interrupted before") {
+        Some("stopped")
+    } else {
+        None
+    }
+}
+
 pub fn failed(name: &str, output: &str) -> bool {
-    output.starts_with("permission denied")
-        || output.starts_with("interrupted before")
+    cancelled(output).is_some()
         || output.starts_with("tool error")
         || output.starts_with(&format!("{} error", name.to_lowercase()))
         || shell_output(output).is_some_and(|(code, _)| code != 0)
@@ -140,5 +150,9 @@ mod tests {
         assert!(failed("Bash", "exit=1 stdout= stderr=x"));
         assert!(!failed("Bash", "exit=0 stdout= stderr="));
         assert!(failed("Edit", "edit error: no match"));
+        let denied = "permission denied: 'ls' was not approved";
+        assert!(failed("Bash", denied));
+        assert_eq!(cancelled(denied), Some("denied"));
+        assert_eq!(cancelled("exit=1 stdout= stderr=x"), None);
     }
 }

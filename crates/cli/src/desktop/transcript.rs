@@ -407,7 +407,12 @@ fn tool_card(ui: &mut egui::Ui, call: &ToolCall, output: Option<&str>, live: boo
         egui::StrokeKind::Inside,
     );
     let y = rect.center().y;
-    let ink = if bad { p.err } else { p.text_dim };
+    let cancelled = output.and_then(steps::cancelled);
+    let ink = if bad && cancelled.is_none() {
+        p.err
+    } else {
+        p.text_dim
+    };
     widgets::paint_icon(
         ui.painter(),
         icon,
@@ -441,9 +446,9 @@ fn tool_card(ui: &mut egui::Ui, call: &ToolCall, output: Option<&str>, live: boo
             ui.painter().text(
                 egui::pos2(rect.right() - 32.0, y),
                 egui::Align2::RIGHT_CENTER,
-                "failed",
+                cancelled.unwrap_or("failed"),
                 theme::medium(12.0),
-                p.err,
+                ink,
             );
         }
         let chevron = if open {

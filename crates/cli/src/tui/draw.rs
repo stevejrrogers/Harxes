@@ -138,7 +138,10 @@ impl App {
             out.push(Line::default());
             let text = format!("The reply failed: {}", render::clean(error));
             push_wrapped(&mut out, &text, Style::new().fg(palette.err), view.width);
-            out.push(Line::styled("  /retry to try again", palette.dim()));
+            out.push(Line::styled(
+                "  /retry to try again · /model to switch model",
+                palette.dim(),
+            ));
         }
         out
     }

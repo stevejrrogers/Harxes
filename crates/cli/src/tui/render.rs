@@ -239,6 +239,7 @@ fn tool(call: &ToolCall, output: Option<&str>, view: View) -> Vec<Line<'static>>
     let failed = output.is_some_and(|output| steps::failed(&call.name, output));
     let mark = match output {
         None => palette.warn,
+        Some(output) if steps::cancelled(output).is_some() => palette.dim,
         Some(_) if failed => palette.err,
         Some(_) => palette.ok,
     };
