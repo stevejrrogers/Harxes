@@ -59,6 +59,8 @@ struct Pal {
     sidebar_bg: Color32,
     panel_bg: Color32,
     input_bg: Color32,
+    accent: Color32,
+    accent_fg: Color32,
     bubble: Color32,
     bubble_user: Color32,
     inline_code_bg: Color32,
@@ -88,6 +90,8 @@ fn pal() -> Pal {
             sidebar_bg: Color32::from_rgb(22, 22, 24),
             panel_bg: Color32::from_rgb(28, 28, 30),
             input_bg: Color32::from_rgb(40, 40, 44),
+            accent: Color32::from_rgb(217, 119, 87),
+            accent_fg: Color32::from_rgb(30, 20, 16),
             bubble: Color32::from_rgb(38, 38, 42),
             bubble_user: Color32::from_rgb(50, 50, 56),
             inline_code_bg: Color32::from_rgb(48, 48, 54),
@@ -115,6 +119,8 @@ fn pal() -> Pal {
             sidebar_bg: Color32::from_rgb(244, 242, 236),
             panel_bg: Color32::from_rgb(250, 249, 246),
             input_bg: Color32::WHITE,
+            accent: Color32::from_rgb(201, 100, 66),
+            accent_fg: Color32::WHITE,
             bubble: Color32::from_rgb(239, 237, 230),
             bubble_user: Color32::from_rgb(231, 228, 220),
             inline_code_bg: Color32::from_rgb(235, 232, 224),
@@ -164,6 +170,7 @@ struct DesktopApp {
     input: String,
     busy: bool,
     status: Option<String>,
+    pending_send: bool,
     startup_error: Option<String>,
     settings_open: bool,
     settings_draft: SettingsDraft,
@@ -221,6 +228,7 @@ impl DesktopApp {
             input: String::new(),
             busy: false,
             status: None,
+            pending_send: false,
             startup_error: None,
             settings_open: false,
             settings_draft: SettingsDraft::default(),
@@ -1216,7 +1224,11 @@ impl DesktopApp {
     }
     fn persist_transcript(&mut self, success_status: &str) {
         match self.save_transcript() {
-            Ok(()) => self.status = Some(success_status.into()),
+            // Successful saves stay quiet; the reply itself is the signal.
+            Ok(()) => {
+                let _ = success_status;
+                self.status = None;
+            }
             Err(error) => {
                 self.status = Some(format!(
                     "Response received, but the session could not be saved: {error}"
@@ -1303,7 +1315,12 @@ impl DesktopApp {
                 if ui
                     .add_enabled(
                         !self.busy,
-                        egui::Button::new("＋  New chat").min_size([220.0, 38.0].into()),
+                        egui::Button::new(
+                            RichText::new("＋  New chat").color(pal().accent_fg).strong(),
+                        )
+                        .fill(pal().accent)
+                        .corner_radius(egui::CornerRadius::same(10))
+                        .min_size([220.0, 38.0].into()),
                     )
                     .clicked()
                 {
@@ -1327,6 +1344,10 @@ impl DesktopApp {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     for (id, title) in sessions {
                         let selected = id == selected_id;
+                        let mut title: String = title.chars().take(30).collect();
+                        if title.is_empty() {
+                            title = "New chat".into();
+                        }
                         let button =
                             egui::Button::new(RichText::new(title).size(13.0).color(if selected {
                                 pal().text
@@ -1372,7 +1393,7 @@ impl DesktopApp {
         let mut choose_workspace = false;
         let mut next_mode = None;
         egui::TopBottomPanel::top("header")
-            .exact_height(88.0)
+            .exact_height(if self.coding_mode { 76.0 } else { 52.0 })
             .frame(
                 egui::Frame::new()
                     .fill(pal().panel_bg)
@@ -1439,8 +1460,8 @@ impl DesktopApp {
                             }
                         });
                     });
-                    ui.horizontal(|ui| {
-                        if self.coding_mode {
+                    if self.coding_mode {
+                        ui.horizontal(|ui| {
                             let path = self
                                 .workspace_path
                                 .as_deref()
@@ -1454,20 +1475,14 @@ impl DesktopApp {
                             .on_hover_text(
                                 "File tools are restricted to this folder. Shell commands run here but are not OS-sandboxed; each command requires your approval.",
                             );
-                        } else {
-                            ui.label(
-                                RichText::new("Chat mode · tools disabled")
-                                    .size(11.0)
-                                    .color(pal().text_faint),
-                            );
-                        }
-                        if ui
-                            .add_enabled(!self.busy, egui::Button::new("Choose folder"))
-                            .clicked()
-                        {
-                            choose_workspace = true;
-                        }
-                    });
+                            if ui
+                                .add_enabled(!self.busy, egui::Button::new("Choose folder"))
+                                .clicked()
+                            {
+                                choose_workspace = true;
+                            }
+                        });
+                    }
                 });
             });
         if choose_workspace {
@@ -1504,20 +1519,34 @@ impl DesktopApp {
                     egui::Frame::new()
                         .fill(pal().input_bg)
                         .stroke(Stroke::new(1.0, pal().border))
-                        .corner_radius(egui::CornerRadius::same(14))
-                        .inner_margin(egui::Margin::same(12))
+                        .corner_radius(egui::CornerRadius::same(20))
+                        .inner_margin(egui::Margin::symmetric(16, 12))
                         .show(ui, |ui| {
                             ui.add_enabled_ui(!self.busy && self.startup_error.is_none(), |ui| {
-                                ui.add(
+                                let edit = ui.add(
                                     egui::TextEdit::multiline(&mut self.input)
                                         .desired_rows(3)
                                         .frame(false)
+                                        .return_key(Some(egui::KeyboardShortcut::new(
+                                            egui::Modifiers::SHIFT,
+                                            egui::Key::Enter,
+                                        )))
                                         .hint_text(if self.coding_mode {
-                                            "Ask Harxes to work in this project..."
+                                            "Ask Harxes to work in this project...   (Enter to send, Shift+Enter for a new line)"
                                         } else {
-                                            "Message Harxes..."
+                                            "Message Harxes...   (Enter to send, Shift+Enter for a new line)"
                                         }),
                                 );
+                                // Enter sends; Shift+Enter inserts a newline.
+                                // With a custom return_key, plain Enter submits
+                                // (the TextEdit drops focus on it).
+                                let enter = ui.input(|i| {
+                                    i.key_pressed(egui::Key::Enter) && !i.modifiers.shift
+                                });
+                                if (edit.lost_focus() || edit.has_focus()) && enter {
+                                    self.pending_send = true;
+                                    edit.request_focus();
+                                }
                             });
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
@@ -1567,11 +1596,17 @@ impl DesktopApp {
                                             .add_enabled(
                                                 !self.input.trim().is_empty()
                                                     && self.startup_error.is_none(),
-                                                egui::Button::new("↑")
-                                                    .fill(pal().btn)
-                                                    .corner_radius(egui::CornerRadius::same(8)),
+                                                egui::Button::new(
+                                                    RichText::new("⬆")
+                                                        .size(16.0)
+                                                        .strong()
+                                                        .color(pal().accent_fg),
+                                                )
+                                                .fill(pal().accent)
+                                                .corner_radius(egui::CornerRadius::same(16))
+                                                .min_size([32.0, 32.0].into()),
                                             )
-                                            .on_hover_text("Send message (⌘/Ctrl + Enter)");
+                                            .on_hover_text("Send message (Enter)");
                                         if send.clicked() {
                                             self.send_message();
                                         }
@@ -1594,9 +1629,9 @@ impl DesktopApp {
             self.stop_turn();
         }
 
-        let submit =
-            ctx.input(|input| input.modifiers.command && input.key_pressed(egui::Key::Enter));
-        if submit {
+        let submit = std::mem::take(&mut self.pending_send)
+            || ctx.input(|input| input.modifiers.command && input.key_pressed(egui::Key::Enter));
+        if submit && !self.busy && !self.input.trim().is_empty() {
             self.send_message();
         }
         // Esc cancels the running turn, matching the TUI.
@@ -1647,19 +1682,19 @@ impl DesktopApp {
                                     Role::User => {
                                         ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                                             egui::Frame::new()
-                                                .fill(pal().bubble)
-                                                .corner_radius(egui::CornerRadius::same(16))
-                                                .inner_margin(egui::Margin::same(14))
+                                                .fill(pal().bubble_user)
+                                                .corner_radius(egui::CornerRadius::same(18))
+                                                .inner_margin(egui::Margin::symmetric(16, 12))
                                                 .show(ui, |ui| {
                                                     ui.set_max_width(560.0);
                                                     ui.label(
                                                         RichText::new(&message.content)
-                                                            .size(14.0)
+                                                            .size(15.0)
                                                             .color(pal().text),
                                                     );
                                                 });
                                         });
-                                        ui.add_space(18.0);
+                                        ui.add_space(22.0);
                                     }
                                     Role::Assistant => {
                                         if !message.content.trim().is_empty() {
@@ -1672,10 +1707,17 @@ impl DesktopApp {
                                             ui.add_space(12.0);
                                         }
                                         for call in &message.tool_calls {
-                                            egui::CollapsingHeader::new(format!(
-                                                "⚙  {}",
-                                                call.name
-                                            ))
+                                            let preview: String =
+                                                call.arguments.chars().take(60).collect();
+                                            egui::CollapsingHeader::new(
+                                                RichText::new(format!(
+                                                    "⚙  {}  {}",
+                                                    call.name,
+                                                    preview.replace('\n', " ")
+                                                ))
+                                                .size(12.0)
+                                                .color(pal().text_dim),
+                                            )
                                             .id_salt(&call.id)
                                             .show(
                                                 ui,
@@ -1976,10 +2018,33 @@ impl eframe::App for DesktopApp {
         self.poll_copilot_login();
         self.poll_turn();
         DARK_MODE.store(self.dark, std::sync::atomic::Ordering::Relaxed);
-        ctx.set_visuals(if self.dark {
+        let mut visuals = if self.dark {
             egui::Visuals::dark()
         } else {
             egui::Visuals::light()
+        };
+        visuals.selection.bg_fill = pal().accent.gamma_multiply(0.35);
+        for w in [
+            &mut visuals.widgets.inactive,
+            &mut visuals.widgets.hovered,
+            &mut visuals.widgets.active,
+            &mut visuals.widgets.open,
+        ] {
+            w.corner_radius = egui::CornerRadius::same(8);
+        }
+        ctx.set_visuals(visuals);
+        ctx.style_mut(|style| {
+            use egui::{FontFamily, FontId, TextStyle};
+            style
+                .text_styles
+                .insert(TextStyle::Body, FontId::new(15.0, FontFamily::Proportional));
+            style
+                .text_styles
+                .insert(TextStyle::Button, FontId::new(14.0, FontFamily::Proportional));
+            style
+                .text_styles
+                .insert(TextStyle::Monospace, FontId::new(13.0, FontFamily::Monospace));
+            style.spacing.item_spacing.y = 6.0;
         });
 
         self.render_sidebar(ctx);
