@@ -33,6 +33,24 @@ thành được — chúng được chọn ở mức "việc hằng ngày").
 - Bộ 8 task là mức "việc hằng ngày"; chưa gồm task nhiều bước dài (migration
   lớn, debug xuyên repo). Mở rộng lên 20 task khi có thời gian máy + key.
 
+## Đợt 2 — task khó hơn (fixture Rust, xuyên file)
+
+| # | Task | Harxes | Thời gian | Ghi chú |
+|---|------|--------|-----------|---------|
+| 1 | Bug ở một module, lộ qua 2 module khác — tìm + sửa + test | PASS | 50s | |
+| 2 | Feature đa bước: module mới, re-export, dùng ở report, test mới, sửa bug cũ | PASS | 73s | |
+| 3 | Rename API xuyên crate | FAIL | 29s | OpenAI content-filter 400 chặn nhầm prompt — lỗi hạ tầng provider |
+| 4 | Đổi chữ ký sang `Result` xuyên crate, cập nhật caller + test | PASS | 102s | |
+
+**Cộng dồn: 11/12 PASS**, cả hai fail-hạ-tầng đều ngoài agent.
+
+## Điều khiển website (MCP)
+
+Copilot path giờ cũng đọc `.harxes/mcp.json` (map sang SessionMcpOptions của
+copilot-sdk). E2E với Playwright MCP headless:
+- mở example.com, trả đúng title;
+- mở Wikipedia Rust, click link sang Mozilla, trả đúng tiêu đề trang đích.
+
 ## Cách chạy lại
 
 Script: scratchpad phiên dev (`versus/run.sh`) — copy fixture, chạy one-shot,

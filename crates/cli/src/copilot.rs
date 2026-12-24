@@ -616,6 +616,34 @@ impl CopilotAgent {
             .with_execution(|execution| execution.with_max_tool_turns(max_tool_turns))
             .with_events(|events| events.with_streaming(on_delta.is_some()));
 
+        // MCP servers from .harxes/mcp.json (project) or ~/.harxes/mcp.json:
+        // the Copilot runtime manages them natively.
+        {
+            let project = std::path::Path::new(".harxes").join("mcp.json");
+            let global =
+                std::path::Path::new(&crate::compose::default_config_dir()).join("mcp.json");
+            let mcp_cfg = harxes_infra_mcp::load_config(&project)
+                .or_else(|| harxes_infra_mcp::load_config(&global));
+            if let Some(cfg) = mcp_cfg {
+                if !cfg.servers.is_empty() {
+                    let mut servers = copilot_sdk::IndexMap::new();
+                    for (name, sc) in cfg.servers {
+                        servers.insert(
+                            name,
+                            copilot_sdk::types::McpServerConfig::Stdio(
+                                copilot_sdk::types::McpStdioServerConfig {
+                                    command: sc.command,
+                                    args: sc.args,
+                                    ..Default::default()
+                                },
+                            ),
+                        );
+                    }
+                    config = config.with_mcp(|mcp| mcp.with_servers(servers));
+                }
+            }
+        }
+
         if let Some(workspace) = &self.workspace {
             let tools = Arc::new(WorkspaceTools {
                 workspace: workspace.clone(),

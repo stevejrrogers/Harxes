@@ -374,6 +374,12 @@ Mọi phase đều phải đạt chung:
     trong test; hook chặn Bash ở app layer; name round-trip; config parse.
   - MCP/hook chỉ áp cho đường AgentLoop (như budget) — Copilot SDK tự quản
     tool riêng.
+  - **Cập nhật:** đường Copilot cũng ăn `.harxes/mcp.json` — map sang
+    `SessionMcpOptions` của copilot-sdk (`McpServerConfig::Stdio`), runtime
+    Copilot tự quản server. E2E thật: Playwright MCP (`npx @playwright/mcp
+    --headless`) — mở example.com đọc title; mở Wikipedia, click link sang
+    bài Mozilla, trả đúng tiêu đề trang đích. Điều khiển website hoạt động
+    trên cả hai đường provider.
 
 ### Phase H2 — Vượt Claude Code: subagents + hoàn thiện
 - Tool `Agent` (subagent): model tự tách việc độc lập ra agent con — context
@@ -408,6 +414,11 @@ Mọi phase đều phải đạt chung:
   thời gian, chi phí, số lần phải can thiệp.
 - **Xong khi:** ≥ 15/20 tác vụ Harxes hoàn thành không thua về kết quả; chi
   phí đo được thấp hơn nhờ budget/compact; các mục thua có issue rõ.
+- **Trạng thái đợt 2 (khó hơn, fixture Rust xuyên file):** 3/4 PASS —
+  crossfile 50s (bug một module lộ qua hai module khác), multistep 73s
+  (module mới + re-export + test), errorhandling 102s (đổi chữ ký sang
+  Result xuyên crate); apichange FAIL vì OpenAI content-filter 400 chặn
+  nhầm prompt rename (lỗi hạ tầng provider, không phải agent).
 - **Trạng thái:** đợt 1 xong — 8/8 PASS (fix bug, feature, viết test,
   refactor, giải thích, tạo file mới, tìm kiếm, git commit) qua Copilot
   one-shot, chấm tự động. Chi tiết `docs/versus.md`. Fail hạ tầng duy nhất
