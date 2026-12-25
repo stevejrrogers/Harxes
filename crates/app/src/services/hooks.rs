@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use harxes_core_domain::ports::{HookRule, HooksConfig, ShellExitStatus, ShellPort};
+use harxes_core_domain::ports::{CommandOutput, HookRule, HooksConfig, ShellExitStatus, ShellPort};
 
 use serde_json::{json, Value};
 
@@ -46,6 +46,77 @@ impl ToolHooks {
         (!failures.is_empty()).then(|| failures.join("\n"))
     }
 
+    /// Run what belongs to a message: `chat_start` when it opens a chat (with
+    /// why: startup or compact), then `message`. Returns what they have to
+    /// say to the model, or why the message must not be sent.
+    pub async fn on_message(
+        &self,
+        chat: &str,
+        prompt: &str,
+        opening: Option<&str>,
+    ) -> Result<String, String> {
+        let (mut said, no_rules) = (Vec::new(), Vec::new());
+        let start = opening.map_or(&no_rules, |_| &self.config.chat_start);
+        let start = start
+            .iter()
+            .map(|rule| (rule, "SessionStart", opening.unwrap_or_default()));
+        let message = self
+            .config
+            .message
+            .iter()
+            .map(|rule| (rule, "UserPromptSubmit", ""));
+        for (rule, event, about) in start.chain(message) {
+            if !about.is_empty() && !covers_tool(&rule.matcher, about) {
+                continue;
+            }
+            let mut input = json!({
+                "hook_event_name": event, "session_id": chat, "cwd": self.directory,
+            });
+            match event {
+                "SessionStart" => input["source"] = about.into(),
+                _ => input["prompt"] = prompt.into(),
+            }
+            let output = match self.run_with_input(rule, &input, Vec::new()).await {
+                Ok(output) => output,
+                Err(error) => {
+                    said.push(format!("[{event} hook failed: {error}]"));
+                    continue;
+                }
+            };
+            let stopped = output.exit_status == ShellExitStatus::Failure(2);
+            let no = refusal(&output.stdout).or(stopped.then(|| output.stderr.trim().to_string()));
+            // A chat that has started cannot be refused.
+            match no {
+                Some(reason) if event == "UserPromptSubmit" => return Err(clipped(&reason)),
+                _ if output.exit_status != ShellExitStatus::Success => continue,
+                _ => said.push(context(&output.stdout)),
+            }
+        }
+        said.retain(|text| !text.is_empty());
+        Ok(said.join("\n\n"))
+    }
+
+    /// Run a rule, which reads `input` as Claude Code's hooks do.
+    async fn run_with_input(
+        &self,
+        rule: &HookRule,
+        input: &Value,
+        mut env: Vec<(String, String)>,
+    ) -> Result<CommandOutput, String> {
+        let directory = self.directory.display().to_string();
+        env.push(("HARXES_HOOK_INPUT".into(), input.to_string()));
+        env.push(("CLAUDE_PROJECT_DIR".into(), directory.clone()));
+        if let Some(root) = &rule.plugin {
+            env.push(("CLAUDE_PLUGIN_ROOT".into(), root.clone()));
+        }
+        let command = format!(
+            "printf '%s' \"$HARXES_HOOK_INPUT\" | (\n{}\n)",
+            rule.command
+        );
+        let output = self.shell.run_command_with_env(&directory, &command, &env);
+        output.await.map_err(|error| error.to_string())
+    }
+
     async fn run(
         &self,
         rule: &HookRule,
@@ -53,31 +124,26 @@ impl ToolHooks {
         arguments: &str,
         event: &str,
     ) -> Result<(), String> {
-        const LONGEST: usize = 4_000;
         if !covers_tool(&rule.matcher, tool) {
             return Ok(());
         }
-        let mut env = vec![
+        let env = vec![
             ("HARXES_TOOL".to_string(), tool.to_string()),
             ("HARXES_TOOL_ARGS".to_string(), arguments.to_string()),
         ];
-        let directory = self.directory.display().to_string();
-        let mut command = rule.command.clone();
-        if let Some(root) = &rule.plugin {
-            let input = self.their_input(tool, arguments, event).to_string();
-            env.push(("HARXES_HOOK_INPUT".into(), input));
-            env.push(("CLAUDE_PLUGIN_ROOT".into(), root.clone()));
-            env.push(("CLAUDE_PROJECT_DIR".into(), directory.clone()));
-            command = format!("printf '%s' \"$HARXES_HOOK_INPUT\" | (\n{command}\n)");
-        }
-        let output = self
-            .shell
-            .run_command_with_env(&directory, &command, &env)
-            .await
-            .map_err(|error| error.to_string())?;
+        let output = if rule.plugin.is_some() {
+            let input = self.their_input(tool, arguments, event);
+            self.run_with_input(rule, &input, env).await?
+        } else {
+            let directory = self.directory.display().to_string();
+            let output = self
+                .shell
+                .run_command_with_env(&directory, &rule.command, &env);
+            output.await.map_err(|error| error.to_string())?
+        };
         if rule.plugin.is_some() {
             if let Some(reason) = refusal(&output.stdout) {
-                return Err(reason.chars().take(LONGEST).collect());
+                return Err(clipped(&reason));
             }
             // Only 2 means no; anything else is the hook's own trouble.
             if output.exit_status != ShellExitStatus::Failure(2) {
@@ -90,9 +156,8 @@ impl ToolHooks {
         let said = [output.stderr.trim(), output.stdout.trim()]
             .into_iter()
             .find(|text| !text.is_empty())
-            .unwrap_or("it gave no reason")
-            .to_string();
-        Err(said.chars().take(LONGEST).collect())
+            .unwrap_or("it gave no reason");
+        Err(clipped(said))
     }
 
     /// What a hook made for Claude Code reads.
@@ -113,6 +178,22 @@ impl ToolHooks {
         };
         json!({ "hook_event_name": event, "cwd": self.directory, "tool_name": name, "tool_input": input })
     }
+}
+
+fn clipped(text: &str) -> String {
+    text.chars().take(4_000).collect()
+}
+
+/// What a hook printed for the model: as text, or in JSON.
+fn context(printed: &str) -> String {
+    let text = match serde_json::from_str::<Value>(printed.trim()) {
+        Ok(answer) if answer.is_object() => {
+            let own = answer["hookSpecificOutput"]["additionalContext"].as_str();
+            own.unwrap_or_default().to_string()
+        }
+        _ => printed.trim().to_string(),
+    };
+    text.chars().take(20_000).collect()
 }
 
 /// Why the JSON a hook printed says no, if it does. Asking the user from a

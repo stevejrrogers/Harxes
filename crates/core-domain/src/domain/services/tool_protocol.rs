@@ -80,6 +80,8 @@ pub enum ParsedArgs {
     Agent {
         description: String,
         prompt: String,
+        /// Name of the kind of agent, when one was chosen.
+        kind: Option<String>,
     },
     /// The agent's checklist, replaced as a whole on every call.
     Todo {
@@ -381,6 +383,10 @@ pub fn parse_args(tool: ToolId, raw: &str) -> ParsedArgs {
                     return ParsedArgs::Agent {
                         description: description.to_string(),
                         prompt: prompt.to_string(),
+                        kind: v["agent"]
+                            .as_str()
+                            .filter(|kind| !kind.is_empty())
+                            .map(str::to_string),
                     };
                 }
             }
@@ -412,6 +418,7 @@ pub fn parse_args(tool: ToolId, raw: &str) -> ParsedArgs {
         ToolId::Agent => ParsedArgs::Agent {
             description: "subtask".to_string(),
             prompt: raw.trim().to_string(),
+            kind: None,
         },
         ToolId::Glob => ParsedArgs::Glob {
             pattern: raw.trim().to_string(),

@@ -28,6 +28,24 @@ pub struct HooksConfig {
     pub pre_tool: Vec<HookRule>,
     #[serde(default)]
     pub post_tool: Vec<HookRule>,
+    /// When a chat starts, or starts over from a summary. What these and the
+    /// next print goes to the model.
+    #[serde(default)]
+    pub chat_start: Vec<HookRule>,
+    /// When the user sends a message; these can refuse it.
+    #[serde(default)]
+    pub message: Vec<HookRule>,
+}
+
+/// A kind of subagent the model can choose.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentKind {
+    pub name: String,
+    /// When to use it.
+    pub description: String,
+    pub instructions: String,
+    /// Patterns of the tools it has. All when None.
+    pub tools: Option<Vec<String>>,
 }
 
 /// Levels of [`HarxesConfig::reasoning_effort`].

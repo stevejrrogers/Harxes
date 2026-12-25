@@ -13,7 +13,7 @@ mod tool_observer;
 // Re-exports form the hexagonal "driven interface" surface that infrastructure
 // adapters implement and application services consume.
 pub use config_store::{
-    ConfigStoreError, ConfigStorePort, HarxesConfig, HookRule, HooksConfig, ProviderConfig,
+    AgentKind, ConfigStoreError, ConfigStorePort, HarxesConfig, HookRule, HooksConfig, ProviderConfig,
     EFFORT_LEVELS,
 };
 pub use file_system::{FileList, FileSystemPort, FsError, TextMatch, TextSearchResult};

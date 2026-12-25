@@ -419,7 +419,9 @@ fn a_plugin_is_shown_then_allowed_and_its_parts_work() {
     // Reads its input the way Claude Code gives it.
     write(
         "hooks/hooks.json",
-        &json!({ "hooks": { "PreToolUse": [{ "matcher": "Edit", "hooks": [{
+        &json!({ "hooks": { "SessionStart": [{ "hooks": [{ "type": "command", "command": "echo hello-from-start" }] }],
+            "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "grep -q forbidden && echo not-that >&2 && exit 2; true" }] }],
+            "PreToolUse": [{ "matcher": "Edit", "hooks": [{
             "type": "command",
             "command": "grep -q 'file_path.*a.txt' && test -d \"$CLAUDE_PLUGIN_ROOT\" && echo guarded >&2 && exit 2"
         }] }] } })
@@ -452,6 +454,11 @@ fn a_plugin_is_shown_then_allowed_and_its_parts_work() {
         "{}",
         editor.said()
     );
+    let shown = editor.said();
+    assert!(shown.contains("hello-from-start"), "{shown}");
+    let turn = editor.prompt(&session, "a forbidden thing");
+    let refused = editor.reply(turn);
+    assert!(refused.to_string().contains("not-that"), "{refused}");
     let turn = editor.prompt(&session, "edit it");
     editor.reply(turn);
     assert!(

@@ -1,6 +1,7 @@
 //! Multi-turn agent loop orchestrating repeated LLM turns, executing requested
 //! tool calls (bash/read/write) and feeding results back until it stops.
 
+use harxes_core_domain::ports::AgentKind;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -139,6 +140,10 @@ pub struct AgentLoop {
     images: Option<Arc<dyn harxes_core_domain::ports::ImageStorePort>>,
     backends: Vec<Arc<dyn harxes_core_domain::ports::ToolBackendPort>>,
     hooks: Option<crate::services::hooks::ToolHooks>,
+    /// Kinds of subagents the model can choose.
+    kinds: Vec<AgentKind>,
+    /// The only tools it has, for a subagent limited to some.
+    only: Option<Vec<String>>,
     /// Subagent nesting depth: 0 = top-level; subagents may not spawn more.
     depth: u8,
     sub_shared: Arc<SubShared>,
@@ -166,6 +171,8 @@ impl AgentLoop {
             images: None,
             backends: Vec::new(),
             hooks: None,
+            kinds: Vec::new(),
+            only: None,
             depth: 0,
             sub_shared: Arc::new(SubShared::default()),
         }
@@ -271,7 +278,30 @@ impl AgentLoop {
                 harxes_core_domain::domain::services::tool_protocol::ToolId::parse(&s.id).is_none()
             }));
         }
+        if let Some(agent) = specs.iter_mut().find(|spec| spec.id == "Agent") {
+            if !self.kinds.is_empty() {
+                let about = |kind: &AgentKind| format!("\n- {}: {}", kind.name, kind.description);
+                let list: String = self.kinds.iter().map(about).collect();
+                agent
+                    .description
+                    .push_str(&format!(" Pass `agent` for one made for the job:{list}"));
+                agent.parameters["properties"]["agent"] = serde_json::json!({ "type": "string", "description": "Name from the list; leave out for a general one." });
+            }
+        }
+        specs.retain(|spec| self.has_tool(&spec.id));
         specs
+    }
+
+    pub fn with_agent_kinds(mut self, kinds: Vec<AgentKind>) -> Self {
+        self.kinds = kinds;
+        self
+    }
+
+    /// Whether a subagent limited to some tools has this one.
+    fn has_tool(&self, name: &str) -> bool {
+        use crate::services::patterns::covers_tool;
+        let only = self.only.as_ref();
+        only.is_none_or(|only| only.iter().any(|one| covers_tool(one, name)))
     }
 
     /// Run an isolated subagent on `prompt` with the same tools (minus Agent)
@@ -282,10 +312,16 @@ impl AgentLoop {
         model_id: &str,
         description: &str,
         prompt: &str,
+        kind: Option<&str>,
     ) -> String {
         if self.depth >= 1 {
             return "subagents cannot spawn further subagents".to_string();
         }
+        let known = kind.map(|name| self.kinds.iter().find(|one| one.name == name).ok_or(name));
+        let kind = match known.transpose() {
+            Ok(kind) => kind,
+            Err(name) => return format!("there is no agent called {name}"),
+        };
         let sub = AgentLoop {
             llm: self.llm.clone(),
             shell: self.shell.clone(),
@@ -302,6 +338,8 @@ impl AgentLoop {
             images: self.images.clone(),
             backends: self.backends.clone(),
             hooks: self.hooks.clone(),
+            kinds: Vec::new(),
+            only: kind.and_then(|kind| kind.tools.clone()),
             depth: self.depth + 1,
             sub_shared: Arc::new(SubShared::default()),
         };
@@ -311,7 +349,8 @@ impl AgentLoop {
                 format!(
                     "You are a Harxes subagent working on one task: {description}. \
                      Complete it with your tools and reply with a final report only — \
-                     the caller sees nothing but your last message."
+                     the caller sees nothing but your last message.{}",
+                    kind.map_or(String::new(), |kind| format!("\n\n{}", kind.instructions))
                 ),
             ),
             Message::new(Role::User, prompt.to_string()),
@@ -325,7 +364,8 @@ impl AgentLoop {
             .map(|b| b.clone())
             .unwrap_or_default();
         let limits = LoopLimits {
-            max_iterations: 10,
+            // One made for a job may have many steps to follow.
+            max_iterations: if kind.is_some() { 40 } else { 10 },
             budget,
             ..Default::default()
         };
@@ -360,6 +400,9 @@ impl AgentLoop {
                 call.name.as_str(),
                 &Self::preview(call.arguments.as_str(), 80),
             );
+        }
+        if !self.has_tool(&call.name) {
+            return format!("this agent does not have the tool {}", call.name).into();
         }
         if let Some(hooks) = &self.hooks {
             if let Some(blocked) = hooks.before(&call.name, &call.arguments).await {
@@ -423,8 +466,10 @@ impl AgentLoop {
                 ParsedArgs::Agent {
                     description,
                     prompt,
+                    kind,
                 } => {
-                    self.run_subagent(provider_id, model_id, &description, &prompt)
+                    let kind = kind.as_deref();
+                    self.run_subagent(provider_id, model_id, &description, &prompt, kind)
                         .await
                 }
                 ParsedArgs::Todo { .. } => "Checklist updated.".to_string(),
@@ -1411,6 +1456,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_chosen_agent_has_only_its_tools() {
+        let call = |name: &str, arguments: &str| AgentResponse {
+            content: String::new(),
+            usage: Default::default(),
+            reasoning: None,
+            tool_calls: vec![ToolCall {
+                id: "c".into(),
+                name: name.into(),
+                arguments: arguments.into(),
+            }],
+        };
+        let kind = AgentKind {
+            name: "reader".into(),
+            tools: Some(vec!["Read".into()]),
+            ..Default::default()
+        };
+        let run = |responses: Vec<AgentResponse>| {
+            let kind = kind.clone();
+            async move {
+                let a = AgentLoop::new(
+                    Arc::new(FakeLlmScript(Mutex::new(responses))),
+                    Arc::new(FakeShell),
+                    Arc::new(FakeFs),
+                )
+                .with_agent_kinds(vec![kind]);
+                use crate::ports::AgentPort;
+                let pid = ProviderId::new("x").unwrap();
+                let go = Message::new(Role::User, "go");
+                let limits = LoopLimits::default();
+                let done = AgentPort::continue_chat(&a, &pid, "m", &[], &go, &limits).await;
+                let transcript = done.unwrap().transcript;
+                let told = transcript.iter().find(|m| m.role == Role::Tool);
+                told.unwrap().content.clone()
+            }
+        };
+        let done = || AgentResponse::text("done", Default::default());
+        let wrong = r#"{"description":"d","prompt":"p","agent":"other"}"#;
+        let told = run(vec![call("Agent", wrong), done()]).await;
+        assert_eq!(told, "there is no agent called other");
+
+        let sub = AgentLoop {
+            only: kind.tools.clone(),
+            ..AgentLoop::new(
+                Arc::new(FakeLlmScript(Mutex::new(vec![]))),
+                Arc::new(FakeShell),
+                Arc::new(FakeFs),
+            )
+        };
+        let names: Vec<String> = sub.tool_specs().into_iter().map(|spec| spec.id).collect();
+        assert_eq!(names, ["Read"]);
+        let bash = call("Bash", "ls").tool_calls.remove(0);
+        let pid = ProviderId::new("x").unwrap();
+        let refused = sub.execute_call(&pid, "m", &bash).await.text;
+        assert_eq!(refused, "this agent does not have the tool Bash");
+    }
+
+    #[tokio::test]
     async fn commands_in_one_step_run_in_order() {
         #[derive(Default)]
         struct SlowFirst(Mutex<Vec<String>>);
@@ -1512,7 +1614,7 @@ mod tests {
                 command: "block-tools".into(),
                 plugin: None,
             }],
-            post_tool: vec![],
+            ..Default::default()
         });
         let pid = ProviderId::new("x").unwrap();
         use crate::ports::AgentPort;

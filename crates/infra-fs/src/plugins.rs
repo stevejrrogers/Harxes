@@ -4,7 +4,8 @@
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use harxes_core_domain::ports::{HookRule, HooksConfig};
+use crate::context::front_matter;
+use harxes_core_domain::ports::{AgentKind, HookRule, HooksConfig};
 use serde_json::{Map, Value};
 
 /// Where a plugin waits between being fetched and being allowed.
@@ -138,6 +139,21 @@ impl Plugin {
         found
     }
 
+    pub fn agents(&self) -> Vec<AgentKind> {
+        let mut files = self.paths("agents");
+        if self.manifest["agents"].is_null() {
+            files = below(&self.root.join("agents"));
+        }
+        files.sort();
+        let agents = files.iter().filter_map(|file| agent(file));
+        let ours = agents.map(|one| AgentKind {
+            name: self.named(&one.name),
+            instructions: self.fill(&one.instructions),
+            ..one
+        });
+        ours.collect()
+    }
+
     /// JSON objects from a default file, and from a manifest key that holds
     /// them or names more files.
     fn objects(&self, default: &str, key: &str) -> Vec<Value> {
@@ -165,6 +181,8 @@ impl Plugin {
                 let list = match event.as_str() {
                     "PreToolUse" => &mut hooks.pre_tool,
                     "PostToolUse" => &mut hooks.post_tool,
+                    "SessionStart" => &mut hooks.chat_start,
+                    "UserPromptSubmit" => &mut hooks.message,
                     "description" => continue,
                     _ => {
                         left_out.push(format!("{event} hook"));
@@ -253,12 +271,26 @@ impl Plugin {
         for (what, names) in [
             ("Commands", names(self.commands())),
             ("Skills", names(self.skills())),
+            (
+                "Agents",
+                self.agents().into_iter().map(|one| one.name).collect(),
+            ),
         ] {
             if !names.is_empty() {
                 lines.push(format!("- {what}: {}", names.join(", ")));
             }
         }
         let (hooks, mut left_out) = self.hooks();
+        for (when, rules) in [
+            ("when a chat starts", hooks.chat_start),
+            ("with every message", hooks.message),
+        ] {
+            lines.extend(
+                rules
+                    .iter()
+                    .map(|rule| format!("- Runs {when}: `{}`", rule.command)),
+            );
+        }
         for (when, rules) in [("before", hooks.pre_tool), ("after", hooks.post_tool)] {
             for rule in rules {
                 let tools = if rule.matcher.is_empty() {
@@ -278,7 +310,6 @@ impl Plugin {
             lines.push(format!("- MCP server {name}: `{}`", words.join(" ")));
         }
         for (folder, what) in [
-            ("agents", "agents"),
             (".lsp.json", "language servers"),
             ("output-styles", "output styles"),
             ("workflows", "workflows"),
@@ -300,6 +331,60 @@ impl Plugin {
         }
         lines.join("\n")
     }
+}
+
+/// Every kind of subagent: the project's, the user's, then those of plugins.
+pub fn agents(home: &Path, project: Option<&Path>) -> Vec<AgentKind> {
+    let user = std::env::var_os("HOME").map(PathBuf::from);
+    let mut all: Vec<AgentKind> = Vec::new();
+    for place in project.map(Path::to_path_buf).into_iter().chain(user) {
+        let mut files = below(&place.join(".claude/agents"));
+        files.sort();
+        all.extend(files.iter().filter_map(|file| agent(file)));
+    }
+    all.extend(installed(home).iter().flat_map(Plugin::agents));
+    let mut seen = std::collections::HashSet::new();
+    all.retain(|one| seen.insert(one.name.clone()));
+    all
+}
+
+fn agent(file: &Path) -> Option<AgentKind> {
+    let markdown = file.extension().is_some_and(|extension| extension == "md");
+    let body = std::fs::read_to_string(file).ok().filter(|_| markdown)?;
+    let (_, instructions) = body.strip_prefix("---")?.split_once("\n---")?;
+    let tools = front_matter(&body, "tools").map(|list| {
+        // One allowed only for some commands is left out: less, never more.
+        let names = split_list(&list)
+            .into_iter()
+            .filter(|name| !name.contains('('));
+        names.map(|name| theirs_to_ours(&name)).collect::<Vec<_>>()
+    });
+    Some(AgentKind {
+        name: front_matter(&body, "name").or_else(|| Some(file.file_stem()?.to_str()?.into()))?,
+        description: front_matter(&body, "description").unwrap_or_default(),
+        instructions: instructions.trim().to_string(),
+        tools: tools.filter(|tools| !tools.iter().any(|name| name == "*")),
+    })
+}
+
+/// `Read, Bash(git *), Edit`, also in brackets or as a list with dashes. A
+/// comma or space inside parentheses belongs to its entry.
+fn split_list(list: &str) -> Vec<String> {
+    let (mut all, mut depth) = (vec![String::new()], 0);
+    for c in list.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        let between = matches!(c, ',' | ' ' | '[' | ']' | '"' | '\'');
+        match all.last_mut() {
+            Some(last) if !between || depth > 0 => last.push(c),
+            _ => all.push(String::new()),
+        }
+    }
+    all.retain(|one| !one.is_empty() && one != "-");
+    all
 }
 
 /// Names Claude Code gives to tools that are called otherwise here.
@@ -478,10 +563,12 @@ fn fetch_into(
     copy(&real, &staged)?;
     let plugin = load(&staged).ok_or("its plugin.json is not valid")?;
     let (hooks, _) = plugin.hooks();
-    let empty =
-        plugin.commands().is_empty() && plugin.skills().is_empty() && plugin.servers().is_empty();
+    let empty = plugin.commands().is_empty()
+        && plugin.skills().is_empty()
+        && plugin.servers().is_empty()
+        && plugin.agents().is_empty();
     if empty && hooks == HooksConfig::default() {
-        return Err("it has no commands, skills, hooks or MCP servers".into());
+        return Err("it has no commands, skills, agents, hooks or MCP servers".into());
     }
     Ok(plugin)
 }
@@ -526,6 +613,10 @@ mod tests {
         );
         let root = market.join("p/tidy");
         write(root.join("commands/fix.md"), "Fix $ARGUMENTS");
+        write(
+            root.join("agents/checker.md"),
+            "---\nname: checker\ndescription: checks\ntools: Read, Bash(git log, git *), Grep\n---\nCheck it.",
+        );
         write(root.join("skills/lint/SKILL.md"), "---\nname: lint\n---\n");
         write(
             root.join("hooks/hooks.json"),
@@ -558,6 +649,10 @@ mod tests {
         assert!(installed(&home).is_empty());
         let plugin = allow(&home).unwrap();
         assert_eq!(plugin.commands().len(), 1);
+        let checker = &plugin.agents()[0];
+        assert_eq!(checker.name, "tidy:checker");
+        assert_eq!(checker.instructions, "Check it.");
+        assert_eq!(checker.tools, Some(vec!["Read".into(), "Search".into()]));
         let server = &plugin.servers()["plugin_tidy_db"]["command"];
         assert_eq!(server, plugin.root.join("db").to_str().unwrap());
         assert_eq!(installed(&home).len(), 1);

@@ -185,8 +185,8 @@ Done khi: agent tự sửa một lỗi giao diện web và một lỗi app Andro
 
 ## Phase 11 — Mở rộng
 
-1. Plugin gồm lệnh, skill, hook, MCP; cài và gỡ bằng một lệnh. **Đã xong**, trừ hook như
-   `SessionStart`, agent và language server.
+1. Plugin gồm lệnh, skill, hook, MCP; cài và gỡ bằng một lệnh. **Đã xong**, trừ vài loại hook
+   (như `Stop`), language server, và agent khi dùng Copilot.
 2. Tiện ích VS Code dùng chung chat với app và terminal. **Đã xong** (`editors/vscode`, qua
    `harxes-cli --acp`; Zed và JetBrains dùng chung cổng này nhưng chưa thử thật). Notebook
    đọc và sửa được theo ô. Còn lại: đưa lên Marketplace.

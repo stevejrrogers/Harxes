@@ -167,8 +167,19 @@ pub fn all_hooks(
         let (more, _) = plugin.hooks();
         hooks.pre_tool.extend(more.pre_tool);
         hooks.post_tool.extend(more.post_tool);
+        hooks.chat_start.extend(more.chat_start);
+        hooks.message.extend(more.message);
     }
     hooks
+}
+
+/// The hooks that run with the user's messages, for every engine.
+pub fn message_hooks(project: Option<&std::path::Path>) -> harxes_app::services::hooks::ToolHooks {
+    let home = default_config_dir();
+    let hooks = all_hooks(&JsonConfigStore::new(home.clone()).load());
+    let directory = project.unwrap_or(std::path::Path::new(&home)).to_path_buf();
+    let shell = Arc::new(TokioCommandShell::new(30));
+    harxes_app::services::hooks::ToolHooks::new(shell, directory, hooks)
 }
 
 /// The plugin command, in every interface: nothing to list them, `add SOURCE
@@ -478,6 +489,10 @@ pub fn assemble_with_workspace(
         .with_fallback_models(config.fallback_models.clone())
         .with_bash_approval(require_bash_approval)
         .with_write_approval(tools_enabled)
+        .with_agent_kinds(harxes_infra_fs::plugins::agents(
+            std::path::Path::new(&default_config_dir()),
+            workspace.or(current.as_deref()),
+        ))
         .with_tool_hooks(all_hooks(&config));
     agent_loop = agent_loop.with_tool_backend(Arc::new(harxes_infra_web::WebBackend::default()));
     for backend in &extras.backends {

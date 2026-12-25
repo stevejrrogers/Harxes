@@ -464,7 +464,7 @@ impl Chat {
         let mut transcript = self.transcript.clone();
         workflow::set_system_prompt(&mut transcript, system);
         let history = transcript.clone();
-        let message = Message::new(Role::User, message).with_images(images);
+        let mut message = Message::new(Role::User, message).with_images(images);
         transcript.push(message.clone());
 
         let (agent, mut limits) = (engine.agent.clone(), engine.limits.clone());
@@ -497,10 +497,27 @@ impl Chat {
             saved: 0,
         };
         let points = self.checkpoints();
+        let hooks = compose::message_hooks(self.project());
+        let opening = match &history[..] {
+            messages if messages.iter().any(|one| one.role != Role::System) => None,
+            [_] | [] => Some("startup"),
+            _ => Some("compact"),
+        };
         let (chat, typed) = (self.id.clone(), prompt.to_string());
         self.spawn(env, false, closed, async move {
             // Before anything can change a file. A chat without one goes on:
             // Git may be missing, or the project too large.
+            let said = hooks.on_message(&chat, &typed, opening).await;
+            match said {
+                Ok(said) if said.is_empty() => {}
+                Ok(said) => message
+                    .content
+                    .push_str(&workflow::attachment("from hooks", &said)),
+                Err(reason) => {
+                    let refused = format!("A hook refused this message: {reason}");
+                    return TurnOutcome::Reply(Err(refused));
+                }
+            }
             if let Some(points) = points {
                 let take = move || points.take(&chat, Some(&typed));
                 let _ = tokio::task::spawn_blocking(take).await;

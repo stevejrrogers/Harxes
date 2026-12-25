@@ -281,7 +281,14 @@ fn run_one_shot(wiring: &compose::Wiring, cli: &Cli, prompt: &str) -> Result<(),
     let root = std::env::current_dir().unwrap_or_default();
     let context = ContextStore::new(root.join(".harxes")).build_context_block("one-shot");
     let system = workflow::system_prompt(Some(&root), &context, "");
-    let result = runtime.block_on(wiring.agent.run(&pid, &model, &system, prompt, &limits));
+    let hooks = compose::message_hooks(Some(&root));
+    let said = runtime.block_on(hooks.on_message("one-shot", prompt, Some("startup")));
+    let said = said.map_err(|reason| format!("a hook refused this message: {reason}"))?;
+    let mut prompt = prompt.to_string();
+    if !said.is_empty() {
+        prompt.push_str(&workflow::attachment("from hooks", &said));
+    }
+    let result = runtime.block_on(wiring.agent.run(&pid, &model, &system, &prompt, &limits));
     approver_done.store(true, std::sync::atomic::Ordering::Relaxed);
     let stopped = result.as_ref().ok().and_then(|out| {
         out.stopped_by_budget.clone().or(out
