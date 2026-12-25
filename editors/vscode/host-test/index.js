@@ -59,16 +59,44 @@ exports.run = async () => {
     assert.equal(read(), 'two\ntyped\n');
     say('ok accepted, with unsaved typing kept');
 
+    // The user changes the proposal in the diff before accepting it.
+    fs.writeFileSync(file.fsPath, 'one\n');
+    harxes.send({ text: 'edit it' });
+    await until('the question', () => waiting()?.diff && diffs().length === 1);
+    const theirs = await vscode.workspace.openTextDocument(waiting().diff);
+    const change = new vscode.WorkspaceEdit();
+    change.insert(theirs.uri, new vscode.Position(1, 0), 'mine\n');
+    await vscode.workspace.applyEdit(change);
+    await vscode.commands.executeCommand('harxes.accept');
+    await idle();
+    await until('the diff to close', () => diffs().length === 0);
+    assert.equal(read(), 'two\nmine\n');
+    assert.ok(JSON.stringify(harxes.chat.log).includes('The user changed your proposal'));
+    say('ok changed the proposal');
+
+    // Everything the chat changed in one review, then all of it put back.
+    await vscode.commands.executeCommand('harxes.changes');
+    await until('the review', () => vscode.window.tabGroups.all.flatMap((one) => one.tabs).some((tab) => tab.label.startsWith('Changed since')));
+    const sent = harxes.chat.log.filter((one) => one.type === 'user');
+    assert.ok(sent.every((one) => one.checkpoint));
+    await harxes.rewind(harxes.chat, sent[2].checkpoint, true);
+    assert.equal(read(), 'one\n');
+    const { undo } = harxes.chat.log.at(-1);
+    await harxes.rewind(harxes.chat, undo, true);
+    assert.equal(read(), 'two\nmine\n');
+    await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+    say('ok review, restore and undo');
+
     // Selected code goes along; a second message waits for the first.
-    await vscode.window.showTextDocument(file, { selection: new vscode.Range(1, 0, 1, 5) });
+    await vscode.window.showTextDocument(file, { selection: new vscode.Range(1, 0, 1, 4) });
     const code = await until('the selection', () => {
       const now = harxes.selection();
-      return now?.text === 'typed' && now;
+      return now?.text === 'mine' && now;
     });
     harxes.send({ text: 'what is this', context: code });
     harxes.send({ text: 'and this' });
     assert.equal(harxes.chat.queue.length, 1);
-    await until('both replies', () => harxes.chat.log.filter((one) => one.type === 'end').length === 4);
+    await until('both replies', () => harxes.chat.log.filter((one) => one.type === 'end').length === 5);
     const said = JSON.stringify(harxes.chat.log);
     assert.ok(said.includes('code from the editor: a.txt, lines 2-2'));
     assert.ok(said.includes('You said: and this'));
@@ -98,6 +126,7 @@ exports.run = async () => {
     await harxes.reopen({ sessionId: first.id, title: 'x' });
     assert.ok(JSON.stringify(harxes.chat.log).includes('You said: still there'));
     assert.equal(harxes.chat.log[0].type, 'user');
+    assert.ok(harxes.chat.log[0].checkpoint);
     say('ok reopened');
 
     // The light bulb on a problem.
@@ -108,6 +137,30 @@ exports.run = async () => {
     await vscode.commands.executeCommand(fix.command.command, ...fix.command.arguments);
     assert.ok(JSON.stringify(harxes.chat.log).includes('a.txt:1: bad word'));
     say('ok fix a problem');
+
+    // An error that appears after an edit is pointed out.
+    problems.clear();
+    fs.writeFileSync(file.fsPath, 'one\n');
+    const slow = harxes.send({ text: 'edit it' });
+    await until('the question', () => waiting()?.diff);
+    await vscode.commands.executeCommand('harxes.accept');
+    problems.set(file, [new vscode.Diagnostic(new vscode.Range(0, 0, 0, 3), 'fresh error')]);
+    await slow;
+    await until('the report', () => harxes.chat.log.at(-1).type === 'problems');
+    assert.deepEqual(harxes.chat.log.at(-1).problems, ['a.txt:1: fresh error']);
+    say('ok new errors');
+
+    // Two chats at once, one of them in a tab.
+    const side = harxes.chat;
+    await vscode.commands.executeCommand('harxes.newTab');
+    const tab = harxes.chat;
+    assert.notEqual(tab, side);
+    await until('the tab', () => tab.open);
+    await Promise.all([harxes.send({ text: 'in the tab' }, tab), harxes.send({ text: 'in the side bar' }, side)]);
+    assert.ok(JSON.stringify(tab.log).includes('You said: in the tab'));
+    assert.ok(!JSON.stringify(tab.log).includes('in the side bar'));
+    assert.ok(JSON.stringify(side.log).includes('You said: in the side bar'));
+    say('ok two chats');
     say('done');
   } catch (error) {
     say(`FAILED ${error.stack}`);

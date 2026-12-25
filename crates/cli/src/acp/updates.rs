@@ -222,6 +222,8 @@ pub fn approval_call(question: &str, steps: &[Message], root: Option<&Path>) -> 
         let mut shown = describe(call, root);
         if let Some(change) = root.and_then(|root| whole_change(call, root)) {
             shown["content"] = json!([change]);
+            // The new text is the entire file, so it can be written as it is.
+            shown["_meta"] = json!({ "harxes": { "whole": true } });
         }
         return (shown, false);
     }

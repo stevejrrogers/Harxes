@@ -3,6 +3,7 @@
 
 pub mod context;
 mod glob;
+pub mod checkpoints;
 pub mod images;
 
 use async_trait::async_trait;

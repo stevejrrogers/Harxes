@@ -30,7 +30,7 @@ use login::{BrowserLogin, Prompt};
 use render::{Palette, View};
 
 /// Slash commands: name, what it does, whether it takes text.
-const COMMANDS: [(&str, &str, bool); 24] = [
+const COMMANDS: [(&str, &str, bool); 25] = [
     ("new", "Start a new chat", false),
     ("resume", "Open an earlier chat", false),
     ("rename", "Name this chat", true),
@@ -43,6 +43,11 @@ const COMMANDS: [(&str, &str, bool); 24] = [
     ("plan", "Plan first: explore without editing", true),
     ("compact", "Summarize this chat to free up context", false),
     ("diff", "Show uncommitted changes", false),
+    (
+        "rewind",
+        "Put back all files the last message changed",
+        false,
+    ),
     ("revert", "Undo the agent's last file change", false),
     ("undo", "Take back your last message", false),
     ("retry", "Try again after a failed reply", false),
@@ -766,6 +771,7 @@ impl App {
                 | "plan"
                 | "compact"
                 | "revert"
+                | "rewind"
                 | "undo"
                 | "retry"
         );
@@ -812,6 +818,10 @@ impl App {
                     .and_then(harxes_infra_fs::undo_last)
                     .unwrap_or_else(|| "No agent file change to undo".into());
                 self.say(format!("{undone}."));
+            }
+            "rewind" => {
+                let result = self.chat.rewind();
+                self.say(result);
             }
             "undo" => self.undo(),
             "retry" => match self.chat.retry_text() {

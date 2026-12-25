@@ -651,7 +651,7 @@ impl AgentLoop {
         &self,
         path: &str,
         original: Option<String>,
-        updated: String,
+        mut updated: String,
         operation: &str,
     ) -> String {
         if let Err(error) = self.fsys.validate_write(path).await {
@@ -663,19 +663,27 @@ impl AgentLoop {
 
         let preview =
             crate::services::file_edit::unified_preview(path, original.as_deref(), &updated);
-        use harxes_core_domain::domain::value_objects::FsOp;
+        use harxes_core_domain::{domain::value_objects::FsOp, ports::Verdict};
         let policy_allows = match &self.policy {
             Some(p) => p.permits(FsOp::Write, path),
             None => true,
         };
+        let mut note = String::new();
         if self.require_write_approval || !policy_allows {
             let Some(decider) = &self.decider else {
                 return format!(
                     "permission required: {operation} {path} has no approval handler; no changes were made"
                 );
             };
-            if !decider.decide_write_with_preview(path, &preview) {
-                return format!("permission denied: {operation} of {path} was not approved");
+            match decider.decide_change(operation, path, &preview) {
+                Verdict::Refused => {
+                    return format!("permission denied: {operation} of {path} was not approved")
+                }
+                Verdict::Accepted => {}
+                Verdict::Revised(text) => {
+                    note = crate::services::file_edit::revision_note(path, &updated, &text);
+                    updated = text;
+                }
             }
         }
 
@@ -690,7 +698,10 @@ impl AgentLoop {
         }
 
         match self.fsys.write(path, &updated).await {
-            Ok(()) => format!("{operation} applied to {path} ({} bytes)", updated.len()),
+            Ok(()) => format!(
+                "{operation} applied to {path} ({} bytes){note}",
+                updated.len()
+            ),
             Err(error) => format!("{operation} error: {error}"),
         }
     }

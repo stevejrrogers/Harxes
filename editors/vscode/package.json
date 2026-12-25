@@ -28,6 +28,9 @@
     "commands": [
       { "command": "harxes.focus", "title": "Open Chat", "category": "Harxes" },
       { "command": "harxes.new", "title": "New Chat", "category": "Harxes", "icon": "$(add)" },
+      { "command": "harxes.tab", "title": "Move Chat to an Editor Tab", "category": "Harxes", "icon": "$(link-external)" },
+      { "command": "harxes.newTab", "title": "New Chat in an Editor Tab", "category": "Harxes" },
+      { "command": "harxes.changes", "title": "Review Everything This Chat Changed", "category": "Harxes", "icon": "$(diff-multiple)" },
       { "command": "harxes.history", "title": "Earlier Chats", "category": "Harxes", "icon": "$(history)" },
       { "command": "harxes.connect", "title": "Connect a Provider", "category": "Harxes", "icon": "$(plug)" },
       { "command": "harxes.model", "title": "Choose Model", "category": "Harxes" },
@@ -46,9 +49,12 @@
       "view/title": [
         { "command": "harxes.new", "when": "view == harxes.chat", "group": "navigation@1" },
         { "command": "harxes.history", "when": "view == harxes.chat", "group": "navigation@2" },
-        { "command": "harxes.connect", "when": "view == harxes.chat", "group": "navigation@3" }
+        { "command": "harxes.connect", "when": "view == harxes.chat", "group": "navigation@4" },
+        { "command": "harxes.changes", "when": "view == harxes.chat", "group": "navigation@3" },
+        { "command": "harxes.tab", "when": "view == harxes.chat", "group": "navigation@5" }
       ],
       "editor/title": [
+        { "command": "harxes.changes", "when": "activeWebviewPanelId == harxes.tab", "group": "navigation@1" },
         { "command": "harxes.accept", "when": "harxes.asking && resourceScheme == harxes-diff", "group": "navigation@1" },
         { "command": "harxes.reject", "when": "harxes.asking && resourceScheme == harxes-diff", "group": "navigation@2" }
       ],

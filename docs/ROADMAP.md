@@ -164,7 +164,8 @@ Done khi: có test tắt tiến trình ở giữa lượt mà không mất bư�
    có bộ test thử thoát ra; bản Linux (bubblewrap) đã viết nhưng chưa chạy thử lần nào.
 2. Lệnh nằm gọn trong sandbox chạy không cần hỏi; vượt ra mới hỏi. **Đã xong.** Còn thiếu: cho phép từng
    tên miền, và biên dịch C/Swift (clang ghi file tạm ngoài thư mục cho phép nên vẫn phải hỏi).
-3. Điểm khôi phục tự động trước mỗi lượt, gồm cả thay đổi do lệnh gây ra.
+3. Điểm khôi phục tự động trước mỗi lượt, gồm cả thay đổi do lệnh gây ra. **Đã xong**: `/rewind` ở
+   terminal và app desktop, nút "Restore files" ở VS Code.
 
 Done khi: bộ test thử ghi ra ngoài và gọi mạng đều bị chặn; số lần hỏi giảm rõ ở bộ đo Phase 7.
 

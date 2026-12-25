@@ -4,7 +4,13 @@ Chat with Harxes beside your code, on GitHub Copilot, ChatGPT, Claude, Gemini,
 OpenRouter, LiteLLM or your own endpoint.
 
 - Every proposed change opens as a normal VS Code diff. Accept or reject it
-  there (⌘Enter, ⌘Backspace) or in the chat.
+  there (⌘Enter, ⌘Backspace) or in the chat, or type in the diff first: your
+  version is what gets written, and the agent is told.
+- "Restore files" on any message puts the project back to before it, including
+  what commands changed. "Review Everything This Chat Changed" shows it all.
+- New errors in the files a reply changed are pointed out, with a button to fix
+  them.
+- Chats run side by side, in the side bar and in editor tabs.
 - The code you select goes along with your message. ⌘K H asks about it.
 - "Fix with Harxes" is in the light bulb of every error and warning.
 - `@` mentions a file, `/` runs a command, and images can be pasted.

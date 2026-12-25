@@ -36,13 +36,17 @@ a:hover { text-decoration: underline; }
 .start h1 { font-size: 1.35em; font-weight: 600; margin: 0 0 16px; color: var(--vscode-foreground); text-wrap: balance; }
 .tips { list-style: none; margin: 0 auto; padding: 0; display: grid; gap: 8px; width: max-content; max-width: 100%; text-align: left; }
 .tips li { display: grid; grid-template-columns: 64px 1fr; gap: 12px; align-items: baseline; }
-kbd { font: 0.9em var(--vscode-font-family); text-align: right; color: var(--vscode-foreground); }
+kbd { justify-self: end; font: 0.9em var(--vscode-font-family); color: var(--vscode-foreground); }
 
 .user { align-self: flex-end; max-width: 92%; padding: 8px 12px; border-radius: var(--round); background: var(--vscode-input-background, var(--soft)); border: 1px solid var(--line); margin-top: 8px; }
 .user .words { white-space: pre-wrap; overflow-wrap: anywhere; }
 .user .folded { max-height: 180px; overflow: hidden; mask-image: linear-gradient(#000 70%, transparent); }
 .user .more { padding: 2px 0; color: var(--vscode-textLink-foreground); }
 .user .chips { margin-top: 6px; padding: 0; }
+.user { position: relative; }
+.rewind { position: absolute; right: 0; top: 100%; gap: 4px; font-size: 0.9em; opacity: 0; z-index: 1; background: var(--vscode-sideBar-background, var(--vscode-editor-background)); }
+.user:hover .rewind, .rewind:hover, .rewind:focus-visible { opacity: 1; }
+.problems { flex-basis: 100%; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 160px; overflow-y: auto; }
 .thumbs { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .thumbs img { max-height: 120px; max-width: 100%; border-radius: 4px; }
 

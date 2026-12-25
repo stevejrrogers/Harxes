@@ -11,7 +11,7 @@ use harxes_app::usecases::agent_loop::LoopLimits;
 use harxes_core_domain::domain::value_objects::{ImageRef, Message, ProviderId, Role};
 use harxes_core_domain::ports::{SessionRecord, SessionStorePort, TextDeltaSink, TurnUsage};
 use harxes_infra_fs::context::ContextStore;
-use harxes_infra_fs::images::ImageStore;
+use harxes_infra_fs::{checkpoints::Checkpoints, images::ImageStore};
 use harxes_infra_session::JsonSessionStore;
 
 use crate::compose::{self, ApprovalGate, GateDecider, PermissionMode};
@@ -453,7 +453,15 @@ impl Chat {
             closed: closed.clone(),
             saved: 0,
         };
+        let points = self.checkpoints();
+        let (chat, typed) = (self.id.clone(), prompt.to_string());
         self.spawn(env, false, closed, async move {
+            // Before anything can change a file. A chat without one goes on:
+            // Git may be missing, or the project too large.
+            if let Some(points) = points {
+                let take = move || points.take(&chat, Some(&typed));
+                let _ = tokio::task::spawn_blocking(take).await;
+            }
             let reply = agent
                 .continue_chat_stream(&provider, &model, &history, &message, &limits, on_delta);
             tokio::pin!(reply);
@@ -475,6 +483,27 @@ impl Chat {
             TurnOutcome::Reply(result.map(Box::new).map_err(|error| error.to_string()))
         });
         Ok(())
+    }
+
+    /// The states of the project's files before each message.
+    pub fn checkpoints(&self) -> Option<Checkpoints> {
+        Checkpoints::open(&compose::default_config_dir(), self.project()?)
+    }
+
+    /// Put back the files the latest message changed. Says what happened.
+    #[allow(dead_code)] // Editors choose the message.
+    pub fn rewind(&self) -> String {
+        if self.busy() {
+            return "Wait for the reply to finish, or stop it first.".into();
+        }
+        let Some(points) = self.checkpoints() else {
+            return "There is no project to put back.".into();
+        };
+        match points.restore_latest(&self.id) {
+            Ok(Some(files)) => format!("Put back {}.", files.join(", ")),
+            Ok(None) => "No earlier state of the files to go back to.".into(),
+            Err(error) => format!("Could not put the files back: {error}"),
+        }
     }
 
     /// Replace the conversation with a summary written by the model.

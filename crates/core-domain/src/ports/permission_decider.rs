@@ -3,12 +3,30 @@
 //! may proceed. The CLI wires this to an interactive allow/deny prompt.
 
 /// Returns whether an operation should be allowed.
+/// The user's word on a proposed change to a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    Refused,
+    Accepted,
+    /// Accepted with this as the file's new contents.
+    Revised(String),
+}
+
 pub trait PermissionDecider: Send + Sync {
     /// Called when a file mutation requires approval.
     fn decide_write(&self, path: &str) -> bool;
     /// Called before a proposed edit; implementations can show the preview.
     fn decide_write_with_preview(&self, path: &str, _preview: &str) -> bool {
         self.decide_write(path)
+    }
+    /// Like [`Self::decide_write_with_preview`], for `operation` "edit" or
+    /// "write", where the user may also change what is written.
+    fn decide_change(&self, _operation: &str, path: &str, preview: &str) -> Verdict {
+        if self.decide_write_with_preview(path, preview) {
+            Verdict::Accepted
+        } else {
+            Verdict::Refused
+        }
     }
     /// Called before running a command flagged as potentially dangerous.
     fn decide_bash(&self, command: &str) -> bool;

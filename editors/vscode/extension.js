@@ -25,20 +25,122 @@ class Chat {
   }
 }
 
+/** Files that exist only here: the two sides of a proposed change. */
+class Documents {
+  constructor() {
+    this.files = new Map();
+    this.changed = new vscode.EventEmitter();
+    this.onDidChangeFile = this.changed.event;
+  }
+
+  /** The path at the end picks the language and the name shown. */
+  add(name, key, text, editable = false) {
+    const uri = vscode.Uri.from({ scheme: DIFF, path: name, query: key });
+    const bytes = Buffer.from(text);
+    this.files.set(uri.toString(), { bytes, editable, time: Date.now(), start: undefined });
+    return uri;
+  }
+
+  file(uri) {
+    const file = this.files.get(uri.toString());
+    if (!file) throw vscode.FileSystemError.FileNotFound(uri);
+    return file;
+  }
+
+  /** What the user made of a proposal. Undefined when it is unchanged. */
+  async edited(uri) {
+    const file = uri && this.files.get(uri.toString());
+    const document = uri && vscode.workspace.textDocuments.find((one) => one.uri.toString() === uri.toString());
+    if (!file?.editable || !document) return undefined;
+    const text = document.getText();
+    // Saved, or closing it would ask what to do with it.
+    if (document.isDirty) await document.save();
+    return file.start === undefined || text === file.start ? undefined : text;
+  }
+
+  opened(document) {
+    const file = this.files.get(document.uri.toString());
+    if (file) file.start ??= document.getText();
+  }
+
+  watch() {
+    return { dispose() {} };
+  }
+
+  stat(uri) {
+    const { bytes, editable, time } = this.file(uri);
+    const permissions = editable ? undefined : vscode.FilePermission.Readonly;
+    return { type: vscode.FileType.File, ctime: time, mtime: time, size: bytes.length, permissions };
+  }
+
+  readFile(uri) {
+    return this.file(uri).bytes;
+  }
+
+  writeFile(uri, bytes) {
+    const file = this.file(uri);
+    if (!file.editable) throw vscode.FileSystemError.NoPermissions(uri);
+    Object.assign(file, { bytes, time: Date.now() });
+    this.changed.fire([{ type: vscode.FileChangeType.Changed, uri }]);
+  }
+
+  readDirectory() {
+    return [];
+  }
+
+  createDirectory() {}
+
+  delete(uri) {
+    this.files.delete(uri.toString());
+  }
+
+  rename(uri) {
+    throw vscode.FileSystemError.NoPermissions(uri);
+  }
+}
+
+/** A place that shows a chat: the side bar, or an editor tab. */
+class Pane {
+  constructor(chat) {
+    this.chat = chat;
+    /** The view or panel, once it is on screen. */
+    this.view = undefined;
+  }
+
+  tell(message) {
+    this.view?.webview.postMessage(message);
+  }
+}
+
 class Harxes {
   constructor(context) {
     this.context = context;
-    this.chat = new Chat();
+    this.side = new Pane(new Chat());
+    this.panes = new Set([this.side]);
+    /** The one used last; commands act on it. */
+    this.pane = this.side;
     /** Chats that are open, by id: they go on working when another is shown. */
     this.chats = new Map();
     /** Questions waiting for an answer, by their id. */
     this.questions = new Map();
-    this.documents = new Map();
-    this.documentsChanged = new vscode.EventEmitter();
+    this.documents = new Documents();
     this.status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 90);
     this.status.command = 'harxes.focus';
     this.showStatus();
     this.status.show();
+  }
+
+  get chat() {
+    return this.pane.chat;
+  }
+
+  get view() {
+    return this.pane.view;
+  }
+
+  /** The place that shows this chat, if any. */
+  paneOf(chat) {
+    return [...this.panes].find((pane) => pane.chat === chat);
   }
 
   get folder() {
@@ -88,14 +190,17 @@ class Harxes {
     this.starting = undefined;
     this.agent = undefined;
     for (const question of [...this.questions.values()]) this.forget(question);
-    for (const chat of new Set([...this.chats.values(), this.chat])) {
+    const shown = [...this.panes].map((pane) => pane.chat);
+    for (const chat of new Set([...this.chats.values(), ...shown])) {
       chat.open = false;
       chat.busy = false;
     }
-    this.record(this.chat, {
-      type: 'error',
-      text: `Harxes stopped: ${reason}. Your next message starts it again.`,
-    });
+    for (const chat of shown) {
+      this.record(chat, {
+        type: 'error',
+        text: `Harxes stopped: ${reason}. Your next message starts it again.`,
+      });
+    }
     this.showState();
   }
 
@@ -168,20 +273,50 @@ class Harxes {
   // ---- The panel ----
 
   resolveWebviewView(view) {
-    this.view = view;
+    this.fill(this.side, view);
+    view.onDidDispose(() => {
+      this.side.view = undefined;
+    });
+  }
+
+  fill(pane, view) {
+    pane.view = view;
     const media = vscode.Uri.joinPath(this.context.extensionUri, 'media');
     view.webview.options = { enableScripts: true, localResourceRoots: [media] };
     view.webview.html = page(view.webview, media);
     view.webview.onDidReceiveMessage((message) => {
-      Promise.resolve(this.fromPanel(message)).catch((error) => this.failed(error));
-    });
-    view.onDidDispose(() => {
-      this.view = undefined;
+      // Only the user's own doing makes a pane the current one.
+      if (!['ready', 'files'].includes(message.type)) this.pane = pane;
+      Promise.resolve(this.fromPanel(message, pane)).catch((error) => this.failed(error, pane.chat));
     });
   }
 
-  tell(message) {
-    this.view?.webview.postMessage(message);
+  /** Show a chat in an editor tab, next to the code. */
+  openTab(chat) {
+    const known = this.paneOf(chat);
+    if (known && known !== this.side) {
+      this.pane = known;
+      return known.view.reveal();
+    }
+    const pane = new Pane(chat);
+    const panel = vscode.window.createWebviewPanel('harxes.tab', chat.title, vscode.ViewColumn.Beside, {
+      enableFindWidget: true,
+      retainContextWhenHidden: true,
+    });
+    panel.iconPath = vscode.Uri.joinPath(this.context.extensionUri, 'media', 'tab.svg');
+    this.panes.add(pane);
+    this.pane = pane;
+    // One chat is shown in one place.
+    if (known) this.show(new Chat(), known);
+    this.fill(pane, panel);
+    panel.onDidChangeViewState(() => {
+      if (panel.active) this.pane = pane;
+    });
+    panel.onDidDispose(() => {
+      this.panes.delete(pane);
+      if (this.pane === pane) this.pane = this.side;
+      this.showStatus();
+    });
   }
 
   /** Add to a chat, and to the panel when it shows that chat. */
@@ -199,32 +334,41 @@ class Harxes {
     } else {
       chat.log.push(entry);
     }
-    if (chat === this.chat) this.tell(entry);
+    this.paneOf(chat)?.tell(entry);
   }
 
-  show(chat) {
-    this.chat = chat;
-    this.tell({ type: 'reset', entries: chat.log });
+  show(chat, pane = this.pane) {
+    pane.chat = chat;
+    pane.tell({ type: 'reset', entries: chat.log });
     for (const question of this.questions.values()) {
-      if (question.chat === chat) this.tell(question.shown);
+      if (question.chat === chat) pane.tell(question.shown);
     }
     this.showState();
   }
 
   showState() {
-    const { options, commands, busy, queue, usage, title } = this.chat;
-    this.tell({
-      type: 'state',
-      options,
-      commands,
-      busy,
-      queue: queue.map((message) => message.text),
-      usage,
-      folder: Boolean(this.folder),
-      selection: this.selection(),
-    });
-    if (this.view) this.view.description = title === 'New chat' ? undefined : title;
+    const selection = this.selection();
+    for (const pane of this.panes) {
+      const { options, commands, busy, queue, usage, title } = pane.chat;
+      pane.tell({
+        type: 'state',
+        options,
+        commands,
+        busy,
+        queue: queue.map((message) => message.text),
+        usage,
+        folder: Boolean(this.folder),
+        selection,
+      });
+      if (!pane.view) continue;
+      if (pane === this.side) pane.view.description = title === 'New chat' ? undefined : title;
+      else pane.view.title = `${this.asks(pane.chat) ? '● ' : ''}${title}`;
+    }
     this.showStatus();
+  }
+
+  asks(chat) {
+    return [...this.questions.values()].some((question) => question.chat === chat);
   }
 
   showStatus() {
@@ -239,36 +383,39 @@ class Harxes {
       this.status.text = '$(sparkle) Harxes';
       this.status.tooltip = 'Open the Harxes chat';
     }
-    if (this.view) {
+    if (this.side.view) {
       const count = this.questions.size;
-      this.view.badge = count ? { value: count, tooltip: 'Waiting for your answer' } : undefined;
+      this.side.view.badge = count ? { value: count, tooltip: 'Waiting for your answer' } : undefined;
     }
   }
 
-  async fromPanel(message) {
+  async fromPanel(message, pane) {
+    const { chat } = pane;
     switch (message.type) {
       case 'ready':
-        this.show(this.chat);
+        this.show(chat, pane);
         // Models and the like, without waiting for the first message.
-        if (this.folder) await this.open(this.chat);
+        if (this.folder) await this.open(chat);
         break;
       case 'send':
-        return this.send(message);
+        return this.send(message, chat);
       case 'stop':
         return this.stop();
       case 'unqueue':
-        this.chat.queue.splice(message.index, 1);
+        chat.queue.splice(message.index, 1);
         return this.showState();
       case 'answer':
         return this.answer(message.id, message.option);
       case 'diff':
         return this.showDiff(message.change);
+      case 'rewind':
+        return this.rewind(chat, message.checkpoint, message.undo);
       case 'choose':
         return this.choose(message.option);
       case 'connect':
         return this.connect();
       case 'files':
-        return this.tell({ type: 'files', needle: message.needle, files: await this.files(message.needle) });
+        return pane.tell({ type: 'files', needle: message.needle, files: await this.files(message.needle) });
       case 'open':
         return this.openFile(message.path, message.line);
       case 'link':
@@ -306,12 +453,14 @@ class Harxes {
       return this.showState();
     }
     chat.busy = true;
-    this.record(chat, {
+    const sent = {
       type: 'user',
+      key: crypto.randomUUID(),
       text: message.text,
       images: message.images,
       context: message.context && label(message.context),
-    });
+    };
+    this.record(chat, sent);
     this.showState();
     try {
       await this.saveFiles();
@@ -321,8 +470,12 @@ class Harxes {
         prompt.push({ type: 'image', mimeType: image.type, data: image.data });
       }
       if (message.context) prompt.push(resource(message.context));
+      const before = this.errors();
+      const start = chat.log.length;
       const result = await agent.request('session/prompt', { sessionId: chat.id, prompt });
       this.record(chat, { type: 'end', reason: result.stopReason });
+      await this.markCheckpoint(chat, sent);
+      this.reportProblems(chat, before, chat.log.slice(start));
     } catch (error) {
       this.failed(error, chat);
       // Sending more would only fail the same way.
@@ -332,6 +485,98 @@ class Harxes {
     this.showState();
     const next = chat.queue.shift();
     if (next) this.send(next, chat);
+  }
+
+  // ---- Going back, and what a reply did ----
+
+  async checkpoints(chat) {
+    const agent = await this.open(chat);
+    const { checkpoints } = await agent.request('_harxes/checkpoints', { sessionId: chat.id });
+    return checkpoints.filter((one) => one.message);
+  }
+
+  /** Give the message just sent the state of the files before it. */
+  async markCheckpoint(chat, sent) {
+    try {
+      const last = (await this.checkpoints(chat)).at(-1);
+      // None was made for this message: do not offer an older one.
+      if (!last || chat.log.some((entry) => entry.checkpoint === last.id && entry.time === last.time)) return;
+      Object.assign(sent, { checkpoint: last.id, time: last.time });
+      this.paneOf(chat)?.tell({ type: 'checkpoint', key: sent.key, id: last.id });
+    } catch {
+      // An older harxes-cli has none.
+    }
+  }
+
+  /** The same for a chat that is opened again. */
+  async findCheckpoints(chat) {
+    try {
+      const points = await this.checkpoints(chat);
+      let next = 0;
+      for (const entry of chat.log.filter((one) => one.type === 'user')) {
+        const found = points.findIndex((one, index) => index >= next && one.message === fingerprint(entry.text));
+        if (found < 0) continue;
+        Object.assign(entry, { checkpoint: points[found].id, time: points[found].time });
+        next = found + 1;
+      }
+    } catch {
+      // As above.
+    }
+  }
+
+  async rewind(chat, checkpoint, undo) {
+    const button = undo ? 'Undo' : 'Restore Files';
+    if (!undo) {
+      const detail = 'Every change to this project since then goes away, also your own. You can undo this. Ignored files stay as they are.';
+      const how = { modal: true, detail };
+      const choice = await vscode.window.showWarningMessage('Put the files back to before this message?', how, button);
+      if (choice !== button) return;
+    }
+    await this.saveFiles();
+    const agent = await this.open(chat);
+    const done = await agent.request('_harxes/restore', { sessionId: chat.id, checkpoint });
+    const text = done.files.length ? `Put back ${done.files.join(', ')}` : 'The files are already as they were';
+    this.record(chat, { type: 'note', text, undo: done.files.length ? done.before : undefined });
+  }
+
+  /** Everything this chat changed, as one review. */
+  async showChanges() {
+    const { chat } = this;
+    if (!chat.id) throw new Error('This chat has not changed anything yet.');
+    await this.saveFiles();
+    const agent = await this.open(chat);
+    const { changes } = await agent.request('_harxes/changes', { sessionId: chat.id });
+    if (!changes.length) return vscode.window.showInformationMessage('No files have changed since this chat began.');
+    const files = changes.map(({ path: name, oldText, newText }) => {
+      const uri = vscode.Uri.file(path.join(this.folder, name));
+      const before = oldText === null ? undefined : this.documents.add(uri.path, `since-${chat.id}`, oldText);
+      return [uri, before, newText === null ? undefined : uri];
+    });
+    await vscode.commands.executeCommand('vscode.changes', 'Changed since this chat began', files);
+  }
+
+  /** Errors the editor knows of, by file. */
+  errors() {
+    return new Map(vscode.languages.getDiagnostics().map(([uri, found]) => [
+      uri.toString(),
+      found.filter((one) => one.severity === vscode.DiagnosticSeverity.Error),
+    ]));
+  }
+
+  /** Point out errors that appeared in files this reply changed. */
+  async reportProblems(chat, before, log) {
+    const places = log.filter((entry) => entry.update?.kind === 'edit').flatMap((entry) => entry.update.locations ?? []);
+    const files = new Set(places.map((place) => vscode.Uri.file(place.path).toString()));
+    if (!files.size) return;
+    // Language servers take a moment to look again.
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    const problems = [...this.errors()].filter(([uri]) => files.has(uri)).flatMap(([uri, found]) => {
+      const old = new Set((before.get(uri) ?? []).map((one) => one.message));
+      const name = vscode.workspace.asRelativePath(vscode.Uri.parse(uri), false);
+      return found.filter((one) => !old.has(one.message))
+        .map((one) => `${name}:${one.range.start.line + 1}: ${one.message}`);
+    });
+    if (problems.length && !chat.busy) this.record(chat, { type: 'problems', problems });
   }
 
   stop() {
@@ -415,18 +660,18 @@ class Harxes {
   asked(id, { sessionId, toolCall, options }) {
     const chat = this.chats.get(sessionId) ?? this.chat;
     const change = toolCall.content?.find((part) => part.type === 'diff');
-    const question = { id, chat, options, change };
+    const whole = toolCall._meta?.harxes?.whole === true;
+    const question = { id, chat, options, change, whole };
     question.shown = { type: 'ask', id, call: toolCall, options };
     this.questions.set(id, question);
-    if (chat === this.chat) this.tell(question.shown);
+    this.paneOf(chat)?.tell(question.shown);
     this.mark();
     if (change && this.setting('reviewInEditor')) this.showDiff(change, question);
-    if (!this.view?.visible || chat !== this.chat) {
+    if (!this.paneOf(chat)?.view?.visible) {
       const answer = vscode.window.showInformationMessage(`Harxes asks: ${toolCall.title}`, 'Show');
       answer.then((choice) => {
         if (!choice || !this.questions.has(id)) return;
-        if (chat !== this.chat) this.show(chat);
-        vscode.commands.executeCommand('harxes.focus');
+        this.reveal(chat);
       });
     }
   }
@@ -434,7 +679,7 @@ class Harxes {
   mark() {
     const open = [...this.questions.values()].some((question) => question.diff);
     vscode.commands.executeCommand('setContext', 'harxes.asking', open);
-    this.showStatus();
+    this.showState();
   }
 
   async answer(id, option) {
@@ -443,15 +688,20 @@ class Harxes {
     const allowed = question.options.find((one) => one.optionId === option);
     if (!allowed) return;
     this.questions.delete(id);
-    // Unsaved typing in that file would be lost, or stop the change.
-    if (question.change && option !== 'no') await this.saveFiles();
-    this.agent?.respond(id, { outcome: { outcome: 'selected', optionId: option } });
+    const result = { outcome: { outcome: 'selected', optionId: option } };
+    if (question.change && option !== 'no') {
+      const text = await this.documents.edited(question.diff);
+      if (text !== undefined) result._meta = { harxes: { newText: text } };
+      // Unsaved typing in that file would be lost, or stop the change.
+      await this.saveFiles();
+    }
+    this.agent?.respond(id, result);
     this.forget(question);
   }
 
   forget(question) {
     this.questions.delete(question.id);
-    if (question.chat === this.chat) this.tell({ type: 'answered', id: question.id });
+    this.paneOf(question.chat)?.tell({ type: 'answered', id: question.id });
     if (question.diff) this.closeDiff(question.diff);
     this.mark();
   }
@@ -468,19 +718,14 @@ class Harxes {
       (one) => one.change?.path === change.path && one.change?.newText === change.newText,
     );
     const key = question ? `ask-${question.id}` : crypto.randomUUID();
-    const side = (which, text) => {
-      // The path at the end picks the language and the name shown.
-      const uri = vscode.Uri.from({ scheme: DIFF, path: change.path, query: `${key}-${which}` });
-      this.documents.set(uri.toString(), text ?? '');
-      return uri;
-    };
-    const [before, after] = [side('before', change.oldText), side('after', change.newText)];
+    const before = this.documents.add(change.path, `${key}-before`, change.oldText ?? '');
+    const after = this.documents.add(change.path, `${key}-after`, change.newText, question?.whole);
     if (question) {
       question.diff = after;
       this.mark();
     }
     const name = path.basename(change.path);
-    const title = `${name} (${question ? 'proposed by Harxes' : 'changed by Harxes'})`;
+    const title = `${name} (${question?.whole ? 'proposed, you can edit it' : question ? 'proposed' : 'changed by Harxes'})`;
     // As a preview it would take the place of the file being read.
     const how = { preview: false, preserveFocus: true };
     await vscode.commands.executeCommand('vscode.diff', before, after, title, how);
@@ -615,7 +860,9 @@ class Harxes {
       await agent.request('session/delete', { sessionId: item.session.sessionId });
       list.items = list.items.filter((one) => one !== item);
       this.chats.delete(item.session.sessionId);
-      if (this.chat.id === item.session.sessionId) this.show(new Chat());
+      for (const pane of this.panes) {
+        if (pane.chat.id === item.session.sessionId) this.show(new Chat(), pane);
+      }
     });
     list.onDidAccept(() => {
       const [item] = list.selectedItems;
@@ -629,7 +876,7 @@ class Harxes {
   async reopen({ sessionId, title }) {
     const known = this.chats.get(sessionId);
     if (known?.open) {
-      this.show(known);
+      return this.reveal(known);
     } else {
       const chat = new Chat();
       chat.id = sessionId;
@@ -644,22 +891,32 @@ class Harxes {
         : entry);
       chat.options = opened.configOptions;
       chat.open = true;
+      await this.findCheckpoints(chat);
       this.show(chat);
     }
-    await vscode.commands.executeCommand('harxes.focus');
+    await this.reveal(this.chat);
+  }
+
+  /** Bring the place that shows this chat to the front. */
+  async reveal(chat) {
+    const pane = this.paneOf(chat);
+    if (pane && pane !== this.side) return pane.view.reveal();
+    this.pane = this.side;
+    if (!pane) this.show(chat);
+    await vscode.commands.executeCommand('harxes.chat.focus');
   }
 
   async newChat() {
     this.show(new Chat());
-    await vscode.commands.executeCommand('harxes.focus');
-    this.tell({ type: 'focus' });
+    await this.reveal(this.chat);
+    this.pane.tell({ type: 'focus' });
     if (this.folder) await this.open(this.chat);
   }
 
   async ask() {
-    await vscode.commands.executeCommand('harxes.focus');
+    await this.reveal(this.chat);
     this.showState();
-    this.tell({ type: 'focus', attach: true });
+    this.pane.tell({ type: 'focus', attach: true });
   }
 
   async fix(uri, problems) {
@@ -669,7 +926,7 @@ class Harxes {
     const start = Math.max(0, Math.min(...problems.map((one) => one.range.start.line)) - 10);
     const end = Math.min(document.lineCount, Math.max(...problems.map((one) => one.range.end.line)) + 11);
     const range = new vscode.Range(start, 0, end, 0);
-    await vscode.commands.executeCommand('harxes.focus');
+    await this.reveal(this.chat);
     await this.send({
       text: `Fix ${problems.length === 1 ? 'this problem' : 'these problems'}:\n${lines.join('\n')}`,
       context: { name, uri: uri.toString(), start: start + 1, end, text: document.getText(range) },
@@ -683,6 +940,13 @@ const resource = ({ uri, start, end, text }) => ({
   type: 'resource',
   resource: { uri: `${uri}#L${start}-${end}`, text },
 });
+
+/** As harxes-cli makes it: 64-bit FNV-1a. */
+function fingerprint(text) {
+  let hash = 0xcbf29ce484222325n;
+  for (const byte of Buffer.from(text)) hash = ((hash ^ BigInt(byte)) * 0x100000001b3n) & 0xffffffffffffffffn;
+  return hash.toString(16).padStart(16, '0');
+}
 
 async function pick(title, option) {
   const items = option.options.map((one) => ({
@@ -746,18 +1010,20 @@ function activate(context) {
     vscode.window.registerWebviewViewProvider('harxes.chat', harxes, {
       webviewOptions: { retainContextWhenHidden: true },
     }),
-    vscode.workspace.registerTextDocumentContentProvider(DIFF, {
-      provideTextDocumentContent: (uri) => harxes.documents.get(uri.toString()) ?? '',
-    }),
+    vscode.workspace.registerFileSystemProvider(DIFF, harxes.documents, { isCaseSensitive: true }),
+    vscode.workspace.onDidOpenTextDocument((document) => harxes.documents.opened(document)),
     vscode.workspace.onDidCloseTextDocument((document) => {
-      if (document.uri.scheme === DIFF) harxes.documents.delete(document.uri.toString());
+      if (document.uri.scheme === DIFF) harxes.documents.delete(document.uri);
     }),
     vscode.languages.registerCodeActionsProvider({ scheme: 'file' }, fixes, {
       providedCodeActionKinds: [vscode.CodeActionKind.QuickFix],
     }),
     vscode.window.onDidChangeTextEditorSelection(looked),
     vscode.window.onDidChangeActiveTextEditor(looked),
-    command('harxes.focus', () => vscode.commands.executeCommand('harxes.chat.focus')),
+    command('harxes.focus', () => harxes.reveal(harxes.chat)),
+    command('harxes.tab', () => harxes.openTab(harxes.chat)),
+    command('harxes.newTab', () => harxes.openTab(new Chat())),
+    command('harxes.changes', () => harxes.showChanges()),
     command('harxes.new', () => harxes.newChat()),
     command('harxes.history', () => harxes.history()),
     command('harxes.connect', () => harxes.connect()),

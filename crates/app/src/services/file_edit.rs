@@ -75,6 +75,12 @@ fn closest_lines(content: &str, wanted: &str) -> Option<String> {
     Some(numbered.collect::<Vec<_>>().join("\n"))
 }
 
+/// What to tell the model when the user changed its proposal.
+pub fn revision_note(path: &str, proposed: &str, written: &str) -> String {
+    let changes = unified_preview(path, Some(proposed), written);
+    format!("\nThe user changed your proposal before accepting it. Keep their version. From yours to theirs:\n{changes}")
+}
+
 pub fn unified_preview(path: &str, original: Option<&str>, updated: &str) -> String {
     let old_text = original.unwrap_or_default();
     if original.is_some() && old_text == updated {

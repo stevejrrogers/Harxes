@@ -20,6 +20,7 @@ use harxes_core_domain::domain::services::tool_protocol::{
 use harxes_core_domain::domain::value_objects::{ImageRef, Message, ProviderId, Role, ToolCall};
 use harxes_core_domain::ports::{
     ConfigStorePort, FileSystemPort, ImageStorePort, TextDeltaSink, ToolBackendPort, ToolObserver,
+    Verdict,
 };
 use harxes_infra_auth::EnvSecretsVault;
 use harxes_infra_fs::images::ImageStore;
@@ -599,13 +600,23 @@ impl WorkspaceTools {
         }
         let preview =
             harxes_app::services::file_edit::unified_preview(path, original.as_deref(), updated);
-        let description = format!("Review proposed {operation} of {path}:\n{preview}");
-        match self.request_approval(description).await {
-            Ok(true) => {}
-            Ok(false) => {
+        let decider = self.decider.clone();
+        let (what, file) = (operation.to_string(), path.to_string());
+        let verdict = tokio::task::spawn_blocking(move || {
+            use harxes_core_domain::ports::PermissionDecider;
+            decider.decide_change(&what, &file, &preview)
+        });
+        let (mut updated, mut note) = (updated.to_string(), String::new());
+        match verdict.await {
+            Ok(Verdict::Accepted) => {}
+            Ok(Verdict::Revised(text)) => {
+                note = harxes_app::services::file_edit::revision_note(path, &updated, &text);
+                updated = text;
+            }
+            Ok(Verdict::Refused) => {
                 return format!("permission denied: {operation} of {path} was not approved")
             }
-            Err(error) => return format!("permission error: {error}"),
+            Err(error) => return format!("permission error: could not complete approval: {error}"),
         }
         let current = match self.read_optional_file(path).await {
             Ok(current) => current,
@@ -616,17 +627,13 @@ impl WorkspaceTools {
                 "{operation} cancelled: {path} changed after the preview; review the new contents and try again"
             );
         }
-        match self.fs.write(path, updated).await {
-            Ok(()) => format!("{operation} applied to {path} ({} bytes)", updated.len()),
+        match self.fs.write(path, &updated).await {
+            Ok(()) => format!(
+                "{operation} applied to {path} ({} bytes){note}",
+                updated.len()
+            ),
             Err(error) => format!("{operation} error: {error}"),
         }
-    }
-
-    async fn request_approval(&self, description: String) -> Result<bool, String> {
-        let gate = self.approval_gate.clone();
-        tokio::task::spawn_blocking(move || gate.request_edit(&description))
-            .await
-            .map_err(|error| format!("could not complete approval: {error}"))
     }
 }
 

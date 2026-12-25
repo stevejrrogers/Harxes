@@ -1,5 +1,33 @@
 # Versus: Harxes vs Claude Code
 
+## 2026-12-25 — extension VS Code và sandbox, so theo tài liệu
+
+Phía Claude Code lấy từ tài liệu chính thức (`code.claude.com/docs/en/vs-code`, `vs-code-guide`,
+`vs-code-settings`, `sandboxing`, `sandbox-reference`), chưa đặt hai bản cạnh nhau để dùng thử.
+Phía Harxes là những gì có test.
+
+| | Harxes | Claude Code |
+|---|---|---|
+| Duyệt sửa file bằng diff, sửa ngay trong diff | có | có |
+| Nhận hoặc bỏ từng đoạn trong một file | **chưa** | có |
+| Xem mọi thay đổi của chat | có, gồm cả do lệnh | có, không gồm file chỉ do lệnh đổi |
+| Quay lại code trước một tin nhắn | có, gồm cả do lệnh | có |
+| Tự báo lỗi mới sau khi sửa | có | không thấy nêu; agent tự đọc được bảng lỗi |
+| Agent tự đọc bảng lỗi, terminal | **chưa** | có |
+| Nhiều chat bằng tab | có | có |
+| Mở plan thành tài liệu, ghi chú lên plan | **chưa** | có |
+| Quản lý MCP, plugin bằng giao diện | **chưa** | có |
+| Notebook, đọc chính tả, phiên trên cloud | **chưa** | có |
+| Provider | Copilot, ChatGPT, Claude, Gemini, OpenRouter, LiteLLM, tự khai báo | Claude, qua Anthropic hoặc cloud khác |
+| Chuẩn mở để editor khác dùng chung | có (ACP) | không thấy nêu |
+| Sandbox lệnh | bật sẵn | tắt cho tới khi bật |
+| Sandbox: thư mục cá nhân | ẩn hết, trừ công cụ build | đọc được phần lớn, trừ một số nơi chứa khoá |
+| Sandbox: biến môi trường chứa token | bỏ ra | giữ nguyên trừ khi cấu hình |
+| Sandbox: cho phép từng tên miền | **chưa** | có |
+| Sandbox trên Linux | đã viết, **chưa chạy thử** | có |
+
+---
+
 ## 2026-12-25 — 20 việc, cùng model Haiku 4.5, mỗi việc 1 lần
 
 **Kết quả: hoà 17/20. Claude Code nhanh hơn: trung bình 16,9 giây so với 22,3.**

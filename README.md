@@ -66,6 +66,14 @@ So do hooks and MCP servers. Turn it off with `"sandbox": false` in
 `~/.harxes/config.json`. It limits accidents and unseen changes; for code you
 do not trust at all, use a virtual machine.
 
+### Going back
+
+Before each message the project's files are remembered, so `/rewind` puts back
+everything the last message changed, also by commands; again, and it goes back
+one more. This needs Git installed, but not a Git project, and never touches
+your own history. Ignored files are left out. The copies stay on this computer,
+in `~/.harxes/checkpoints`, for about a month.
+
 ### In your editor
 
 VS Code has its own extension: see [editors/vscode](editors/vscode/README.md).

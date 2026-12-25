@@ -240,13 +240,35 @@ fn edits_wait_for_the_user_and_chats_can_be_reopened() {
     editor.reply(turn);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n");
 
+    // Accepted with a change of the user's own, which the model hears about.
+    let turn = editor.prompt(&session, "edit it");
+    let asked = editor.permission();
+    editor.write(&json!({ "jsonrpc": "2.0", "id": asked["id"], "result": {
+        "outcome": { "outcome": "selected", "optionId": "yes" },
+        "_meta": { "harxes": { "newText": "mine\n" } }
+    }}));
+    editor.reply(turn);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine\n");
+    assert!(editor.said().contains("The user changed your proposal"));
+    std::fs::write(&file, "one\n").unwrap();
+
     // Accepted for the whole chat: the next edit does not ask.
     let turn = editor.prompt(&session, "edit it");
     let asked = editor.permission();
     editor.answer(&asked, "always");
     editor.reply(turn);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "two\n");
-    std::fs::write(&file, "one\n").unwrap();
+    // Every file change of the chat can be seen and put back.
+    let params = json!({ "sessionId": session });
+    let points = editor.call("_harxes/checkpoints", params.clone());
+    let points = points["result"]["checkpoints"].as_array().unwrap().clone();
+    assert_eq!(points.len(), 4);
+    let changes = editor.call("_harxes/changes", params);
+    assert_eq!(changes["result"]["changes"][0]["oldText"], "one\n");
+    let params = json!({ "sessionId": session, "checkpoint": points[0]["id"] });
+    let restored = editor.call("_harxes/restore", params);
+    assert_eq!(restored["result"]["files"], json!(["a.txt"]));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n");
     editor.seen.clear();
     let turn = editor.prompt(&session, "edit it");
     editor.reply(turn);
@@ -266,7 +288,7 @@ fn edits_wait_for_the_user_and_chats_can_be_reopened() {
     assert_eq!(found["title"], "Edit it");
     let params = json!({ "sessionId": session, "cwd": project, "mcpServers": [] });
     editor.call("session/load", params);
-    assert_eq!(editor.said().matches("Result:").count(), 4);
+    assert_eq!(editor.said().matches("Result:").count(), 5);
     std::fs::remove_dir_all(home.parent().unwrap()).unwrap();
 }
 

@@ -18,6 +18,7 @@ function el(name, props = {}, ...children) {
 }
 
 const SHAPES = {
+  back: 'M6 3 3 6l3 3M3 6h6.500a3.500 3.500 0 0 1 0 7H6',
   send: 'M8 13V3M3.5 7.5 8 3l4.5 4.5',
   stop: 'M4.5 4.5h7v7h-7z',
   chevron: 'M6 4l4 4-4 4',
@@ -172,7 +173,7 @@ function add(node) {
   return node;
 }
 
-function user({ text, images = [], context }) {
+function user({ text, images = [], context, key, checkpoint }) {
   speaking = undefined;
   steps = new Map();
   plan.hidden = true;
@@ -181,6 +182,8 @@ function user({ text, images = [], context }) {
     context && el('div', { class: 'chips' }, el('span', { class: 'chip' }, context)),
     images.length > 0 && el('div', { class: 'thumbs' }, images.map(({ type, data }) =>
       el('img', { src: `data:${type};base64,${data}`, alt: 'Attached image' }))));
+  if (key) box.dataset.key = key;
+  if (checkpoint) offerRewind(box, checkpoint);
   add(box);
   // A long message is folded, so that the answer stays in reach.
   if (shown.scrollHeight > 220) {
@@ -191,6 +194,14 @@ function user({ text, images = [], context }) {
     shown.after(more);
   }
   follow(true);
+}
+
+function offerRewind(box, checkpoint) {
+  box.querySelector('.rewind')?.remove();
+  box.append(el('button', {
+    class: 'quiet rewind', title: 'Put the files back to before this message',
+    onclick: () => post('rewind', { checkpoint }),
+  }, icon('back'), 'Restore files'));
 }
 
 function speak(id, text) {
@@ -323,6 +334,22 @@ function show(entry) {
     case 'end':
       if (REASONS[entry.reason]) note('info', REASONS[entry.reason]);
       break;
+    case 'note':
+      return note('info', entry.text, entry.undo && el('button', {
+        class: 'secondary', onclick: (event) => {
+          event.target.remove();
+          post('rewind', { checkpoint: entry.undo, undo: true });
+        },
+      }, 'Undo'));
+    case 'problems': {
+      const count = entry.problems.length;
+      const list = entry.problems.slice(0, 20).join('\n');
+      return note('warning', `${count} new ${count === 1 ? 'error' : 'errors'} in the changed files`,
+        el('button', { class: 'secondary', onclick: (event) => {
+          event.target.remove();
+          post('send', { text: `Fix the errors that appeared after your change:\n${list}`, images: [] });
+        } }, 'Fix'), el('pre', { class: 'problems' }, list));
+    }
     case 'error':
       return note('error', entry.text, entry.connect && el('button', { class: 'secondary', onclick: () => post('connect') }, 'Connect a provider'));
     case 'update': {
@@ -584,6 +611,11 @@ window.addEventListener('message', ({ data }) => {
     case 'answered':
       questions.querySelector(`[data-id="${data.id}"]`)?.remove();
       break;
+    case 'checkpoint': {
+      const box = log.querySelector(`[data-key="${data.key}"]`);
+      if (box) offerRewind(box, data.id);
+      break;
+    }
     case 'focus':
       if (data.attach) {
         refused = undefined;

@@ -8,7 +8,7 @@ use harxes_app::ports::AgentPort;
 use harxes_app::services::provider_registry::{ProviderDescriptor, ProviderRegistry};
 use harxes_app::usecases::agent_loop::{AgentLoop, LoopLimits};
 use harxes_core_domain::ports::{ApiKeyPort, ConfigStorePort, LlmPort, SecretsVaultPort};
-use harxes_core_domain::ports::{ProviderConfig, SandboxAccess};
+use harxes_core_domain::ports::{ProviderConfig, SandboxAccess, Verdict};
 use harxes_infra_auth::oauth::{LoginKey, Service};
 use harxes_infra_auth::EnvSecretsVault;
 use harxes_infra_fs::{HostFileSystem, WorkspaceFileSystem};
@@ -553,6 +553,8 @@ struct Request {
     /// Lets the UI offer "always allow this command" persistence.
     command_word: Option<String>,
     allowed: Option<bool>,
+    /// What the user made of a proposed change.
+    revised: Option<String>,
 }
 
 /// A request that waits for the user.
@@ -573,7 +575,7 @@ impl ApprovalGate {
 
     /// Request approval for a file edit.
     pub fn request_edit(&self, description: &str) -> bool {
-        self.ask(RequestKind::Edit, description, None)
+        self.ask(RequestKind::Edit, description, None).0
     }
 
     pub fn mode(&self) -> PermissionMode {
@@ -600,17 +602,22 @@ impl ApprovalGate {
     /// Like [`Self::request`], carrying the shell command word so the UI can
     /// offer to allow that command permanently.
     pub fn request_with_command(&self, description: &str, command_word: Option<String>) -> bool {
-        self.ask(RequestKind::Command, description, command_word)
+        self.ask(RequestKind::Command, description, command_word).0
     }
 
-    fn ask(&self, kind: RequestKind, description: &str, command_word: Option<String>) -> bool {
+    fn ask(
+        &self,
+        kind: RequestKind,
+        description: &str,
+        command_word: Option<String>,
+    ) -> (bool, Option<String>) {
         let id = self
             .next_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut q = self.inner.lock().unwrap();
         // Read under the queue lock, so a mode switch cannot slip in between.
         if let Some(answer) = self.mode().answer(kind) {
-            return answer;
+            return (answer, None);
         }
         q.push(Request {
             id,
@@ -618,6 +625,7 @@ impl ApprovalGate {
             description: description.to_string(),
             command_word,
             allowed: None,
+            revised: None,
         });
         loop {
             let index = q
@@ -625,8 +633,7 @@ impl ApprovalGate {
                 .position(|request| request.id == id)
                 .expect("approval request remains queued until its caller consumes it");
             if let Some(allowed) = q[index].allowed {
-                q.remove(index);
-                return allowed;
+                return (allowed, q.remove(index).revised);
             }
             q = self.wake.wait(q).unwrap();
         }
@@ -672,12 +679,19 @@ impl ApprovalGate {
     /// Answer exactly this request. False when it is no longer waiting.
     #[allow(dead_code)] // As above.
     pub fn answer(&self, id: u64, allowed: bool) -> bool {
+        self.answer_with(id, allowed, None)
+    }
+
+    /// Like [`Self::answer`], with the contents the user wants instead.
+    #[allow(dead_code)] // As above.
+    pub fn answer_with(&self, id: u64, allowed: bool, revised: Option<String>) -> bool {
         let mut q = self.inner.lock().unwrap();
         let waiting = |r: &&mut Request| r.id == id && r.allowed.is_none();
         let Some(request) = q.iter_mut().find(waiting) else {
             return false;
         };
         request.allowed = Some(allowed);
+        request.revised = revised;
         self.wake.notify_all();
         true
     }
@@ -796,6 +810,14 @@ impl harxes_core_domain::ports::PermissionDecider for GateDecider {
     fn decide_write_with_preview(&self, path: &str, preview: &str) -> bool {
         self.gate
             .request_edit(&format!("Review proposed change to {path}:\n{preview}"))
+    }
+    fn decide_change(&self, operation: &str, path: &str, preview: &str) -> Verdict {
+        let question = format!("Review proposed {operation} of {path}:\n{preview}");
+        match self.gate.ask(RequestKind::Edit, &question, None) {
+            (false, _) => Verdict::Refused,
+            (true, None) => Verdict::Accepted,
+            (true, Some(text)) => Verdict::Revised(text),
+        }
     }
     fn decide_tool(&self, approval: &harxes_core_domain::ports::ToolApproval) -> bool {
         let key = &approval.allow_key;

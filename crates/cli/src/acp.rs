@@ -13,6 +13,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use harxes_core_domain::ports::{ConfigStorePort, HarxesConfig, SessionStorePort, EFFORT_LEVELS};
 use harxes_infra_auth::{oauth, EnvSecretsVault};
+use harxes_infra_fs::checkpoints::Checkpoints;
 use harxes_infra_session::{JsonConfigStore, JsonSessionStore};
 use serde_json::{json, Value};
 
@@ -257,7 +258,12 @@ impl Server {
             "session/delete" => {
                 let id = text(params, "sessionId")?;
                 self.cancel(id);
+                let folder = self.store.load(id).and_then(|record| record.workspace);
                 self.sessions.remove(id);
+                let home = compose::default_config_dir();
+                if let Some(points) = folder.and_then(|f| Checkpoints::open(&home, Path::new(&f))) {
+                    points.forget(id);
+                }
                 let deleted = self.store.delete(id);
                 deleted.map_err(|error| (NOT_FOUND, format!("Could not delete it: {error}")))?;
                 Ok(json!({}))
@@ -273,6 +279,13 @@ impl Server {
                 Ok(json!({ "configOptions": self.options(id)["configOptions"] }))
             }
             "_harxes/save_key" => self.save_key(params),
+            "_harxes/checkpoints" => {
+                let id = text(params, "sessionId")?;
+                let points = self.session(id)?.chat.checkpoints();
+                Ok(json!({ "checkpoints": points.map_or(Vec::new(), |points| points.list(id)) }))
+            }
+            "_harxes/changes" => self.changes(params),
+            "_harxes/restore" => self.restore(params),
             _ => Err((NO_METHOD, format!("unknown method {method}"))),
         }
     }
@@ -440,6 +453,46 @@ impl Server {
             Some(info)
         });
         json!({ "sessions": found.take(MOST).collect::<Vec<_>>() })
+    }
+
+    /// Files that differ from a checkpoint, by default the chat's first.
+    fn changes(&mut self, params: &Value) -> Result<Value, Refusal> {
+        let id = text(params, "sessionId")?;
+        let nothing = || {
+            (
+                NOT_FOUND,
+                "This chat has no earlier state of the files".into(),
+            )
+        };
+        let points = self.session(id)?.chat.checkpoints().ok_or_else(nothing)?;
+        let first = points.list(id).first().map(|point| point.id.clone());
+        let since = params["checkpoint"].as_str().map(str::to_string).or(first);
+        let changes = points
+            .changes(&since.ok_or_else(nothing)?)
+            .map_err(|error| (INTERNAL, error))?;
+        let changes = changes.into_iter().map(|change| {
+            json!({ "path": change.path, "oldText": change.before, "newText": change.after })
+        });
+        Ok(json!({ "changes": changes.collect::<Vec<_>>() }))
+    }
+
+    /// Put the files back as they were at a checkpoint.
+    fn restore(&mut self, params: &Value) -> Result<Value, Refusal> {
+        let id = text(params, "sessionId")?;
+        let session = self.session(id)?;
+        if session.chat.busy() {
+            return Err((
+                BAD_PARAMS,
+                "Wait for the reply to finish, or stop it first".into(),
+            ));
+        }
+        let points = session.chat.checkpoints();
+        let points = points.ok_or_else(|| (NOT_FOUND, "There is no project".to_string()))?;
+        let files = points
+            .restore(id, text(params, "checkpoint")?)
+            .map_err(|error| (INTERNAL, error))?;
+        let before = points.list(id).last().map(|point| point.id.clone());
+        Ok(json!({ "files": files, "before": before }))
     }
 
     // ---- Settings of a session ----
@@ -826,9 +879,13 @@ impl Server {
         let choice = outcome["optionId"].as_str();
         let choice = choice.filter(|_| outcome["outcome"] == "selected");
         let allowed = matches!(choice, Some("yes" | "always"));
+        // Our extension lets the user change a proposed file before accepting.
+        let revised = message["result"]["_meta"]["harxes"]["newText"].as_str();
+        let revised = revised.filter(|_| allowed && asked.kind == RequestKind::Edit);
+        let revised = revised.map(str::to_string);
         let mut remember = None;
         // The request may be gone, and then nothing must be remembered.
-        if engine.gate.answer(asked.gate, allowed) && choice == Some("always") {
+        if engine.gate.answer_with(asked.gate, allowed, revised) && choice == Some("always") {
             if asked.kind == RequestKind::Edit {
                 session.chat.set_mode(PermissionMode::AcceptEdits);
                 let mode = "accept-edits";

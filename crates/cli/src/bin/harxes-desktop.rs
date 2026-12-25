@@ -79,11 +79,16 @@ struct Notice {
 }
 
 /// Built-in slash commands: name, what it does, whether it takes text.
-const COMMANDS: [(&str, &str, bool); 11] = [
+const COMMANDS: [(&str, &str, bool); 12] = [
     ("new", "Start a new chat", false),
     ("plan", "Plan first: explore without editing", true),
     ("compact", "Summarize this chat to free up context", false),
     ("undo", "Take back your last message", false),
+    (
+        "rewind",
+        "Put back all files the last message changed",
+        false,
+    ),
     ("revert", "Undo the agent's last file change", false),
     ("changes", "Review uncommitted changes", false),
     (
@@ -734,7 +739,7 @@ impl DesktopApp {
         if !COMMANDS.iter().any(|(known, _, _)| *known == name) {
             return false;
         }
-        if self.chat.busy() && matches!(name, "compact" | "undo" | "revert" | "plan") {
+        if self.chat.busy() && matches!(name, "compact" | "undo" | "revert" | "rewind" | "plan") {
             self.say("Stop the running reply first.");
             return true;
         }
@@ -760,6 +765,11 @@ impl DesktopApp {
                 None => self.say("Nothing to undo."),
             },
             "revert" => self.revert_file(),
+            "rewind" => {
+                let result = self.chat.rewind();
+                self.say(&result);
+                self.refresh_project();
+            }
             "changes" => {
                 self.changes_open = self.chat.project().is_some();
                 self.refresh_project();
