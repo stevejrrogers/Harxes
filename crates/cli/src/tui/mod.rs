@@ -30,7 +30,7 @@ use login::{BrowserLogin, Prompt};
 use render::{Palette, View};
 
 /// Slash commands: name, what it does, whether it takes text.
-const COMMANDS: [(&str, &str, bool); 25] = [
+const COMMANDS: [(&str, &str, bool); 26] = [
     ("new", "Start a new chat", false),
     ("resume", "Open an earlier chat", false),
     ("rename", "Name this chat", true),
@@ -43,6 +43,7 @@ const COMMANDS: [(&str, &str, bool); 25] = [
     ("plan", "Plan first: explore without editing", true),
     ("compact", "Summarize this chat to free up context", false),
     ("diff", "Show uncommitted changes", false),
+    ("mcp", "MCP servers; /mcp allow starts the project's", true),
     (
         "rewind",
         "Put back all files the last message changed",
@@ -772,6 +773,7 @@ impl App {
                 | "compact"
                 | "revert"
                 | "rewind"
+                | "mcp"
                 | "undo"
                 | "retry"
         );
@@ -818,6 +820,10 @@ impl App {
                     .and_then(harxes_infra_fs::undo_last)
                     .unwrap_or_else(|| "No agent file change to undo".into());
                 self.say(format!("{undone}."));
+            }
+            "mcp" => {
+                let text = self.chat.mcp_command(argument);
+                self.note(NoteLine::Markdown(text));
             }
             "rewind" => {
                 let result = self.chat.rewind();

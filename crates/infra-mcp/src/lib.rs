@@ -1,17 +1,19 @@
-//! MCP (Model Context Protocol) stdio client.
+//! MCP (Model Context Protocol) client.
 //!
-//! Spawns each configured server as a child process and speaks JSON-RPC 2.0
-//! over newline-delimited JSON on stdin/stdout. Tools from every server are
+//! Speaks JSON-RPC 2.0 with each configured server: a child process, over
+//! newline-delimited JSON on stdin/stdout, or a remote one over HTTP. Tools from every server are
 //! exposed to the agent as `mcp__<server>__<tool>`.
 
-use std::collections::HashMap;
+mod remote;
+
+use std::collections::{BTreeMap, HashMap};
 use std::process::Stdio;
 use std::sync::Arc;
 
 use base64::prelude::{Engine as _, BASE64_STANDARD};
 use harxes_core_domain::domain::value_objects::ToolSpec;
 use harxes_core_domain::ports::{ToolBackendPort, ToolReply};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command};
@@ -19,17 +21,62 @@ use std::sync::Mutex;
 
 /// `~/.harxes/mcp.json`:
 /// `{ "servers": { "fs": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "."] } } }`
-#[derive(Debug, Clone, Deserialize)]
+/// or `{ "servers": { "docs": { "url": "https://...", "headers": { "Authorization": "Bearer ${TOKEN}" } } } }`.
+/// Other tools call the outer name `mcpServers`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct McpConfig {
-    #[serde(default)]
+    #[serde(default, alias = "mcpServers")]
     pub servers: HashMap<String, McpServerConfig>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+/// `${NAME}` in arguments, variables and headers stands for an environment
+/// variable, so that no key has to be written into the file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerConfig {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub command: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Address of a remote server, instead of a command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+}
+
+impl McpServerConfig {
+    /// With environment variables filled in.
+    pub fn filled(&self) -> Self {
+        let all = |map: &BTreeMap<String, String>| {
+            let fill_one = |(name, value): (&String, &String)| (name.clone(), fill(value));
+            map.iter().map(fill_one).collect()
+        };
+        Self {
+            command: self.command.clone(),
+            args: self.args.iter().map(|arg| fill(arg)).collect(),
+            env: all(&self.env),
+            url: self.url.as_deref().map(fill),
+            headers: all(&self.headers),
+        }
+    }
+}
+
+fn fill(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once("${") {
+        out.push_str(before);
+        let Some((name, end)) = after.split_once('}') else {
+            out.push_str("${");
+            rest = after;
+            continue;
+        };
+        out.push_str(&std::env::var(name).unwrap_or_default());
+        rest = end;
+    }
+    out + rest
 }
 
 pub fn load_config(path: &std::path::Path) -> Option<McpConfig> {
@@ -46,6 +93,28 @@ pub fn tool_name(server: &str, tool: &str) -> String {
 pub fn split_name(name: &str) -> Option<(&str, &str)> {
     let rest = name.strip_prefix("mcp__")?;
     rest.split_once("__")
+}
+
+/// How a server is reached.
+enum Link {
+    Process(Connection),
+    Remote(remote::Remote),
+}
+
+impl Link {
+    fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        match self {
+            Self::Process(connection) => connection.request(method, params),
+            Self::Remote(remote) => remote.request(method, params),
+        }
+    }
+
+    fn notify(&mut self, method: &str) -> Result<(), String> {
+        match self {
+            Self::Process(connection) => connection.notify(method),
+            Self::Remote(remote) => remote.notify(method),
+        }
+    }
 }
 
 struct Connection {
@@ -136,24 +205,15 @@ impl Connection {
 
 struct Server {
     config: McpServerConfig,
-    /// Lazily spawned on first use; tools cached from the handshake.
-    conn: Mutex<Option<Connection>>,
+    /// Tools cached from the handshake.
+    conn: Mutex<Option<Link>>,
     tools: std::sync::Mutex<Vec<ToolSpec>>,
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.conn.lock() {
-            if let Some(conn) = guard.as_mut() {
-                let _ = conn._child.kill();
-            }
-        }
-    }
 }
 
 /// All configured MCP servers behind one [`ToolBackendPort`].
 pub struct McpBackend {
     servers: HashMap<String, Arc<Server>>,
+    failures: BTreeMap<String, String>,
 }
 
 impl McpBackend {
@@ -161,7 +221,7 @@ impl McpBackend {
     /// when the agent declares its tools). Servers that fail to start are
     /// skipped with a message on stderr.
     pub fn connect(config: McpConfig) -> Self {
-        let mut servers = HashMap::new();
+        let (mut servers, mut failures) = (HashMap::new(), BTreeMap::new());
         for (name, sc) in config.servers {
             let server = Arc::new(Server {
                 config: sc,
@@ -176,32 +236,35 @@ impl McpBackend {
                     // The Drop impl on Server kills a connected child; a child
                     // that failed mid-handshake was dropped with Connection.
                     eprintln!("harxes : mcp server '{name}' skipped : {e}");
+                    failures.insert(name, e);
                 }
             }
         }
-        Self { servers }
+        Self { servers, failures }
+    }
+
+    /// Each server by name, with how many tools it has or why it failed.
+    pub fn status(&self) -> BTreeMap<String, Result<usize, String>> {
+        let running = self.servers.iter().map(|(name, server)| {
+            let tools = server.tools.lock().map_or(0, |tools| tools.len());
+            (name.clone(), Ok(tools))
+        });
+        let failed = self.failures.iter();
+        running
+            .chain(failed.map(|(name, error)| (name.clone(), Err(error.clone()))))
+            .collect()
     }
 
     fn handshake(name: &str, server: &Arc<Server>) -> Result<(), String> {
-        let mut child = Command::new(&server.config.command)
-            .args(&server.config.args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("spawn {}: {e}", server.config.command))?;
-        let stdin = child.stdin.take().ok_or("no stdin")?;
-        let stdout = BufReader::new(child.stdout.take().ok_or("no stdout")?);
-        let mut conn = Connection {
-            _child: child,
-            stdin,
-            stdout,
-            next_id: 0,
+        let config = server.config.filled();
+        let mut conn = match &config.url {
+            Some(url) => Link::Remote(remote::Remote::new(url, &config.headers)?),
+            None => Link::Process(Self::spawn(&config)?),
         };
         conn.request(
             "initialize",
             json!({
-                "protocolVersion": "2024-11-05",
+                "protocolVersion": "2025-06-18",
                 "capabilities": {},
                 "clientInfo": {"name": "harxes", "version": env!("CARGO_PKG_VERSION")}
             }),
@@ -232,6 +295,25 @@ impl McpBackend {
         *server.tools.lock().unwrap() = specs;
         *server.conn.lock().unwrap() = Some(conn);
         Ok(())
+    }
+
+    fn spawn(config: &McpServerConfig) -> Result<Connection, String> {
+        let mut child = Command::new(&config.command)
+            .args(&config.args)
+            .envs(&config.env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("could not start {}: {e}", config.command))?;
+        let stdin = child.stdin.take().ok_or("no stdin")?;
+        let stdout = BufReader::new(child.stdout.take().ok_or("no stdout")?);
+        Ok(Connection {
+            _child: child,
+            stdin,
+            stdout,
+            next_id: 0,
+        })
     }
 }
 
@@ -318,6 +400,11 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.servers["fs"].command, "npx");
         assert_eq!(cfg.servers["fs"].args.len(), 3);
+        let text = r#"{"mcpServers":{"a":{"type":"http","url":"https://a.dev/${HOME}","headers":{"X":"${NOT_SET_HERE}y${"}}}}"#;
+        let cfg: McpConfig = serde_json::from_str(text).unwrap();
+        let filled = cfg.servers["a"].filled();
+        assert!(!filled.url.unwrap().contains('$'));
+        assert_eq!(filled.headers["X"], "y${");
     }
 
     /// End-to-end against a scripted MCP server written in Python: handshake,
@@ -344,6 +431,7 @@ for line in sys.stdin:
                 McpServerConfig {
                     command: "python3".into(),
                     args: vec!["-c".into(), script.into()],
+                    ..Default::default()
                 },
             )]),
         };

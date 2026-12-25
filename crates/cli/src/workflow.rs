@@ -24,6 +24,7 @@ pub fn system_prompt(workspace: Option<&Path>, context: &str, mode_instructions:
              - Do what was asked, no more. Do not add features, refactor or leave comments nobody asked for.\n\
              - Work until the request is finished. Ask only when you cannot go on without the user's decision.\n\
              - After changing code, check it with the project's own build or tests, and fix what you broke.\n\
+             - Every step costs time, so do several things in one: read all the files you need at once, and send edits together with the command that checks them. Calls in a step run in the order you give them.\n\
              - Use the edit tool for changes to existing files. Use paths relative to the project.\n\
              - The user approves edits and commands in the app, so do not ask for permission in text. If something is denied, do not retry it; adjust or ask what they want.\n\
              - Never commit, push or delete work unless the user asked for it.\n\n\

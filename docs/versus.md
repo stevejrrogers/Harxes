@@ -9,21 +9,22 @@ Phía Harxes là những gì có test.
 | | Harxes | Claude Code |
 |---|---|---|
 | Duyệt sửa file bằng diff, sửa ngay trong diff | có | có |
-| Nhận hoặc bỏ từng đoạn trong một file | **chưa** | có |
+| Nhận hoặc bỏ từng đoạn trong một file | có | có |
 | Xem mọi thay đổi của chat | có, gồm cả do lệnh | có, không gồm file chỉ do lệnh đổi |
 | Quay lại code trước một tin nhắn | có, gồm cả do lệnh | có |
-| Tự báo lỗi mới sau khi sửa | có | không thấy nêu; agent tự đọc được bảng lỗi |
-| Agent tự đọc bảng lỗi, terminal | **chưa** | có |
+| Tự báo lỗi mới sau khi sửa | có | không thấy nêu |
+| Agent tự đọc bảng lỗi, terminal | có | có |
 | Nhiều chat bằng tab | có | có |
-| Mở plan thành tài liệu, ghi chú lên plan | **chưa** | có |
-| Quản lý MCP, plugin bằng giao diện | **chưa** | có |
+| Mở plan thành tài liệu, ghi chú lên plan | có | có |
+| Quản lý MCP bằng giao diện | có, chưa đăng nhập OAuth được | có |
+| Plugin | **chưa** | có |
 | Notebook, đọc chính tả, phiên trên cloud | **chưa** | có |
 | Provider | Copilot, ChatGPT, Claude, Gemini, OpenRouter, LiteLLM, tự khai báo | Claude, qua Anthropic hoặc cloud khác |
 | Chuẩn mở để editor khác dùng chung | có (ACP) | không thấy nêu |
 | Sandbox lệnh | bật sẵn | tắt cho tới khi bật |
 | Sandbox: thư mục cá nhân | ẩn hết, trừ công cụ build | đọc được phần lớn, trừ một số nơi chứa khoá |
 | Sandbox: biến môi trường chứa token | bỏ ra | giữ nguyên trừ khi cấu hình |
-| Sandbox: cho phép từng tên miền | **chưa** | có |
+| Sandbox: cho phép từng tên miền | có trên macOS | có |
 | Sandbox trên Linux | đã viết, **chưa chạy thử** | có |
 
 ---

@@ -162,8 +162,8 @@ Done khi: có test tắt tiến trình ở giữa lượt mà không mất bư�
 
 1. Sandbox lệnh trên macOS và Linux: chỉ ghi trong workspace, mạng tắt mặc định. **Đã xong trên macOS**,
    có bộ test thử thoát ra; bản Linux (bubblewrap) đã viết nhưng chưa chạy thử lần nào.
-2. Lệnh nằm gọn trong sandbox chạy không cần hỏi; vượt ra mới hỏi. **Đã xong.** Còn thiếu: cho phép từng
-   tên miền, và biên dịch C/Swift (clang ghi file tạm ngoài thư mục cho phép nên vẫn phải hỏi).
+2. Lệnh nằm gọn trong sandbox chạy không cần hỏi; vượt ra mới hỏi. **Đã xong.** Từng tên miền
+   cũng hỏi được trên macOS; Linux thì mạng vẫn tắt hẳn.
 3. Điểm khôi phục tự động trước mỗi lượt, gồm cả thay đổi do lệnh gây ra. **Đã xong**: `/rewind` ở
    terminal và app desktop, nút "Restore files" ở VS Code.
 
@@ -187,8 +187,8 @@ Done khi: agent tự sửa một lỗi giao diện web và một lỗi app Andro
 
 1. Plugin gồm lệnh, skill, hook, MCP; cài và gỡ bằng một lệnh.
 2. Tiện ích VS Code dùng chung chat với app và terminal. **Đã xong** (`editors/vscode`, qua
-   `harxes-cli --acp`; Zed và JetBrains dùng chung cổng này nhưng chưa thử thật). Còn lại: nhận MCP do
-   editor đưa sang, đưa lên Marketplace.
+   `harxes-cli --acp`; Zed và JetBrains dùng chung cổng này nhưng chưa thử thật). Còn lại:
+   notebook, đưa lên Marketplace.
 3. Đọc được `CLAUDE.md`, `.claude/skills`, `.claude/commands` có sẵn để chuyển sang không mất gì.
 
 Done khi: một repo đang dùng Claude Code mở bằng Harxes chạy được ngay.

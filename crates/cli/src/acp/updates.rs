@@ -159,6 +159,8 @@ fn describe(call: &ToolCall, root: Option<&Path>) -> Value {
         "Fetch" => ("fetch", arg("url")),
         "WebSearch" => ("fetch", arg("query")),
         "Agent" => ("think", arg("description")),
+        "Problems" => ("read", ""),
+        "Terminal" => ("read", ""),
         _ => ("other", ""),
     };
     let title = match (kind, subject.lines().next().unwrap_or_default()) {

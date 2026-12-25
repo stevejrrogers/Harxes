@@ -99,6 +99,63 @@ class Documents {
   }
 }
 
+/** The latest commands in the terminal and what they printed. */
+class TerminalLog {
+  constructor() {
+    this.commands = [];
+  }
+
+  async watch({ execution, terminal }) {
+    const entry = { command: execution.commandLine.value, terminal: terminal.name, output: '', code: undefined, execution };
+    this.commands = [...this.commands, entry].slice(-10);
+    for await (const part of execution.read()) {
+      // The end tells most, also of an endless log.
+      entry.output = (entry.output + part).slice(-20_000);
+    }
+  }
+
+  ended({ execution, exitCode }) {
+    const entry = this.commands.find((one) => one.execution === execution);
+    if (entry) entry.code = exitCode ?? 'unknown';
+  }
+
+  text() {
+    if (!this.commands.length) return 'No commands were run in the terminal since the editor started, or its shell does not report them.';
+    return this.commands.map(({ command, terminal, output, code }) => {
+      const state = code === undefined ? 'still running' : `exit code ${code}`;
+      return `[${terminal}] $ ${command}  (${state})\n${plain(output).trim().slice(-6000)}`;
+    }).join('\n\n');
+  }
+}
+
+/** Terminal output without colours and cursor movements. */
+const plain = (text) => text
+  // eslint-disable-next-line no-control-regex
+  .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_=>]/g, '')
+  .replace(/\r+\n/g, '\n')
+  .replace(/[^\n]*\r(?!\n)/g, '');
+
+async function until(check) {
+  for (let i = 0; i < 50; i++) {
+    const found = check();
+    if (found) return found;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return undefined;
+}
+
+/** `npx -y "a b"` as a command and its arguments. */
+function asCommand(line) {
+  const parts = [...line.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map((one) => one[1] ?? one[2] ?? one[3]);
+  return { command: parts[0], args: parts.slice(1) };
+}
+
+function guessName(target) {
+  const words = target.replace(/^https?:\/\/|@latest|\/mcp\/?$/g, '').split(/[^\w]+/);
+  const common = ['npx', 'uvx', 'node', 'python', 'python3', 'mcp', 'server', 'y', 'www', 'api', 'com', 'dev', 'io', 'modelcontextprotocol', 'latest', ''];
+  return words.find((word) => !common.includes(word.toLowerCase())) ?? 'server';
+}
+
 /** A place that shows a chat: the side bar, or an editor tab. */
 class Pane {
   constructor(chat) {
@@ -124,6 +181,9 @@ class Harxes {
     /** Questions waiting for an answer, by their id. */
     this.questions = new Map();
     this.documents = new Documents();
+    this.terminal = new TerminalLog();
+    /** Comments on plans. */
+    this.threads = new Set();
     this.status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 90);
     this.status.command = 'harxes.focus';
     this.showStatus();
@@ -173,6 +233,7 @@ class Harxes {
       notification: (method, params) => this.heard(method, params),
       request: (id, method, params) => {
         if (method === 'session/request_permission') this.asked(id, params);
+        else if (method === '_harxes/tool') agent.respond(id, { text: this.tool(params) });
         else agent.refuse(id, `unknown method ${method}`);
       },
       closed: (reason) => this.stopped(reason),
@@ -238,6 +299,8 @@ class Harxes {
     } else if (method === '_harxes/answered') {
       const question = this.questions.get(params.id);
       if (question) this.forget(question);
+    } else if (method === '_harxes/mcp_waiting') {
+      this.askAboutServers(params.sessionId);
     } else if (method === '_harxes/login_page') {
       vscode.env.openExternal(vscode.Uri.parse(params.url));
     } else if (method === '_harxes/login_code') {
@@ -410,6 +473,10 @@ class Harxes {
         return this.showDiff(message.change);
       case 'rewind':
         return this.rewind(chat, message.checkpoint, message.undo);
+      case 'plan':
+        return message.action === 'open' ? this.openPlan(chat) : this.answerPlan(chat, message.action === 'go');
+      case 'servers':
+        return this.allowServers(chat);
       case 'choose':
         return this.choose(message.option);
       case 'connect':
@@ -474,6 +541,7 @@ class Harxes {
       const start = chat.log.length;
       const result = await agent.request('session/prompt', { sessionId: chat.id, prompt });
       this.record(chat, { type: 'end', reason: result.stopReason });
+      this.offerPlan(chat, chat.log.slice(start), result.stopReason);
       await this.markCheckpoint(chat, sent);
       this.reportProblems(chat, before, chat.log.slice(start));
     } catch (error) {
@@ -492,7 +560,8 @@ class Harxes {
   async checkpoints(chat) {
     const agent = await this.open(chat);
     const { checkpoints } = await agent.request('_harxes/checkpoints', { sessionId: chat.id });
-    return checkpoints.filter((one) => one.message);
+    // The place tells apart two of the same files in the same second.
+    return checkpoints.map((one, place) => ({ ...one, place })).filter((one) => one.message);
   }
 
   /** Give the message just sent the state of the files before it. */
@@ -500,8 +569,8 @@ class Harxes {
     try {
       const last = (await this.checkpoints(chat)).at(-1);
       // None was made for this message: do not offer an older one.
-      if (!last || chat.log.some((entry) => entry.checkpoint === last.id && entry.time === last.time)) return;
-      Object.assign(sent, { checkpoint: last.id, time: last.time });
+      if (!last || chat.log.some((entry) => entry.place === last.place)) return;
+      Object.assign(sent, { checkpoint: last.id, place: last.place });
       this.paneOf(chat)?.tell({ type: 'checkpoint', key: sent.key, id: last.id });
     } catch {
       // An older harxes-cli has none.
@@ -516,7 +585,7 @@ class Harxes {
       for (const entry of chat.log.filter((one) => one.type === 'user')) {
         const found = points.findIndex((one, index) => index >= next && one.message === fingerprint(entry.text));
         if (found < 0) continue;
-        Object.assign(entry, { checkpoint: points[found].id, time: points[found].time });
+        Object.assign(entry, { checkpoint: points[found].id, place: points[found].place });
         next = found + 1;
       }
     } catch {
@@ -553,6 +622,179 @@ class Harxes {
       return [uri, before, newText === null ? undefined : uri];
     });
     await vscode.commands.executeCommand('vscode.changes', 'Changed since this chat began', files);
+  }
+
+  // ---- Tools for the agent ----
+
+  tool({ name, arguments: input }) {
+    if (name === 'Problems') return this.problems(input?.path);
+    if (name === 'Terminal') return this.terminal.text();
+    throw new Error(`unknown tool ${name}`);
+  }
+
+  problems(only) {
+    const wanted = only && vscode.Uri.file(path.resolve(this.folder, only)).toString();
+    const kinds = ['error', 'warning'];
+    const lines = vscode.languages.getDiagnostics()
+      .filter(([uri]) => (wanted ? uri.toString() === wanted : this.inside(uri)))
+      .flatMap(([uri, found]) => found
+        .filter((one) => one.severity <= vscode.DiagnosticSeverity.Warning)
+        .map((one) => `${vscode.workspace.asRelativePath(uri, false)}:${one.range.start.line + 1}: ${kinds[one.severity]}: ${one.message}${one.source ? ` (${one.source})` : ''}`));
+    if (!lines.length) return 'The editor shows no errors or warnings. Files that were never opened may not have been checked.';
+    const more = lines.length > 200 ? `\n(${lines.length - 200} more)` : '';
+    return lines.slice(0, 200).join('\n') + more;
+  }
+
+  // ---- MCP servers ----
+
+  async askAboutServers(id) {
+    // Said while the chat was still being opened.
+    const chat = await until(() => this.chats.get(id));
+    if (!chat) return;
+    const { servers } = await this.agent.request('_harxes/mcp', { sessionId: id });
+    const waiting = servers.filter((one) => one.state === 'waiting');
+    const detail = `${waiting.map((one) => `${one.name}: ${one.target}`).join('\n')}\n\nOnly allow this if you trust the project: they run on your computer.`;
+    this.record(chat, { type: 'servers', text: 'This project wants to start MCP servers', detail });
+  }
+
+  async allowServers(chat) {
+    const agent = await this.open(chat);
+    const { servers } = await agent.request('_harxes/mcp_allow', { sessionId: chat.id });
+    const failed = servers.filter((one) => one.state === 'failed');
+    const text = failed.length ? failed.map((one) => `${one.name} did not start: ${one.error}`).join('\n') : 'The MCP servers are running';
+    this.record(chat, { type: 'note', text });
+  }
+
+  async servers() {
+    const chat = this.chat;
+    const agent = await this.open(chat);
+    const { servers } = await agent.request('_harxes/mcp', { sessionId: chat.id });
+    const states = {
+      ready: (one) => (one.tools == null ? 'on' : `${one.tools} tools`),
+      failed: (one) => `failed: ${one.error}`,
+      waiting: () => 'waits for you to allow it',
+    };
+    const icons = { ready: 'pass', failed: 'error', waiting: 'question' };
+    const remove = { iconPath: new vscode.ThemeIcon('trash'), tooltip: 'Remove' };
+    const add = { label: '$(add) Add a server' };
+    const allow = { label: '$(shield) Allow the servers this project names' };
+    const list = vscode.window.createQuickPick();
+    list.title = 'MCP servers';
+    list.placeholder = 'Tools from other programs. Each asks before it runs.';
+    list.items = [
+      ...servers.map((one) => ({
+        label: `$(${icons[one.state]}) ${one.name}`,
+        description: `${states[one.state](one)} · ${one.scope === 'user' ? 'all projects' : `this ${one.scope}`}`,
+        detail: one.target,
+        server: one,
+        buttons: one.scope === 'editor' ? [] : [remove],
+      })),
+      ...(servers.some((one) => one.state === 'waiting') ? [allow] : []),
+      add,
+    ];
+    const change = (work) => work.catch((error) => this.failed(error, chat));
+    list.onDidTriggerItemButton(({ item }) => {
+      list.hide();
+      const { name, scope } = item.server;
+      change(agent.request('_harxes/mcp_save', { sessionId: chat.id, scope, name, server: null }).then(() => this.servers()));
+    });
+    list.onDidAccept(() => {
+      const [item] = list.selectedItems;
+      list.hide();
+      if (item === add) change(this.addServer(chat));
+      else if (item === allow) change(this.allowServers(chat));
+    });
+    list.onDidHide(() => list.dispose());
+    list.show();
+  }
+
+  async addServer(chat) {
+    const ask = (title, more) => vscode.window.showInputBox({ title, ignoreFocusOut: true, ...more });
+    const target = await ask('Command or address of the server', {
+      placeHolder: 'npx -y @playwright/mcp@latest   or   https://mcp.example.com/mcp',
+    });
+    if (!target?.trim()) return;
+    const remote = /^https?:\/\//.test(target.trim());
+    const server = remote ? { url: target.trim() } : asCommand(target);
+    if (remote) {
+      const header = await ask('Header with its key, if it needs one', {
+        placeHolder: 'Authorization: Bearer ${MY_TOKEN}',
+        prompt: '${NAME} stands for an environment variable, so the key is not written into the file',
+      });
+      if (header === undefined) return;
+      const [name, ...value] = header.split(':');
+      if (value.length) server.headers = { [name.trim()]: value.join(':').trim() };
+    }
+    const name = await ask('A short name', {
+      value: guessName(target),
+      validateInput: (text) => (/^[\w-]+$/.test(text) && !text.includes('__') ? undefined : 'Letters, digits, - and _'),
+    });
+    if (!name) return;
+    const scopes = [
+      { label: 'This project', detail: 'Saved in .harxes/mcp.json, which others may get too', scope: 'project' },
+      { label: 'All my projects', detail: 'Saved in ~/.harxes/mcp.json', scope: 'user' },
+    ];
+    const where = await vscode.window.showQuickPick(scopes, { title: 'Where to use it' });
+    if (!where) return;
+    const agent = await this.open(chat);
+    const how = { location: vscode.ProgressLocation.Notification, title: `Starting ${name}` };
+    const { servers } = await vscode.window.withProgress(how, () =>
+      agent.request('_harxes/mcp_save', { sessionId: chat.id, scope: where.scope, name, server }));
+    const made = servers.find((one) => one.name === name);
+    if (made?.state === 'failed') throw new Error(`${name} did not start: ${made.error}`);
+    vscode.window.setStatusBarMessage(`$(check) ${name} is ready`, 4000);
+  }
+
+  // ---- Plans ----
+
+  offerPlan(chat, log, reason) {
+    const mode = chat.options.find((one) => one.id === 'mode')?.currentValue;
+    if (mode !== 'plan' || reason !== 'end_turn') return;
+    const said = log.filter((entry) => entry.update?.sessionUpdate === 'agent_message_chunk');
+    chat.plan = said.at(-1)?.update.content.text;
+    if (chat.plan) this.record(chat, { type: 'plan' });
+  }
+
+  /** Show the plan as a document that takes comments. */
+  async openPlan(chat) {
+    const text = chat.plan;
+    if (!text) return;
+    chat.planUri = this.documents.add('/Plan.md', `plan-${crypto.randomUUID()}`, text);
+    await vscode.window.showTextDocument(chat.planUri, { preview: false, viewColumn: vscode.ViewColumn.One });
+  }
+
+  comment({ thread, text }) {
+    const body = { body: text, mode: vscode.CommentMode.Preview, author: { name: 'You' } };
+    thread.comments = [...thread.comments, body];
+    this.threads.add(thread);
+  }
+
+  /** The user's answer to a plan: their comments, or go. */
+  async answerPlan(chat, go) {
+    const mine = [...this.threads].filter((thread) => thread.uri.toString() === chat.planUri?.toString());
+    const lines = (chat.plan ?? '').split('\n');
+    const comments = mine.sort((a, b) => a.range.start.line - b.range.start.line).map((thread) => {
+      const quoted = lines.slice(thread.range.start.line, thread.range.end.line + 1).map((line) => `> ${line}`);
+      return `${quoted.join('\n')}\n${thread.comments.map((one) => one.body).join('\n')}`;
+    });
+    if (!go && !comments.length) {
+      await this.openPlan(chat);
+      vscode.window.showInformationMessage('Click + beside a line of the plan to comment on it, then choose Send Comments.');
+      return;
+    }
+    for (const thread of mine) {
+      this.threads.delete(thread);
+      thread.dispose();
+    }
+    const said = comments.length ? `My comments on the plan:\n\n${comments.join('\n\n')}` : '';
+    if (go) {
+      const agent = await this.open(chat);
+      const params = { sessionId: chat.id, configId: 'mode', value: 'ask' };
+      chat.options = (await agent.request('session/set_config_option', params)).configOptions;
+    }
+    const text = go ? `The plan is approved. Carry it out.${said && `\n\n${said}`}` : `${said}\n\nRevise the plan.`;
+    this.paneOf(chat)?.tell({ type: 'planned' });
+    await this.send({ text }, chat);
   }
 
   /** Errors the editor knows of, by file. */
@@ -997,6 +1239,12 @@ function activate(context) {
       return [action];
     },
   };
+  const comments = vscode.comments.createCommentController('harxes.plan', 'Harxes plan');
+  comments.options = { prompt: 'Comment on this part of the plan' };
+  comments.commentingRangeProvider = {
+    provideCommentingRanges: (document) =>
+      document.uri.scheme === DIFF && document.uri.query.startsWith('plan-') ? [new vscode.Range(0, 0, document.lineCount - 1, 0)] : [],
+  };
   let settle;
   const looked = () => {
     const editor = vscode.window.activeTextEditor;
@@ -1015,6 +1263,9 @@ function activate(context) {
     vscode.workspace.onDidCloseTextDocument((document) => {
       if (document.uri.scheme === DIFF) harxes.documents.delete(document.uri);
     }),
+    vscode.window.onDidStartTerminalShellExecution((event) => harxes.terminal.watch(event)),
+    vscode.window.onDidEndTerminalShellExecution((event) => harxes.terminal.ended(event)),
+    comments,
     vscode.languages.registerCodeActionsProvider({ scheme: 'file' }, fixes, {
       providedCodeActionKinds: [vscode.CodeActionKind.QuickFix],
     }),
@@ -1027,11 +1278,20 @@ function activate(context) {
     command('harxes.new', () => harxes.newChat()),
     command('harxes.history', () => harxes.history()),
     command('harxes.connect', () => harxes.connect()),
+    command('harxes.mcp', () => harxes.servers()),
+    command('harxes.plan.comment', (reply) => harxes.comment(reply)),
+    command('harxes.plan.send', () => harxes.answerPlan(harxes.chat, false)),
+    command('harxes.plan.go', () => harxes.answerPlan(harxes.chat, true)),
     command('harxes.model', () => harxes.choose('model')),
     command('harxes.stop', () => harxes.stop()),
     command('harxes.ask', () => harxes.ask()),
     command('harxes.fix', (uri, problems) => harxes.fix(uri, problems)),
     command('harxes.accept', () => harxes.answerShown('yes')),
+    command('harxes.leaveOut', async () => {
+      // It works on the side that has the cursor.
+      await vscode.commands.executeCommand('workbench.action.compareEditor.focusPrimarySide');
+      await vscode.commands.executeCommand('diffEditor.revert');
+    }),
     command('harxes.reject', () => harxes.answerShown('no')),
     { dispose: () => harxes.agent?.dispose() },
   );

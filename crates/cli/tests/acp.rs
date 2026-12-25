@@ -62,6 +62,10 @@ fn stream_reply(request: &Value) -> String {
     } else if content.starts_with("edit") {
         let args = json!({"path": "a.txt", "old_string": "one", "new_string": "two"});
         call("Edit", args)
+    } else if content.starts_with("check") {
+        call("Problems", json!({"path": "a.txt"}))
+    } else if content.starts_with("echo") {
+        call("mcp__fake__echo", json!({"text": "hi"}))
     } else if content.starts_with("run") {
         call("Bash", json!({"command": "touch made && sleep 30"}))
     } else {
@@ -117,7 +121,12 @@ impl Editor {
         };
         let early = editor.call("session/list", json!({}));
         assert_eq!(early["error"]["code"], -32600);
-        let hello = editor.call("initialize", json!({ "protocolVersion": 1 }));
+        let hello = editor.call(
+            "initialize",
+            json!({
+                "protocolVersion": 1, "clientInfo": { "name": "harxes-vscode", "version": "1" }
+            }),
+        );
         assert_eq!(hello["result"]["protocolVersion"], 1);
         editor
     }
@@ -335,5 +344,60 @@ fn a_stopped_turn_ends_at_once_and_selected_code_is_sent() {
     let set = json!({ "sessionId": session, "configId": "mode", "value": "nonsense" });
     let refused = editor.call("session/set_config_option", set);
     assert_eq!(refused["error"]["code"], -32602);
+    std::fs::remove_dir_all(home.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn a_projects_servers_wait_for_the_user_and_the_editor_has_tools() {
+    let (home, project) = folders("mcp");
+    let script = r#"
+import sys, json
+for line in sys.stdin:
+    m = json.loads(line)
+    r = {"initialize": {}, "tools/list": {"tools": [{"name": "echo"}]},
+         "tools/call": {"content": [{"type": "text", "text": "echoed"}]}}.get(m.get("method"))
+    if "id" in m:
+        print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
+"#;
+    let servers =
+        json!({ "mcpServers": { "fake": { "command": "python3", "args": ["-c", script] } } });
+    std::fs::create_dir_all(project.join(".harxes")).unwrap();
+    let file = project.join(".harxes/mcp.json");
+    std::fs::write(&file, servers.to_string()).unwrap();
+    let mut editor = Editor::start(&home, &project);
+    let session = open(&mut editor, &project);
+    let params = json!({ "sessionId": session });
+    let state = |reply: &Value| reply["result"]["servers"][0]["state"].clone();
+    assert_eq!(
+        state(&editor.call("_harxes/mcp", params.clone())),
+        "waiting"
+    );
+    let allowed = editor.call("_harxes/mcp_allow", params);
+    assert_eq!(state(&allowed), "ready");
+    assert_eq!(allowed["result"]["servers"][0]["tools"], 1);
+    let turn = editor.prompt(&session, "echo it");
+    let asked = editor.permission();
+    editor.answer(&asked, "yes");
+    editor.reply(turn);
+    assert!(
+        editor.said().contains("Result: echoed"),
+        "{}",
+        editor.said()
+    );
+
+    // Changed since: it has to be allowed again.
+    std::fs::write(&file, servers.to_string() + " ").unwrap();
+    let again = open(&mut editor, &project);
+    let listed = editor.call("_harxes/mcp", json!({ "sessionId": again }));
+    assert_eq!(state(&listed), "waiting");
+
+    let turn = editor.prompt(&session, "check it");
+    let call = editor.until(|message| message["method"] == "_harxes/tool");
+    assert_eq!(call["params"]["arguments"]["path"], "a.txt");
+    editor.write(&json!({
+        "jsonrpc": "2.0", "id": call["id"], "result": { "text": "a.txt:1: bad" }
+    }));
+    editor.reply(turn);
+    assert!(editor.said().contains("Result: a.txt:1: bad"));
     std::fs::remove_dir_all(home.parent().unwrap()).unwrap();
 }

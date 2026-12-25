@@ -267,7 +267,8 @@ struct WorkspaceTools {
     workspace: PathBuf,
     fs: WorkspaceFileSystem,
     shell: TokioCommandShell,
-    web: harxes_infra_web::WebBackend,
+    /// The web, and what an editor adds.
+    backends: Vec<Arc<dyn ToolBackendPort>>,
     images: ImageStore,
     hooks: ToolHooks,
     approval_gate: Arc<crate::compose::ApprovalGate>,
@@ -276,7 +277,11 @@ struct WorkspaceTools {
 
 impl WorkspaceTools {
     fn definitions(self: &Arc<Self>) -> Vec<Tool> {
-        let web = self.web.tool_specs().into_iter().map(|spec| {
+        let specs = self
+            .backends
+            .iter()
+            .flat_map(|backend| backend.tool_specs());
+        let others = specs.map(|spec| {
             Tool::new(format!("workspace_{}", spec.id.to_lowercase()))
                 .with_description(spec.description)
                 .with_parameters(spec.parameters)
@@ -355,7 +360,7 @@ impl WorkspaceTools {
                 .with_skip_permission(true)
                 .with_handler(self.clone()),
         ];
-        tools.extend(web);
+        tools.extend(others);
         tools
     }
 
@@ -363,6 +368,24 @@ impl WorkspaceTools {
         &self,
         invocation: ToolInvocation,
     ) -> Result<ToolResult, copilot_sdk::Error> {
+        let name = tool_label(&invocation.tool_name);
+        if let Some(backend) = self.backends.iter().find(|backend| backend.owns(&name)) {
+            let arguments = invocation.arguments.to_string();
+            if let Some(approval) = backend.approval(&name, &arguments) {
+                let decider = self.decider.clone();
+                let approved = tokio::task::spawn_blocking(move || {
+                    use harxes_core_domain::ports::PermissionDecider;
+                    decider.decide_tool(&approval)
+                });
+                if !approved.await.unwrap_or(false) {
+                    return Ok(ToolResult::Text(format!(
+                        "permission denied: {name} was not approved"
+                    )));
+                }
+            }
+            let reply = backend.call_tool(&name, &arguments).await;
+            return Ok(ToolResult::Text(reply.text));
+        }
         match invocation.tool_name.as_str() {
             "workspace_bash" => {
                 let arguments = invocation.arguments.to_string();
@@ -425,26 +448,6 @@ impl WorkspaceTools {
                     Ok(list) => harxes_app::services::listing::file_list(list),
                     Err(error) => format!("glob error: {error}"),
                 }))
-            }
-            "workspace_fetch" | "workspace_websearch" => {
-                let name = tool_label(&invocation.tool_name);
-                let arguments = invocation.arguments.to_string();
-                if let Some(approval) = self.web.approval(&name, &arguments) {
-                    let decider = self.decider.clone();
-                    let approved = tokio::task::spawn_blocking(move || {
-                        use harxes_core_domain::ports::PermissionDecider;
-                        decider.decide_tool(&approval)
-                    })
-                    .await
-                    .unwrap_or(false);
-                    if !approved {
-                        return Ok(ToolResult::Text(format!(
-                            "permission denied: {name} was not approved"
-                        )));
-                    }
-                }
-                let reply = self.web.call_tool(&name, &arguments).await;
-                Ok(ToolResult::Text(reply.text))
             }
             "workspace_search" => {
                 let Some(query) = invocation.arguments.get("query").and_then(Value::as_str) else {
@@ -661,6 +664,8 @@ impl ToolHandler for WorkspaceTools {
 }
 
 pub struct CopilotAgent {
+    backends: Vec<Arc<dyn ToolBackendPort>>,
+    servers: harxes_infra_mcp::McpConfig,
     /// Kept, since it knows which hosts the user has allowed.
     shell: TokioCommandShell,
     token: Option<String>,
@@ -835,6 +840,8 @@ fn tool_label(name: &str) -> String {
         "workspace_glob" => "Glob",
         "workspace_fetch" => "Fetch",
         "workspace_websearch" => "WebSearch",
+        "workspace_problems" => "Problems",
+        "workspace_terminal" => "Terminal",
         other => other,
     }
     .to_string()
@@ -891,9 +898,14 @@ impl CopilotAgent {
         approval_gate: Arc<crate::compose::ApprovalGate>,
         decider: Arc<crate::compose::GateDecider>,
         observer: Arc<dyn ToolObserver>,
+        mut backends: Vec<Arc<dyn ToolBackendPort>>,
+        servers: harxes_infra_mcp::McpConfig,
     ) -> Self {
+        backends.insert(0, Arc::new(harxes_infra_web::WebBackend::default()));
         let shell = TokioCommandShell::new(120).with_network(decider.clone());
         Self {
+            backends,
+            servers,
             shell,
             token,
             workspace,
@@ -1018,17 +1030,25 @@ impl CopilotAgent {
             config.inference.reasoning_effort = Some(effort.to_string());
         }
 
-        // MCP servers from .harxes/mcp.json (project) or ~/.harxes/mcp.json:
-        // the Copilot runtime manages them natively.
-        let configured = crate::compose::load_mcp_config().map(|config| config.servers);
+        // The Copilot runtime manages MCP servers natively.
         let mut servers = copilot_sdk::IndexMap::new();
-        for (name, server) in configured.into_iter().flatten() {
-            let server = copilot_sdk::types::McpStdioServerConfig {
-                command: server.command,
-                args: server.args,
-                ..Default::default()
+        for (name, server) in &self.servers.servers {
+            use copilot_sdk::types::{McpHttpServerConfig, McpServerConfig, McpStdioServerConfig};
+            let server = server.filled();
+            let server = match server.url {
+                Some(url) => McpServerConfig::Http(McpHttpServerConfig {
+                    url,
+                    headers: server.headers.into_iter().collect(),
+                    ..Default::default()
+                }),
+                None => McpServerConfig::Stdio(McpStdioServerConfig {
+                    command: server.command,
+                    args: server.args,
+                    env: server.env.into_iter().collect(),
+                    ..Default::default()
+                }),
             };
-            servers.insert(name, copilot_sdk::types::McpServerConfig::Stdio(server));
+            servers.insert(name.clone(), server);
         }
         // Copilot connects to its own GitHub server before the first reply,
         // which takes seconds and adds tools to every request. The agent has
@@ -1047,7 +1067,7 @@ impl CopilotAgent {
                     copilot_request_error(format!("could not open workspace: {error}"))
                 })?,
                 shell: self.shell.clone(),
-                web: Default::default(),
+                backends: self.backends.clone(),
                 images: ImageStore::new(crate::compose::default_config_dir()),
                 hooks: ToolHooks::new(
                     Arc::new(TokioCommandShell::new(120)),
@@ -1058,21 +1078,16 @@ impl CopilotAgent {
                 decider: self.decider.clone(),
             });
             let definitions = tools.definitions();
+            let names = definitions
+                .iter()
+                .map(|tool| format!("custom:{}", tool.name));
+            let available: Vec<String> = names.chain(["mcp:*".to_string()]).collect();
             config = config
                 .with_working_directory(workspace)
                 .with_tools(|options| {
-                    options.with_definitions(definitions).with_available_tools([
-                        "custom:workspace_bash",
-                        "custom:workspace_read",
-                        "custom:workspace_search",
-                        "custom:workspace_write",
-                        "custom:workspace_edit",
-                        "custom:workspace_todo",
-                        "custom:workspace_glob",
-                        "custom:workspace_fetch",
-                        "custom:workspace_websearch",
-                        "mcp:*",
-                    ])
+                    options
+                        .with_definitions(definitions)
+                        .with_available_tools(available)
                 });
         } else {
             config =

@@ -15,6 +15,7 @@ use harxes_infra_fs::{checkpoints::Checkpoints, images::ImageStore};
 use harxes_infra_session::JsonSessionStore;
 
 use crate::compose::{self, ApprovalGate, GateDecider, PermissionMode};
+use crate::mcp::State;
 use crate::ui::LiveTurn;
 use crate::workflow;
 
@@ -45,6 +46,7 @@ pub struct Engine {
     pub active_tools: Arc<Mutex<Vec<String>>>,
     pub live: Arc<Mutex<LiveTurn>>,
     pub limits: LoopLimits,
+    pub mcp: BTreeMap<String, crate::mcp::Entry>,
 }
 
 /// Shown in place of an error for a chat whose last turn never ended.
@@ -125,6 +127,8 @@ pub struct Chat {
     pub base_url: Option<String>,
     /// What an editor adds to the next message, such as the selected code.
     pub attachments: Vec<(String, String)>,
+    /// Tools and MCP servers from the editor.
+    pub extras: compose::Extras,
 }
 
 fn image_store() -> ImageStore {
@@ -173,6 +177,7 @@ impl Chat {
             notice: None,
             base_url: None,
             attachments: Vec::new(),
+            extras: Default::default(),
         }
     }
 
@@ -306,6 +311,7 @@ impl Chat {
             workspace,
             self.coding,
             self.coding,
+            &self.extras,
         )?;
         if self.model.is_empty() {
             let provider = compose::resolve_provider(&self.provider_id)?;
@@ -319,8 +325,34 @@ impl Chat {
             active_tools: wiring.active_tools,
             live: wiring.live,
             limits: wiring.limits,
+            mcp: wiring.mcp,
         });
+        if self.waiting_servers() {
+            let ask = "This project wants to start MCP servers. They stay off until you allow them: see /mcp.";
+            self.notice = Some(ask.into());
+        }
         Ok(())
+    }
+
+    /// Whether the project names MCP servers the user has not allowed.
+    pub fn waiting_servers(&self) -> bool {
+        let servers = self.engine.iter().flat_map(|engine| engine.mcp.values());
+        servers.into_iter().any(|one| one.state == State::Waiting)
+    }
+
+    /// The `/mcp` command: what is running, or `allow` for the project's.
+    #[allow(dead_code)] // Editors show a list of their own.
+    pub fn mcp_command(&mut self, argument: &str) -> String {
+        if argument == "allow" {
+            let Some(project) = self.project().map(Path::to_path_buf) else {
+                return "There is no project.".into();
+            };
+            if let Err(error) = crate::mcp::trust(&project).and_then(|()| self.connect()) {
+                return error;
+            }
+        }
+        let none = BTreeMap::new();
+        crate::mcp::describe(self.engine.as_ref().map_or(&none, |engine| &engine.mcp))
     }
 
     fn reset_live(&self) {

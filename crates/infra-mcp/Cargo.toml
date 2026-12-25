@@ -9,6 +9,5 @@ base64       = "0.22"
 async-trait  = { workspace = true }
 serde        = { workspace = true }
 serde_json   = { workspace = true }
-
-[dev-dependencies]
+reqwest      = { workspace = true }
 tokio        = { workspace = true }

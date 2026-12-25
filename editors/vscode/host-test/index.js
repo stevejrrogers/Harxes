@@ -74,6 +74,22 @@ exports.run = async () => {
     assert.ok(JSON.stringify(harxes.chat.log).includes('The user changed your proposal'));
     say('ok changed the proposal');
 
+    // One part of a proposal is left out.
+    fs.writeFileSync(file.fsPath, 'one\n');
+    harxes.send({ text: 'edit it' });
+    await until('the question', () => waiting()?.diff && diffs().length === 1);
+    const part = await vscode.workspace.openTextDocument(waiting().diff);
+    // The diff is worked out a moment after it is shown.
+    await until('the change to be left out', async () => {
+      await vscode.commands.executeCommand('harxes.leaveOut');
+      return part.getText() === 'one\n';
+    });
+    await vscode.commands.executeCommand('harxes.accept');
+    await idle();
+    assert.equal(read(), 'one\n');
+    fs.writeFileSync(file.fsPath, 'two\nmine\n');
+    say('ok left out a part');
+
     // Everything the chat changed in one review, then all of it put back.
     await vscode.commands.executeCommand('harxes.changes');
     await until('the review', () => vscode.window.tabGroups.all.flatMap((one) => one.tabs).some((tab) => tab.label.startsWith('Changed since')));
@@ -88,6 +104,9 @@ exports.run = async () => {
     say('ok review, restore and undo');
 
     // Selected code goes along; a second message waits for the first.
+    // The editor notices the restored file a moment later.
+    const restored = await vscode.workspace.openTextDocument(file);
+    await until('the restored text', () => restored.getText() === 'two\nmine\n');
     await vscode.window.showTextDocument(file, { selection: new vscode.Range(1, 0, 1, 4) });
     const code = await until('the selection', () => {
       const now = harxes.selection();
@@ -96,7 +115,7 @@ exports.run = async () => {
     harxes.send({ text: 'what is this', context: code });
     harxes.send({ text: 'and this' });
     assert.equal(harxes.chat.queue.length, 1);
-    await until('both replies', () => harxes.chat.log.filter((one) => one.type === 'end').length === 5);
+    await until('both replies', () => harxes.chat.log.filter((one) => one.type === 'end').length === 6);
     const said = JSON.stringify(harxes.chat.log);
     assert.ok(said.includes('code from the editor: a.txt, lines 2-2'));
     assert.ok(said.includes('You said: and this'));
@@ -149,6 +168,39 @@ exports.run = async () => {
     await until('the report', () => harxes.chat.log.at(-1).type === 'problems');
     assert.deepEqual(harxes.chat.log.at(-1).problems, ['a.txt:1: fresh error']);
     say('ok new errors');
+
+    // The agent sees the editor's errors, and the terminal once allowed.
+    await harxes.send({ text: 'check it' });
+    assert.ok(JSON.stringify(harxes.chat.log).includes('Result: a.txt:1: error: fresh error'));
+    const shell = vscode.window.createTerminal('mine');
+    shell.show(true);
+    const ready = await until('the shell', () => shell.shellIntegration);
+    ready.executeCommand('echo from-the-terminal');
+    await until('its output', () => harxes.terminal.text().includes('exit code 0'));
+    harxes.send({ text: 'terminal' });
+    await until('the question', () => waiting());
+    assert.equal(waiting().shown.call.title, 'Let the agent read your terminal?');
+    harxes.answer(waiting().id, 'yes');
+    await idle();
+    assert.ok(JSON.stringify(harxes.chat.log).includes('$ echo from-the-terminal  (exit code 0)\\nfrom-the-terminal'));
+    shell.dispose();
+    say('ok errors and terminal');
+
+    // A plan is commented on, sent back, and then built.
+    const setMode = (value) => harxes.agent.request('session/set_config_option', { sessionId: harxes.chat.id, configId: 'mode', value });
+    await setMode('plan');
+    await harxes.send({ text: 'plan something' });
+    assert.ok(harxes.chat.log.some((one) => one.type === 'plan'));
+    await harxes.openPlan(harxes.chat);
+    const controller = vscode.comments.createCommentController('t', 't');
+    const thread = controller.createCommentThread(harxes.chat.planUri, new vscode.Range(0, 0, 0, 0), []);
+    await vscode.commands.executeCommand('harxes.plan.comment', { thread, text: 'not like this' });
+    await vscode.commands.executeCommand('harxes.plan.send');
+    assert.ok(JSON.stringify(harxes.chat.log).includes('> You said: plan something\\nnot like this'));
+    await vscode.commands.executeCommand('harxes.plan.go');
+    assert.ok(JSON.stringify(harxes.chat.log).includes('The plan is approved'));
+    assert.equal(harxes.chat.options.find((one) => one.id === 'mode').currentValue, 'ask');
+    say('ok plan');
 
     // Two chats at once, one of them in a tab.
     const side = harxes.chat;

@@ -1742,6 +1742,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "harxes-core-domain",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tokio",

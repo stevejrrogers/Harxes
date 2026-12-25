@@ -341,6 +341,19 @@ function show(entry) {
           post('rewind', { checkpoint: entry.undo, undo: true });
         },
       }, 'Undo'));
+    case 'servers':
+      return note('warning', entry.text, el('button', { class: 'secondary', onclick: (event) => {
+        event.target.remove();
+        post('servers');
+      } }, 'Allow'), el('pre', { class: 'problems' }, entry.detail));
+    case 'plan': {
+      // Only the newest plan can be answered.
+      log.querySelector('.note.planned')?.remove();
+      const act = (action) => () => post('plan', { action });
+      return note('planned', 'The plan is ready',
+        el('button', { class: 'primary', onclick: act('go') }, 'Build it'),
+        el('button', { class: 'secondary', onclick: act('open') }, 'Comment on it'));
+    }
     case 'problems': {
       const count = entry.problems.length;
       const list = entry.problems.slice(0, 20).join('\n');
@@ -616,6 +629,9 @@ window.addEventListener('message', ({ data }) => {
       if (box) offerRewind(box, data.id);
       break;
     }
+    case 'planned':
+      log.querySelector('.note.planned')?.remove();
+      break;
     case 'focus':
       if (data.attach) {
         refused = undefined;

@@ -5,6 +5,8 @@ mod chat;
 #[allow(dead_code)]
 #[path = "../compose.rs"]
 mod compose;
+#[path = "../mcp.rs"]
+mod mcp;
 #[allow(dead_code)]
 #[path = "../copilot.rs"]
 mod copilot;
@@ -79,11 +81,12 @@ struct Notice {
 }
 
 /// Built-in slash commands: name, what it does, whether it takes text.
-const COMMANDS: [(&str, &str, bool); 12] = [
+const COMMANDS: [(&str, &str, bool); 13] = [
     ("new", "Start a new chat", false),
     ("plan", "Plan first: explore without editing", true),
     ("compact", "Summarize this chat to free up context", false),
     ("undo", "Take back your last message", false),
+    ("mcp", "MCP servers; /mcp allow starts the project's", true),
     (
         "rewind",
         "Put back all files the last message changed",
@@ -739,7 +742,12 @@ impl DesktopApp {
         if !COMMANDS.iter().any(|(known, _, _)| *known == name) {
             return false;
         }
-        if self.chat.busy() && matches!(name, "compact" | "undo" | "revert" | "rewind" | "plan") {
+        if self.chat.busy()
+            && matches!(
+                name,
+                "compact" | "undo" | "revert" | "rewind" | "mcp" | "plan"
+            )
+        {
             self.say("Stop the running reply first.");
             return true;
         }
@@ -765,6 +773,10 @@ impl DesktopApp {
                 None => self.say("Nothing to undo."),
             },
             "revert" => self.revert_file(),
+            "mcp" => {
+                let text = self.chat.mcp_command(argument);
+                self.say(text.replace("**", "").replace('`', ""));
+            }
             "rewind" => {
                 let result = self.chat.rewind();
                 self.say(&result);

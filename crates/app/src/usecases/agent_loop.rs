@@ -914,15 +914,28 @@ impl AgentLoop {
                     };
                 }
             }
-            // Feed tool calls + results back into the transcript. Independent
-            // calls in one turn run concurrently (results keep call order).
+            // Feed tool calls + results back into the transcript. Calls that
+            // only look run together; one that may change something waits for
+            // those before it, so an edit and its test can come in one step.
             let mut step = Message::assistant_with_tools(resp.tool_calls.clone());
             step.content = resp.content.clone();
             step.reasoning = resp.reasoning.clone();
             self.publish(&step);
             transcript.push(step);
-            let outputs =
-                futures_util::future::join_all(resp.tool_calls.iter().map(|call| async move {
+            let looks = |call: &ToolCall| {
+                use harxes_core_domain::domain::services::tool_protocol::ToolId;
+                match ToolId::parse(&call.name) {
+                    Some(ToolId::Bash | ToolId::Write | ToolId::Edit) => false,
+                    Some(_) => true,
+                    // Another program's tool may do anything.
+                    None => matches!(call.name.as_str(), "Fetch" | "WebSearch"),
+                }
+            };
+            for calls in resp
+                .tool_calls
+                .chunk_by(|one, next| looks(one) && looks(next))
+            {
+                let outputs = futures_util::future::join_all(calls.iter().map(|call| async move {
                     let output = self.execute_call(provider_id, model, call).await;
                     let text = harxes_core_domain::domain::services::tool_protocol::clip_output(
                         output.text,
@@ -933,7 +946,8 @@ impl AgentLoop {
                     message
                 }))
                 .await;
-            transcript.extend(outputs);
+                transcript.extend(outputs);
+            }
             // Count what subagents spent this round toward our own totals.
             {
                 use std::sync::atomic::Ordering;
@@ -1389,6 +1403,59 @@ mod tests {
             .find(|m| m.role == Role::Tool)
             .expect("subagent result fed back");
         assert_eq!(tool_msg.content, "sub report: 3 files");
+    }
+
+    #[tokio::test]
+    async fn commands_in_one_step_run_in_order() {
+        #[derive(Default)]
+        struct SlowFirst(Mutex<Vec<String>>);
+        #[async_trait::async_trait]
+        impl harxes_core_domain::ports::ShellPort for SlowFirst {
+            async fn run_command(
+                &self,
+                _wd: &str,
+                cmd: &str,
+            ) -> Result<CommandOutput, harxes_core_domain::ports::ShellError> {
+                self.0.lock().unwrap().push(format!("start {cmd}"));
+                if cmd == "one" {
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                }
+                self.0.lock().unwrap().push(format!("end {cmd}"));
+                Ok(CommandOutput {
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    exit_status: ShellExitStatus::Success,
+                })
+            }
+        }
+        let call = |command: &str| ToolCall {
+            id: command.into(),
+            name: "Bash".into(),
+            arguments: command.into(),
+        };
+        let script = vec![
+            AgentResponse {
+                content: String::new(),
+                usage: Default::default(),
+                reasoning: None,
+                tool_calls: vec![call("one"), call("two")],
+            },
+            AgentResponse::text("done", Default::default()),
+        ];
+        let shell = Arc::new(SlowFirst::default());
+        let a = AgentLoop::new(
+            Arc::new(FakeLlmScript(Mutex::new(script))),
+            shell.clone(),
+            Arc::new(FakeFs),
+        );
+        use crate::ports::AgentPort;
+        let pid = ProviderId::new("x").unwrap();
+        let go = Message::new(Role::User, "go");
+        AgentPort::continue_chat(&a, &pid, "m", &[], &go, &LoopLimits::default())
+            .await
+            .unwrap();
+        let log = shell.0.lock().unwrap().clone();
+        assert_eq!(log, ["start one", "end one", "start two", "end two"]);
     }
 
     #[tokio::test]

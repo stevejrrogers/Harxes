@@ -9,6 +9,7 @@ mod chat;
 mod compose;
 #[allow(dead_code)]
 mod copilot;
+mod mcp;
 mod md;
 mod steps;
 mod tui;

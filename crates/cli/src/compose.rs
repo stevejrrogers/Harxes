@@ -2,12 +2,16 @@
 //! resolving providers from both the static registry and on-disk config so
 //! custom/OpenAI-compatible endpoints (e.g. LiteLLM proxy) are supported.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::mcp;
 use harxes_app::ports::AgentPort;
 use harxes_app::services::provider_registry::{ProviderDescriptor, ProviderRegistry};
 use harxes_app::usecases::agent_loop::{AgentLoop, LoopLimits};
-use harxes_core_domain::ports::{ApiKeyPort, ConfigStorePort, LlmPort, SecretsVaultPort};
+use harxes_core_domain::ports::{
+    ApiKeyPort, ConfigStorePort, LlmPort, SecretsVaultPort, ToolBackendPort,
+};
 use harxes_core_domain::ports::{ProviderConfig, SandboxAccess, Verdict};
 use harxes_infra_auth::oauth::{LoginKey, Service};
 use harxes_infra_auth::EnvSecretsVault;
@@ -154,12 +158,11 @@ fn override_url(rp: ResolvedProvider, url: &str) -> ResolvedProvider {
     }
 }
 
-/// MCP server config: project-local `.harxes/mcp.json` wins over the global
-/// `~/.harxes/mcp.json`. One loader for every provider path.
-pub fn load_mcp_config() -> Option<harxes_infra_mcp::McpConfig> {
-    let project = std::path::Path::new(".harxes").join("mcp.json");
-    let global = std::path::Path::new(&default_config_dir()).join("mcp.json");
-    harxes_infra_mcp::load_config(&project).or_else(|| harxes_infra_mcp::load_config(&global))
+/// What an editor adds to the agent.
+#[derive(Clone, Default)]
+pub struct Extras {
+    pub backends: Vec<Arc<dyn ToolBackendPort>>,
+    pub servers: std::collections::HashMap<String, harxes_infra_mcp::McpServerConfig>,
 }
 
 /// OpenAI's own service gets its Responses API, also when an older config names
@@ -325,12 +328,21 @@ pub struct Wiring {
     pub approval_gate: Arc<ApprovalGate>,
     /// Permission decider behind the gate (carries the "always allow" list).
     pub decider: Arc<GateDecider>,
+    /// MCP servers and how they are doing.
+    pub mcp: BTreeMap<String, mcp::Entry>,
 }
 
 /// Assemble a fully-wired agent for the given (optional) provider id. The CLI
 /// receives the agent through the [`AgentPort`] abstraction, not a concrete type.
 pub fn assemble(cli_provider: Option<&str>, cli_base_url: Option<&str>) -> Result<Wiring, String> {
-    assemble_with_workspace(cli_provider, cli_base_url, None, true, false)
+    assemble_with_workspace(
+        cli_provider,
+        cli_base_url,
+        None,
+        true,
+        false,
+        &Extras::default(),
+    )
 }
 
 /// Assemble an agent with optional workspace scoping and tool permissions.
@@ -340,12 +352,19 @@ pub fn assemble_with_workspace(
     workspace: Option<&std::path::Path>,
     tools_enabled: bool,
     require_bash_approval: bool,
+    extras: &Extras,
 ) -> Result<Wiring, String> {
     let pid = match cli_provider {
         Some(p) => p.to_string(),
         None => default_provider_id(),
     };
     let mut rp = resolve_provider(&pid)?;
+    let current = std::env::current_dir().ok();
+    let mut mcp = if tools_enabled {
+        mcp::entries(workspace.or(current.as_deref()), &extras.servers)
+    } else {
+        BTreeMap::new()
+    };
     if pid == "copilot" {
         if cli_base_url.is_some() {
             return Err("GitHub Copilot does not support a custom API endpoint.".into());
@@ -374,6 +393,8 @@ pub fn assemble_with_workspace(
             approval_gate.clone(),
             decider.clone(),
             observer,
+            extras.backends.clone(),
+            mcp::allowed(&mcp),
         ));
         return Ok(Wiring {
             agent,
@@ -383,6 +404,7 @@ pub fn assemble_with_workspace(
             live,
             approval_gate,
             decider,
+            mcp,
         });
     }
     if let Some(url) = cli_base_url {
@@ -415,12 +437,21 @@ pub fn assemble_with_workspace(
         .with_write_approval(tools_enabled)
         .with_tool_hooks(config.all_hooks());
     agent_loop = agent_loop.with_tool_backend(Arc::new(harxes_infra_web::WebBackend::default()));
-    // MCP servers: ~/.harxes/mcp.json (and a project-local .harxes/mcp.json wins).
-    if let Some(cfg) = load_mcp_config() {
-        if !cfg.servers.is_empty() {
-            let backend = harxes_infra_mcp::McpBackend::connect(cfg);
-            agent_loop = agent_loop.with_tool_backend(Arc::new(backend));
+    for backend in &extras.backends {
+        agent_loop = agent_loop.with_tool_backend(backend.clone());
+    }
+    let servers = mcp::allowed(&mcp);
+    if !servers.servers.is_empty() {
+        let backend = harxes_infra_mcp::McpBackend::connect(servers);
+        for (name, state) in backend.status() {
+            if let Some(entry) = mcp.get_mut(&name) {
+                entry.state = match state {
+                    Ok(tools) => mcp::State::Ready(Some(tools)),
+                    Err(error) => mcp::State::Failed(error),
+                };
+            }
         }
+        agent_loop = agent_loop.with_tool_backend(Arc::new(backend));
     }
     let agent: Arc<dyn AgentPort> = Arc::new(
         // Each UI saves its own session, so the loop itself persists nothing.
@@ -436,6 +467,7 @@ pub fn assemble_with_workspace(
         live,
         approval_gate,
         decider,
+        mcp,
     })
 }
 

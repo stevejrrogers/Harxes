@@ -2,24 +2,28 @@
 //! (agentclientprotocol.com), version 1. Methods starting with `_harxes/` are
 //! our own additions, for signing in from the VS Code extension.
 
+mod editor;
 mod updates;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use base64::Engine as _;
 use harxes_core_domain::ports::{ConfigStorePort, HarxesConfig, SessionStorePort, EFFORT_LEVELS};
 use harxes_infra_auth::{oauth, EnvSecretsVault};
 use harxes_infra_fs::checkpoints::Checkpoints;
+use harxes_infra_mcp::McpServerConfig;
 use harxes_infra_session::{JsonConfigStore, JsonSessionStore};
 use serde_json::{json, Value};
 
 use crate::chat::{Chat, Env, TurnEvent, TurnOutcome};
 use crate::compose::{self, PermissionMode, RequestKind};
 use crate::copilot::{self, LoginUpdate};
+use crate::mcp::{self, Scope};
 use crate::{steps, workflow};
 use updates::Sent;
 
@@ -84,7 +88,8 @@ struct Server {
     sessions: BTreeMap<String, Session>,
     events: (mpsc::Sender<TurnEvent>, mpsc::Receiver<TurnEvent>),
     background: (mpsc::Sender<Background>, mpsc::Receiver<Background>),
-    next_id: u64,
+    /// Tool calls the editor is working on.
+    editor: editor::Waiting,
     initialized: bool,
     /// The client is our extension and knows the `_harxes/` messages.
     ours: bool,
@@ -167,7 +172,7 @@ impl Server {
             sessions: BTreeMap::new(),
             events: mpsc::channel(),
             background: mpsc::channel(),
-            next_id: 1,
+            editor: Default::default(),
             initialized: false,
             ours: false,
             notices: false,
@@ -175,9 +180,9 @@ impl Server {
         })
     }
 
-    fn next_id(&mut self) -> u64 {
-        self.next_id += 1;
-        self.next_id
+    fn next_id(&self) -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
     }
 
     // ---- Messages from the editor ----
@@ -285,6 +290,28 @@ impl Server {
                 Ok(json!({ "checkpoints": points.map_or(Vec::new(), |points| points.list(id)) }))
             }
             "_harxes/changes" => self.changes(params),
+            "_harxes/mcp" => self.mcp(params),
+            "_harxes/mcp_allow" => {
+                let project = self.project(params)?;
+                mcp::trust(&project).map_err(|error| (INTERNAL, error))?;
+                self.reconnect(params)
+            }
+            "_harxes/mcp_save" => {
+                let project = self.project(params)?;
+                let scope = match text(params, "scope")? {
+                    "project" => Scope::Project,
+                    "user" => Scope::User,
+                    other => return Err((BAD_PARAMS, format!("no scope {other}"))),
+                };
+                let server = Some(&params["server"]).filter(|server| !server.is_null());
+                let server = server.map(|server| serde_json::from_value(server.clone()));
+                let server = server
+                    .transpose()
+                    .map_err(|e| (BAD_PARAMS, e.to_string()))?;
+                mcp::save(scope, Some(&project), text(params, "name")?, server)
+                    .map_err(|error| (BAD_PARAMS, error))?;
+                self.reconnect(params)
+            }
             "_harxes/restore" => self.restore(params),
             _ => Err((NO_METHOD, format!("unknown method {method}"))),
         }
@@ -302,6 +329,7 @@ impl Server {
             "agentCapabilities": {
                 "loadSession": true,
                 "promptCapabilities": { "image": true, "embeddedContext": true },
+                "mcpCapabilities": { "http": true },
                 "sessionCapabilities": { "list": {}, "delete": {}, "resume": {}, "close": {} },
             },
             "authMethods": [
@@ -335,6 +363,13 @@ impl Server {
         chat.provider_id = compose::default_provider_id();
         if config.active_provider.as_deref() == Some(chat.provider_id.as_str()) {
             chat.model = config.active_model.unwrap_or_default();
+        }
+        chat.extras.servers = editor_servers(&params["mcpServers"]);
+        if self.ours {
+            // The chat may take the id of a saved one later; the editor needs
+            // none, since it answers for the whole window.
+            let tools = editor::EditorTools::new(self.editor.clone());
+            chat.extras.backends = vec![Arc::new(tools)];
         }
         let id = chat.id.clone();
         let session = Session {
@@ -426,6 +461,14 @@ impl Server {
         if let Some(reason) = &session.refused {
             self.notice(id, "warning", reason);
         }
+        if session.chat.waiting_servers() {
+            if self.ours {
+                notify("_harxes/mcp_waiting", json!({ "sessionId": id }));
+            } else {
+                let how = "This project wants to start MCP servers. Allow them with /mcp allow in the Harxes terminal app.";
+                self.notice(id, "warning", how);
+            }
+        }
     }
 
     fn notice(&self, id: &str, severity: &str, title: &str) {
@@ -453,6 +496,43 @@ impl Server {
             Some(info)
         });
         json!({ "sessions": found.take(MOST).collect::<Vec<_>>() })
+    }
+
+    fn project(&mut self, params: &Value) -> Result<PathBuf, Refusal> {
+        let chat = &self.session(text(params, "sessionId")?)?.chat;
+        let project = chat.project().map(Path::to_path_buf);
+        project.ok_or_else(|| (NOT_FOUND, "There is no project".into()))
+    }
+
+    /// Start the agent again with other servers.
+    fn reconnect(&mut self, params: &Value) -> Result<Value, Refusal> {
+        let id = text(params, "sessionId")?;
+        if self.session(id)?.chat.busy() {
+            let text = "Saved. It takes effect in the next chat, since this one is replying";
+            return Err((BAD_PARAMS, text.into()));
+        }
+        self.connect(id);
+        self.mcp(params)
+    }
+
+    fn mcp(&mut self, params: &Value) -> Result<Value, Refusal> {
+        let chat = &self.session(text(params, "sessionId")?)?.chat;
+        let entries = chat.engine.iter().flat_map(|engine| engine.mcp.values());
+        let servers = entries.map(|entry| {
+            let (state, tools, error) = match &entry.state {
+                mcp::State::Ready(tools) => ("ready", *tools, None),
+                mcp::State::Failed(error) => ("failed", None, Some(error)),
+                mcp::State::Waiting => ("waiting", None, None),
+            };
+            let scope = match entry.scope {
+                Scope::User => "user",
+                Scope::Project => "project",
+                Scope::Editor => "editor",
+            };
+            json!({ "name": entry.name, "scope": scope, "target": entry.target(),
+                    "state": state, "tools": tools, "error": error })
+        });
+        Ok(json!({ "servers": servers.collect::<Vec<_>>() }))
     }
 
     /// Files that differ from a checkpoint, by default the chat's first.
@@ -861,6 +941,9 @@ impl Server {
     /// The editor answered one of our requests.
     fn answered(&mut self, message: &Value) {
         let request = message["id"].as_u64();
+        if editor::answered(&self.editor, message) {
+            return;
+        }
         let found = self
             .sessions
             .iter_mut()
@@ -1048,6 +1131,40 @@ impl Server {
             }
         }
     }
+}
+
+/// The servers an editor brings along.
+fn editor_servers(list: &Value) -> HashMap<String, McpServerConfig> {
+    let pairs = |value: &Value| {
+        let one = |pair: &Value| {
+            let part = |key: &str| pair[key].as_str().map(str::to_string);
+            Some((part("name")?, part("value")?))
+        };
+        value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(one)
+            .collect()
+    };
+    let list = list.as_array().into_iter().flatten();
+    list.filter_map(|server| {
+        let args = server["args"].as_array().into_iter().flatten();
+        let config = McpServerConfig {
+            command: server["command"].as_str().unwrap_or_default().into(),
+            args: args
+                .filter_map(|arg| arg.as_str().map(str::to_string))
+                .collect(),
+            env: pairs(&server["env"]),
+            url: server["url"].as_str().map(str::to_string),
+            headers: pairs(&server["headers"]),
+        };
+        // Older remote servers answer on a second connection, which we lack.
+        let known = server["type"] != "sse" && (config.url.is_some() || !config.command.is_empty());
+        let name = server["name"].as_str()?.replace("__", "_");
+        known.then_some((name, config))
+    })
+    .collect()
 }
 
 /// The message in `blocks`; other content is attached to the chat.

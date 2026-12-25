@@ -15,6 +15,8 @@ http.createServer((request, response) => {
     let delta = { content: `You said: ${text}` };
     if (last.role === 'tool') delta = { content: `Result: ${text}` };
     else if (text.startsWith('edit')) delta = call('Edit', { path: 'a.txt', old_string: 'one', new_string: 'two' });
+    else if (text.startsWith('check')) delta = call('Problems', {});
+    else if (text.startsWith('terminal')) delta = call('Terminal', {});
     else if (text.startsWith('run')) delta = call('Bash', { command: 'touch made && sleep 30' });
     const events = [{ choices: [{ delta }] }, { choices: [], usage: { prompt_tokens: 10, completion_tokens: 2 } }];
     response.end(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('') + 'data: [DONE]\n\n');

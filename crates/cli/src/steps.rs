@@ -23,6 +23,9 @@ pub fn replaced(call: &ToolCall, later: &[Message]) -> bool {
         .is_some_and(|last| last.id != call.id)
 }
 
+/// Asked before the agent sees what the user did in the terminal.
+pub const TERMINAL_QUESTION: &str = "read the terminal";
+
 /// Heading and body for an approval request. Anything unrecognised is shown
 /// verbatim, so no part of what is being approved can go missing.
 pub fn describe_approval(description: &str) -> (String, String) {
@@ -50,6 +53,10 @@ pub fn describe_approval(description: &str) -> (String, String) {
     if let Some(url) = description.strip_prefix("fetch ") {
         return ("Open this page?".into(), url.into());
     }
+    if description == TERMINAL_QUESTION {
+        let what = "The latest commands in VS Code's terminal and what they printed.";
+        return ("Let the agent read your terminal?".into(), what.into());
+    }
     if let Some(host) = description.strip_prefix("connect to ") {
         return ("Let this command connect?".into(), host.into());
     }
@@ -73,6 +80,7 @@ pub fn allow_subject(key: &str) -> String {
     }
     match key.strip_prefix("web:") {
         Some(site) => format!("pages on {site}"),
+        None if key == "Terminal" => "reading the terminal".into(),
         None if key == "WebSearch" => "web searches".into(),
         None => key.into(),
     }

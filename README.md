@@ -20,7 +20,7 @@ cargo build --release
 | Session replay & fork | `harxes --replay <id>` steps through a session; `f` forks at any step into a resumable session. |
 | Parallel tools & subagents | Tool calls in one turn run concurrently; the `Agent` tool spawns isolated subagents that inherit the remaining budget. |
 | Web | `Fetch` reads a page as text and `WebSearch` searches without a key. Both ask first; allow a site once or always. |
-| MCP | `.harxes/mcp.json` (or `~/.harxes/mcp.json`) plugs stdio MCP servers into every provider path, Copilot included. Each tool asks before it runs. |
+| MCP | `.harxes/mcp.json` (or `~/.harxes/mcp.json`) plugs MCP servers, local or remote, into every provider path, Copilot included. A project's own servers start only after `/mcp allow`, and each tool asks before it runs. |
 | Hooks | `hooks.pre_tool` / `hooks.post_tool` in config, each a list of `{"matcher": "Edit\|Write", "command": "..."}`. A failing pre-hook blocks the tool; what a failing post-hook prints goes to the model. |
 | Command rules | `allowed_commands` and `denied_commands` take patterns such as `git push *`. Denied always wins, but it only sees commands written plainly. |
 | Skills & commands | `.harxes/skills/<name>/SKILL.md` (progressive disclosure) and `.harxes/commands/<name>.md` → `/name args`. |
@@ -55,7 +55,9 @@ The terminal and the desktop app share chats, settings and behaviour.
 On macOS and Linux (with `bubblewrap` installed) a command that would need your
 approval is tried in a sandbox first, and you are asked only when it needs more:
 
-- no network, and no access to the keychain, clipboard or other programs;
+- on macOS a program that uses `HTTPS_PROXY` (most do) reaches a site once you
+  allow it, and nothing else; on Linux there is no network at all;
+- no access to the keychain, clipboard or other programs;
 - your home folder is hidden except for the project and installed toolchains,
   and variables that look like keys or tokens are removed;
 - in "Ask first" and "Plan" nothing can be written; in "Accept edits" only the
@@ -86,8 +88,7 @@ themselves. The command is `harxes-cli --acp`; in Zed's settings:
 { "agent_servers": { "Harxes": { "type": "custom", "command": "/path/to/harxes-cli", "args": ["--acp"] } } }
 ```
 
-MCP servers come from `.harxes/mcp.json`; those an editor offers are not used
-yet.
+MCP servers an editor offers are used too.
 
 ## Configuration
 

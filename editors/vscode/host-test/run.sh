@@ -1,8 +1,11 @@
 #!/bin/sh
-# Tests the extension in a VS Code window of its own. CODE names the program.
+# Tests the extension in a VS Code window of its own. CODE names the program,
+# BUILD the kind of harxes-cli to use.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 code=${CODE:-code}
+PATH="$here/../../../target/${BUILD:-debug}:$PATH"
+export PATH
 work=$(mktemp -d "${TMPDIR:-/tmp}/hxv.XXXX")
 mkdir "$work/home" "$work/project"
 node "$here/model.js" > "$work/port" &

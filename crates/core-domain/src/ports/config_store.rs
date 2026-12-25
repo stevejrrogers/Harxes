@@ -56,6 +56,10 @@ pub struct HarxesConfig {
     /// Try commands in a sandbox before asking about them. On unless false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<bool>,
+    /// Projects whose MCP servers may start: the path of the file that names
+    /// them, and its text when that was allowed.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub trusted_mcp: std::collections::BTreeMap<String, String>,
     /// How hard the model thinks: low, medium, high, xhigh or max. The
     /// model's own default when missing.
     #[serde(default)]
