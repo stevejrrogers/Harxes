@@ -35,6 +35,11 @@ pub trait PermissionDecider: Send + Sync {
     fn sandbox(&self, _command: &str) -> Option<super::SandboxAccess> {
         None
     }
+    /// Whether a command in the sandbox may connect to `host`, which includes
+    /// the port unless it is the usual one.
+    fn decide_host(&self, _host: &str) -> bool {
+        false
+    }
     /// Called before an external tool (MCP, web) runs. Refused unless the
     /// caller knows how to ask.
     fn decide_tool(&self, _approval: &super::ToolApproval) -> bool {

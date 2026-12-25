@@ -390,7 +390,6 @@ pub fn assemble_with_workspace(
     }
     let config = JsonConfigStore::new(default_config_dir()).load();
     let llm = build_llm(&rp, config.reasoning_effort.clone())?;
-    let shell = Arc::new(TokioCommandShell::new(120));
     let fsys: Arc<dyn harxes_core_domain::ports::FileSystemPort> = match workspace {
         Some(path) => Arc::new(WorkspaceFileSystem::new(path).map_err(|error| error.to_string())?),
         None => Arc::new(HostFileSystem),
@@ -404,6 +403,7 @@ pub fn assemble_with_workspace(
     };
     let approval_gate = Arc::new(ApprovalGate::default());
     let decider = Arc::new(GateDecider::new(approval_gate.clone()));
+    let shell = Arc::new(TokioCommandShell::new(120).with_network(decider.clone()));
     let mut agent_loop = AgentLoop::new(llm, shell, fsys)
         .with_working_directory(workspace.unwrap_or_else(|| std::path::Path::new(".")))
         .with_tools_enabled(tools_enabled)
@@ -818,6 +818,14 @@ impl harxes_core_domain::ports::PermissionDecider for GateDecider {
             (true, None) => Verdict::Accepted,
             (true, Some(text)) => Verdict::Revised(text),
         }
+    }
+    fn decide_host(&self, host: &str) -> bool {
+        let key = format!("net:{host}");
+        let known = self.allowed_commands.lock().unwrap().contains(&key);
+        known
+            || self
+                .gate
+                .request_with_command(&format!("connect to {host}"), Some(key))
     }
     fn decide_tool(&self, approval: &harxes_core_domain::ports::ToolApproval) -> bool {
         let key = &approval.allow_key;

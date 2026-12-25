@@ -26,6 +26,9 @@ async fn nothing_changes_and_nothing_leaves_without_approval() {
     let useful = "cat a.txt | tr a-z A-Z; f=$TMPDIR/f && echo x > $f && cat $f; ls / >/dev/null";
     let output = run(&folder, read, useful).await;
     assert_eq!(output.stdout, "HELLO\nx\n", "{}", output.stderr);
+    let compile = "echo 'int main(){return 7;}' > $TMPDIR/m.c && cc $TMPDIR/m.c -o $TMPDIR/m; $TMPDIR/m; echo $?";
+    let output = run(&folder, read, compile).await;
+    assert_eq!(output.stdout, "7\n", "{}", output.stderr);
 
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = server.local_addr().unwrap().port();
@@ -96,5 +99,58 @@ async fn secrets_in_the_environment_stay_out() {
     let output = run(&folder, SandboxAccess::ReadOnly, "env").await;
     assert!(output.stdout.contains("PATH="));
     assert!(!output.stdout.contains("HX_TEST_TOKEN"));
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// Allows one host, and counts the questions.
+struct Only(&'static str, std::sync::atomic::AtomicUsize);
+
+impl harxes_core_domain::ports::PermissionDecider for Only {
+    fn decide_write(&self, _: &str) -> bool {
+        false
+    }
+    fn decide_bash(&self, _: &str) -> bool {
+        false
+    }
+    fn decide_host(&self, host: &str) -> bool {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Longer than the command itself may take.
+        std::thread::sleep(std::time::Duration::from_millis(2500));
+        host.starts_with(self.0)
+    }
+}
+
+#[tokio::test]
+async fn only_allowed_hosts_are_reached_and_asked_about_once() {
+    use std::io::{Read, Write};
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut stream in server.incoming().flatten() {
+            let _ = stream.read(&mut [0; 2048]);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi");
+        }
+    });
+    let folder = project("net");
+    let decider = std::sync::Arc::new(Only("127.0.0.1:", Default::default()));
+    let shell = TokioCommandShell::new(2).with_network(decider.clone());
+    let place = folder.to_string_lossy();
+    let run = |command: String| {
+        let (shell, place) = (shell.clone(), place.to_string());
+        async move {
+            let tried = shell.run_sandboxed(&place, &command, SandboxAccess::ReadOnly);
+            tried.await.unwrap().unwrap()
+        }
+    };
+    let twice =
+        format!("curl -sS http://127.0.0.1:{port}/a & curl -sS http://127.0.0.1:{port}/b; wait");
+    let output = run(twice).await;
+    assert_eq!(output.stdout, "hihi", "{}", output.stderr);
+    assert_eq!(decider.1.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let output = run("curl -sS http://example.com".into()).await;
+    assert!(output.stdout.contains("did not allow"), "{}", output.stdout);
+    // Around the proxy there is no way.
+    let output = run(format!("curl -sS --noproxy '*' http://127.0.0.1:{port}/")).await;
+    assert!(!output.is_success());
     std::fs::remove_dir_all(folder).unwrap();
 }

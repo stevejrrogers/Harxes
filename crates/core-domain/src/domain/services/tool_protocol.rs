@@ -186,14 +186,14 @@ pub fn clip_output(output: String) -> String {
     )
 }
 
-pub const BASH_DESCRIPTION: &str = "Run a shell command in the project and capture its output. It may first run in a sandbox without network, where the home folder is hidden and writing is limited.";
+pub const BASH_DESCRIPTION: &str = "Run a shell command in the project and capture its output. It may first run in a sandbox where the home folder is hidden, writing is limited, and only programs that use HTTPS_PROXY reach the network.";
 
 pub fn bash_parameters() -> serde_json::Value {
     serde_json::json!({
         "type": "object",
         "properties": {
             "command": { "type": "string" },
-            "unrestricted": { "type": "boolean", "description": "Skip the sandbox, which can mean asking the user. Only for a command that needs the network, writes outside the project, or was stopped by the sandbox." }
+            "unrestricted": { "type": "boolean", "description": "Skip the sandbox, which can mean asking the user. Only for a command that cannot use the proxy, writes outside the project, or was stopped by the sandbox." }
         },
         "required": ["command"],
         "additionalProperties": false

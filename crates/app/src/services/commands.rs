@@ -79,8 +79,8 @@ fn note(output: &CommandOutput, access: SandboxAccess) -> Option<&'static str> {
         return None;
     }
     Some(match access {
-        SandboxAccess::ReadOnly => "[ran in a sandbox: no network, nothing can be written. If that is why it failed, run it again with unrestricted: true]",
-        SandboxAccess::WriteProject => "[ran in a sandbox: no network, writes only inside the project. If that is why it failed, run it again with unrestricted: true; what it already did stays done]",
+        SandboxAccess::ReadOnly => "[ran in a sandbox: network only through the proxy in HTTPS_PROXY, nothing can be written. If that is why it failed, run it again with unrestricted: true]",
+        SandboxAccess::WriteProject => "[ran in a sandbox: network only through the proxy in HTTPS_PROXY, writes only inside the project. If that is why it failed, run it again with unrestricted: true; what it already did stays done]",
     })
 }
 

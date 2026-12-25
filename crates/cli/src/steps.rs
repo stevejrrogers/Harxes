@@ -50,6 +50,9 @@ pub fn describe_approval(description: &str) -> (String, String) {
     if let Some(url) = description.strip_prefix("fetch ") {
         return ("Open this page?".into(), url.into());
     }
+    if let Some(host) = description.strip_prefix("connect to ") {
+        return ("Let this command connect?".into(), host.into());
+    }
     if let Some(query) = description.strip_prefix("search the web for ") {
         return ("Search the web?".into(), query.into());
     }
@@ -65,6 +68,9 @@ pub fn shown_output(output: &str) -> &str {
 
 /// What an "always allow" answer covers, in words.
 pub fn allow_subject(key: &str) -> String {
+    if let Some(host) = key.strip_prefix("net:") {
+        return format!("connections to {host}");
+    }
     match key.strip_prefix("web:") {
         Some(site) => format!("pages on {site}"),
         None if key == "WebSearch" => "web searches".into(),

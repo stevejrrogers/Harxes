@@ -1,4 +1,4 @@
-//! Limits what a command can reach: no network, nothing of the user's home
+//! Limits what a command can reach: no network but through our proxy, nothing of the user's home
 //! beyond the project and the tools installed there, and writes only where
 //! they are allowed. Uses Seatbelt on macOS and bubblewrap on Linux.
 
@@ -58,6 +58,10 @@ const PROTECTED: [&str; 8] = [
     ".envrc",
 ];
 
+/// Whether a command inside can reach a proxy outside. On Linux it has a
+/// network of its own, with nothing in it.
+pub const CAN_PROXY: bool = cfg!(target_os = "macos");
+
 /// A folder for temporary files that goes away with the command.
 pub struct Scratch(PathBuf);
 
@@ -85,7 +89,11 @@ impl Drop for Scratch {
 /// The command to start instead of a plain shell. None when this computer has
 /// no sandbox, or the project is not something that can be told apart from
 /// the rest of the home folder.
-pub fn command(folder: &str, access: SandboxAccess) -> Option<(tokio::process::Command, Scratch)> {
+pub fn command(
+    folder: &str,
+    access: SandboxAccess,
+    proxy: Option<u16>,
+) -> Option<(tokio::process::Command, Scratch)> {
     let folder = Path::new(folder).canonicalize().ok()?;
     let home = PathBuf::from(std::env::var_os("HOME")?)
         .canonicalize()
@@ -94,13 +102,24 @@ pub fn command(folder: &str, access: SandboxAccess) -> Option<(tokio::process::C
         return None;
     }
     let scratch = Scratch::new().ok()?;
-    let mut command = platform(&folder, &home, &scratch.0, access)?;
+    let mut command = platform(&folder, &home, &scratch.0, access, proxy)?;
     for (name, _) in std::env::vars_os() {
         if is_secret(&name.to_string_lossy()) {
             command.env_remove(name);
         }
     }
     command.env("TMPDIR", &scratch.0);
+    for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"] {
+        command.env_remove(name).env_remove(name.to_lowercase());
+        if let (Some(port), true) = (proxy, name != "NO_PROXY") {
+            let address = format!("http://127.0.0.1:{port}");
+            command
+                .env(name, &address)
+                .env(name.to_lowercase(), address);
+        }
+    }
+    // Node asks for the proxy only when told to.
+    command.env("NODE_USE_ENV_PROXY", "1");
     Some((command, scratch))
 }
 
@@ -135,6 +154,7 @@ fn platform(
     home: &Path,
     scratch: &Path,
     access: SandboxAccess,
+    proxy: Option<u16>,
 ) -> Option<tokio::process::Command> {
     // Everything not named is refused, such as the keychain, the clipboard,
     // and asking another program to do the work.
@@ -148,6 +168,7 @@ fn platform(
 (allow ipc-posix-sem)
 (allow mach-lookup
   (global-name "com.apple.system.opendirectoryd.libinfo")
+  (global-name "com.apple.system.opendirectoryd.membership")
   (global-name "com.apple.system.logger")
   (global-name "com.apple.system.notification_center")
   (global-name "com.apple.bsd.dirhelper"))
@@ -171,6 +192,10 @@ fn platform(
             "(allow file-read* (subpath (param \"R{index}\")))\n"
         ));
         paths.push((format!("R{index}"), path));
+    }
+    if let Some(port) = proxy {
+        let rule = format!("(allow network-outbound (remote tcp \"localhost:{port}\"))\n");
+        rules.push_str(&rule);
     }
     if access == SandboxAccess::WriteProject {
         rules.push_str("(allow file-write* (subpath (param \"FOLDER\")))\n");
@@ -201,6 +226,7 @@ fn platform(
     home: &Path,
     scratch: &Path,
     access: SandboxAccess,
+    _proxy: Option<u16>,
 ) -> Option<tokio::process::Command> {
     let program = ["/usr/bin/bwrap", "/usr/local/bin/bwrap", "/bin/bwrap"]
         .into_iter()
@@ -232,7 +258,13 @@ fn platform(
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn platform(_: &Path, _: &Path, _: &Path, _: SandboxAccess) -> Option<tokio::process::Command> {
+fn platform(
+    _: &Path,
+    _: &Path,
+    _: &Path,
+    _: SandboxAccess,
+    _: Option<u16>,
+) -> Option<tokio::process::Command> {
     None
 }
 

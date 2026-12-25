@@ -661,6 +661,8 @@ impl ToolHandler for WorkspaceTools {
 }
 
 pub struct CopilotAgent {
+    /// Kept, since it knows which hosts the user has allowed.
+    shell: TokioCommandShell,
     token: Option<String>,
     workspace: Option<PathBuf>,
     approval_gate: Arc<crate::compose::ApprovalGate>,
@@ -890,7 +892,9 @@ impl CopilotAgent {
         decider: Arc<crate::compose::GateDecider>,
         observer: Arc<dyn ToolObserver>,
     ) -> Self {
+        let shell = TokioCommandShell::new(120).with_network(decider.clone());
         Self {
+            shell,
             token,
             workspace,
             approval_gate,
@@ -1042,7 +1046,7 @@ impl CopilotAgent {
                 fs: WorkspaceFileSystem::new(workspace).map_err(|error| {
                     copilot_request_error(format!("could not open workspace: {error}"))
                 })?,
-                shell: TokioCommandShell::new(120),
+                shell: self.shell.clone(),
                 web: Default::default(),
                 images: ImageStore::new(crate::compose::default_config_dir()),
                 hooks: ToolHooks::new(
