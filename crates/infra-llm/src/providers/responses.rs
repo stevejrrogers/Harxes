@@ -46,13 +46,18 @@ impl ResponsesClient {
         messages: &[Message],
         tools: &[ToolSpec],
     ) -> Result<reqwest::Response, LlmError> {
+        // A ChatGPT plan takes tools in groups only, and always sends the
+        // reasoning along.
+        let grouped = provider.as_str() == "chatgpt";
         let mut request = json!({
             "model": model,
-            "input": input_items(messages, true),
+            "input": input_items(messages, true, grouped),
             "store": false,
             "stream": true,
-            "include": ["reasoning.encrypted_content"],
         });
+        if !grouped {
+            request["include"] = json!(["reasoning.encrypted_content"]);
+        }
         let system: Vec<&str> = messages
             .iter()
             .filter(|message| message.role == Role::System)
@@ -62,7 +67,11 @@ impl ResponsesClient {
             request["instructions"] = system.join("\n\n").into();
         }
         if !tools.is_empty() {
-            request["tools"] = tools.iter().map(tool_definition).collect();
+            request["tools"] = if grouped {
+                tool_groups(tools)
+            } else {
+                tools.iter().map(tool_definition).collect()
+            };
         }
         if let Some(level) = self.effort.for_model(model) {
             request["reasoning"] = json!({ "effort": level });
@@ -91,7 +100,7 @@ impl ResponsesClient {
             {
                 // Such as reasoning written by another model or account.
                 replayed = false;
-                request["input"] = input_items(messages, false).into();
+                request["input"] = input_items(messages, false, grouped).into();
             } else {
                 return Err(error);
             }
@@ -110,6 +119,45 @@ fn tool_definition(tool: &ToolSpec) -> Value {
     })
 }
 
+/// The group a tool goes in: one for each MCP server, and a few of our own,
+/// as OpenAI advises fewer than ten tools in each.
+fn group_of(tool: &str) -> &str {
+    if let Some(rest) = tool.strip_prefix("mcp__") {
+        let server = rest.find("__").unwrap_or(rest.len());
+        return &tool[..tool.len() - rest.len() + server];
+    }
+    match tool {
+        "Fetch" | "WebSearch" => "web",
+        _ => "workspace",
+    }
+}
+
+fn tool_groups(tools: &[ToolSpec]) -> Value {
+    let mut groups: Vec<(&str, Vec<Value>)> = Vec::new();
+    for tool in tools {
+        let name = group_of(&tool.id);
+        let definition = tool_definition(tool);
+        match groups.iter_mut().find(|(group, _)| *group == name) {
+            Some((_, members)) => members.push(definition),
+            None => groups.push((name, vec![definition])),
+        }
+    }
+    let group = |(name, members): (&str, Vec<Value>)| {
+        let description = match name {
+            "workspace" => "Work on the user's project: files, commands, subagents and the plan.",
+            "web" => "Search the web and read pages.",
+            _ => "Tools from an MCP server the user connected.",
+        };
+        json!({
+            "type": "namespace",
+            "name": name,
+            "description": description,
+            "tools": members,
+        })
+    };
+    groups.into_iter().map(group).collect()
+}
+
 /// A reply's own output items, when it came from this API with reasoning.
 fn replay_items(message: &Message) -> Option<Vec<Value>> {
     let items: Vec<Value> = serde_json::from_str(message.reasoning.as_deref()?).ok()?;
@@ -117,7 +165,7 @@ fn replay_items(message: &Message) -> Option<Vec<Value>> {
     ours.then_some(items)
 }
 
-fn input_items(messages: &[Message], replay: bool) -> Vec<Value> {
+fn input_items(messages: &[Message], replay: bool, grouped: bool) -> Vec<Value> {
     let mut items = Vec::new();
     for message in messages {
         match message.role {
@@ -141,12 +189,16 @@ fn input_items(messages: &[Message], replay: bool) -> Vec<Value> {
                     items.push(json!({ "role": "assistant", "content": message.content }));
                 }
                 items.extend(message.tool_calls.iter().map(|call| {
-                    json!({
+                    let mut item = json!({
                         "type": "function_call",
                         "call_id": call.id,
                         "name": call.name,
                         "arguments": call.arguments,
-                    })
+                    });
+                    if grouped {
+                        item["namespace"] = group_of(&call.name).into();
+                    }
+                    item
                 }));
             }
         }
@@ -341,13 +393,62 @@ mod tests {
             Message::assistant_with_tools(reply.tool_calls).with_reasoning(reply.reasoning);
         step.content = reply.content;
         let history = [step, Message::tool_result("call_1", "text")];
-        let sent = input_items(&history, true);
+        let sent = input_items(&history, true, false);
         assert_eq!(sent[..3], items.as_array().unwrap()[..]);
         assert_eq!(sent[3]["type"], "function_call_output");
         // Without the reasoning, the same step is built from its parts.
-        let plain = input_items(&history, false);
+        let plain = input_items(&history, false, false);
         assert_eq!(plain[0], json!({"role":"assistant","content":"Looking."}));
         assert_eq!(plain[1]["call_id"], "call_1");
+        assert!(plain[1].get("namespace").is_none());
+        let grouped = input_items(&history, false, true);
+        assert_eq!(grouped[1]["namespace"], "workspace");
+    }
+
+    #[test]
+    fn a_chatgpt_plan_gets_its_tools_in_groups() {
+        let names = [
+            "Read",
+            "Fetch",
+            "Bash",
+            "mcp__git_hub__open",
+            "mcp__git_hub__close",
+        ];
+        let tools = names.map(|name| ToolSpec::new(name, "Does it."));
+        let groups = tool_groups(&tools);
+        let shape: Vec<(&str, Vec<&str>)> = groups
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|group| {
+                assert_eq!(group["type"], "namespace");
+                assert!(!group["description"].as_str().unwrap().is_empty());
+                let tools = group["tools"].as_array().unwrap().iter();
+                let names = tools.map(|tool| tool["name"].as_str().unwrap());
+                (group["name"].as_str().unwrap(), names.collect())
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                ("workspace", vec!["Read", "Bash"]),
+                ("web", vec!["Fetch"]),
+                (
+                    "mcp__git_hub",
+                    vec!["mcp__git_hub__open", "mcp__git_hub__close"]
+                ),
+            ]
+        );
+        // The name comes back without its group, and the group stays for replay.
+        let call = json!({"type":"function_call","call_id":"c","name":"Read",
+            "namespace":"workspace","arguments":"{}"});
+        let output = json!([{"type":"reasoning","encrypted_content":"x"}, call]);
+        let end = json!({"type":"response.completed",
+            "response":{"status":"completed","output":output}});
+        let reply = read(&[end]).0.unwrap();
+        assert_eq!(reply.tool_calls[0].name, "Read");
+        let step = Message::assistant_with_tools(reply.tool_calls).with_reasoning(reply.reasoning);
+        assert_eq!(input_items(&[step], true, true)[1], call);
     }
 
     #[test]
@@ -369,7 +470,7 @@ mod tests {
         let message = Message::new(Role::Assistant, "hi")
             .with_reasoning(Some(r#"[{"type":"thinking","thinking":""}]"#.into()));
         assert_eq!(
-            input_items(&[message], true),
+            input_items(&[message], true, false),
             [json!({"role":"assistant","content":"hi"})]
         );
     }

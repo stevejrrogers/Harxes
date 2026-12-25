@@ -42,6 +42,9 @@ async fn checked(
     }
     match status {
         429 => Err(limited),
+        // ChatGPT says so when, for one, it does not serve the region; a new
+        // sign-in would not help.
+        403 if provider.as_str() == "chatgpt" => Err(LlmError::Request(refusal(status, &body))),
         401 | 403 => Err(LlmError::Auth {
             provider: provider.clone(),
         }),
