@@ -120,15 +120,16 @@ fn tool_definition(tool: &ToolSpec) -> Value {
 }
 
 /// The group a tool goes in: one for each MCP server, and a few of our own,
-/// as OpenAI advises fewer than ten tools in each.
+/// as OpenAI advises fewer than ten tools in each. Plain names such as `web`
+/// are reserved.
 fn group_of(tool: &str) -> &str {
     if let Some(rest) = tool.strip_prefix("mcp__") {
         let server = rest.find("__").unwrap_or(rest.len());
         return &tool[..tool.len() - rest.len() + server];
     }
     match tool {
-        "Fetch" | "WebSearch" => "web",
-        _ => "workspace",
+        "Fetch" | "WebSearch" => "harxes_web",
+        _ => "harxes_workspace",
     }
 }
 
@@ -144,8 +145,10 @@ fn tool_groups(tools: &[ToolSpec]) -> Value {
     }
     let group = |(name, members): (&str, Vec<Value>)| {
         let description = match name {
-            "workspace" => "Work on the user's project: files, commands, subagents and the plan.",
-            "web" => "Search the web and read pages.",
+            "harxes_workspace" => {
+                "Work on the user's project: files, commands, subagents and the plan."
+            }
+            "harxes_web" => "Search the web and read pages.",
             _ => "Tools from an MCP server the user connected.",
         };
         json!({
@@ -402,7 +405,7 @@ mod tests {
         assert_eq!(plain[1]["call_id"], "call_1");
         assert!(plain[1].get("namespace").is_none());
         let grouped = input_items(&history, false, true);
-        assert_eq!(grouped[1]["namespace"], "workspace");
+        assert_eq!(grouped[1]["namespace"], "harxes_workspace");
     }
 
     #[test]
@@ -431,8 +434,8 @@ mod tests {
         assert_eq!(
             shape,
             [
-                ("workspace", vec!["Read", "Bash"]),
-                ("web", vec!["Fetch"]),
+                ("harxes_workspace", vec!["Read", "Bash"]),
+                ("harxes_web", vec!["Fetch"]),
                 (
                     "mcp__git_hub",
                     vec!["mcp__git_hub__open", "mcp__git_hub__close"]
@@ -441,7 +444,7 @@ mod tests {
         );
         // The name comes back without its group, and the group stays for replay.
         let call = json!({"type":"function_call","call_id":"c","name":"Read",
-            "namespace":"workspace","arguments":"{}"});
+            "namespace":"harxes_workspace","arguments":"{}"});
         let output = json!([{"type":"reasoning","encrypted_content":"x"}, call]);
         let end = json!({"type":"response.completed",
             "response":{"status":"completed","output":output}});

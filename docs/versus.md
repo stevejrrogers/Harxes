@@ -178,5 +178,5 @@ Bài thử: `cart.py` có ba lỗi, model phải chạy test, sửa đến khi �
 | OpenRouter, `deepseek/deepseek-v4.1-flash-1214` | như trên | Đạt 3/3, 8 giây |
 | OpenRouter, `z-ai/glm-5.3:free`, `prime-intellect/intellect-4:free`, `google/gemma-4-31b-it:free` | như trên | Không chạy: quá tải, sau 5 lần thử lại |
 | OpenRouter, `nvidia/nemotron-3-ultra-550b-a55b:free` | như trên | Không chạy: nhà chạy model trả HTTP 404 |
-| ChatGPT | OpenAI không cho gói của tài khoản thử | Chỉ thử với máy chủ giả |
+| ChatGPT, `gpt-6.2-sol` | Trình duyệt, thật, bằng gói | Đạt 3/3, 20 giây. Đọc web, subagent, danh sách model, nhớ lượt trước: đạt |
 | Claude, OpenAI, Gemini gọi thẳng; LiteLLM | Chưa có key thật | Chưa thử |

@@ -264,7 +264,9 @@ fn run_one_shot(wiring: &compose::Wiring, cli: &Cli, prompt: &str) -> Result<(),
                 report["steps"] = out.iterations.into();
                 report["input_tokens"] = out.input_tokens.into();
                 report["output_tokens"] = out.output_tokens.into();
-                report["cost_usd"] = out.cost_usd.into();
+                // A plan is not charged by the token.
+                let billed = out.cost_usd.filter(|_| pid.as_str() != "chatgpt");
+                report["cost_usd"] = billed.into();
                 report["stopped"] = stopped.clone().into();
             }
             Err(error) => report["error"] = error.to_string().into(),
