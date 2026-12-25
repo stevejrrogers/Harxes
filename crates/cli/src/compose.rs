@@ -214,10 +214,15 @@ pub fn build_llm(
 /// Default provider id when none is given.
 pub fn default_provider_id() -> String {
     let store = JsonConfigStore::new(default_config_dir());
-    store
-        .load()
-        .active_provider
-        .unwrap_or_else(|| "anthropic".to_string())
+    // Before one is chosen: a provider whose key is set, else the one that
+    // only needs signing in.
+    store.load().active_provider.unwrap_or_else(|| {
+        let keyed = ["anthropic", "openai"].into_iter().find(|id| {
+            ProviderRegistry::find(id)
+                .is_some_and(|p| EnvSecretsVault.get_secret(p.api_key_env_var).is_some())
+        });
+        keyed.unwrap_or("copilot").to_string()
+    })
 }
 
 /// Result of assembly: a wired agent (as an abstraction) plus provider info.

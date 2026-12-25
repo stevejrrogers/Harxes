@@ -21,74 +21,6 @@ pub(crate) struct SettingsDraft {
 }
 
 impl DesktopApp {
-    pub(crate) fn refresh_copilot_auth_status(&mut self) {
-        self.copilot_connected = EnvSecretsVault.has_stored_secret(copilot::TOKEN_KEY)
-            || copilot::github_auth_available();
-    }
-
-    fn start_copilot_login(&mut self) {
-        self.copilot_login_status = None;
-        self.copilot_login_in_progress = true;
-        self.settings_error = None;
-
-        let updates = self.copilot_login_tx.clone();
-        self.runtime.spawn(async move {
-            let update = match copilot::github_cli_login(updates.clone()).await {
-                Ok(()) => copilot::LoginUpdate::Complete,
-                Err(error) => copilot::LoginUpdate::Failed(error),
-            };
-            let _ = updates.send(update);
-        });
-    }
-
-    pub(crate) fn poll_copilot_login(&mut self) {
-        while let Ok(update) = self.copilot_login_rx.try_recv() {
-            match &update {
-                copilot::LoginUpdate::DeviceCode { .. } => {}
-                copilot::LoginUpdate::Complete => {
-                    self.copilot_login_in_progress = false;
-                    self.refresh_copilot_auth_status();
-                    self.settings_notice = Some(
-                        "GitHub login connected. Copilot access is checked when you send a request."
-                            .into(),
-                    );
-                    if self.chat.provider_id == "copilot" {
-                        self.reconnect();
-                    }
-                }
-                copilot::LoginUpdate::Failed(error) => {
-                    self.copilot_login_in_progress = false;
-                    self.settings_error = Some(error.clone());
-                }
-            }
-            self.copilot_login_status = Some(update);
-        }
-    }
-
-    fn logout_copilot(&mut self) {
-        match EnvSecretsVault.delete_secret(copilot::TOKEN_KEY) {
-            Ok(()) => {
-                self.copilot_login_status = None;
-                self.settings_error = None;
-                self.refresh_copilot_auth_status();
-                self.settings_notice = Some(if self.copilot_connected {
-                    "Removed the saved Harxes token. GitHub CLI sign-in is still available.".into()
-                } else {
-                    "Removed the saved Harxes GitHub token.".into()
-                });
-                if self.chat.provider_id == "copilot" {
-                    self.reconnect();
-                }
-            }
-            Err(error) => {
-                self.settings_notice = None;
-                self.settings_error = Some(format!(
-                    "Could not remove the saved Harxes GitHub token: {error}"
-                ));
-            }
-        }
-    }
-
     pub(crate) fn draft_for_provider(&self, provider_id: &str) -> SettingsDraft {
         if provider_id == "copilot" {
             return SettingsDraft {
@@ -139,7 +71,7 @@ impl DesktopApp {
     }
 
     pub(crate) fn open_settings(&mut self) {
-        self.refresh_copilot_auth_status();
+        self.refresh_account();
         let mut providers = compose::available_providers();
         if !providers.iter().any(|id| id == "copilot") {
             providers.push("copilot".into());
@@ -312,27 +244,23 @@ impl DesktopApp {
         let mut save = false;
         let mut cancel = false;
         let mut remove_key = false;
-        let mut start_copilot_login = false;
-        let mut logout_copilot = false;
         let available_providers = self.settings_providers.clone();
         let copilot_selected = self.settings_draft.provider_id == "copilot";
-        let copilot_connected = self.copilot_connected;
         // Keychain probes are cached per api_key_env; invalidated when the
         // draft's env name changes or on open/save.
         let env_name = self.settings_draft.api_key_env.clone();
         let cache_stale = self
             .settings_key_cache
             .as_ref()
-            .map(|(cached_env, _, _, _)| *cached_env != env_name)
+            .map(|(cached_env, _, _)| *cached_env != env_name)
             .unwrap_or(true);
         if cache_stale {
-            let legacy = EnvSecretsVault.has_stored_secret(copilot::TOKEN_KEY);
             let configured =
                 !env_name.is_empty() && EnvSecretsVault.get_secret(&env_name).is_some();
             let saved = !env_name.is_empty() && EnvSecretsVault.has_stored_secret(&env_name);
-            self.settings_key_cache = Some((env_name.clone(), legacy, configured, saved));
+            self.settings_key_cache = Some((env_name.clone(), configured, saved));
         }
-        let (_, legacy_copilot_token_saved, key_configured_raw, key_saved_raw) =
+        let (_, key_configured_raw, key_saved_raw) =
             self.settings_key_cache.clone().unwrap_or_default();
         let key_configured = !copilot_selected && key_configured_raw;
         let key_saved = !copilot_selected && key_saved_raw;
@@ -415,6 +343,7 @@ impl DesktopApp {
                             hint(ui, &self.settings_draft.base_url);
                         }
 
+                        if !copilot_selected {
                         let model_hint = if self.settings_draft.provider_id == "litellm" {
                             "Model alias configured in LiteLLM"
                         } else {
@@ -427,61 +356,11 @@ impl DesktopApp {
                             model_hint,
                             false,
                         );
+                        }
 
                         if copilot_selected {
                             field_label(ui, "GitHub account");
-                            ui.horizontal(|ui| {
-                                status_dot(ui, copilot_connected);
-                                ui.label(if copilot_connected {
-                                    "GitHub credentials available"
-                                } else {
-                                    "Not signed in with GitHub CLI"
-                                });
-                            });
-                            hint(
-                                ui,
-                                "Copilot access is checked when you send a request. No API key is needed.",
-                            );
-                            if copilot_connected {
-                                if legacy_copilot_token_saved {
-                                    logout_copilot = widgets::button(
-                                        ui,
-                                        "Remove saved Harxes token",
-                                        Kind::Secondary,
-                                        true,
-                                    )
-                                    .clicked();
-                                } else {
-                                    hint(ui, "To sign out, run gh auth logout in a terminal; this also signs out other GitHub CLI tools.");
-                                }
-                            } else {
-                                start_copilot_login = widgets::button(
-                                    ui,
-                                    "Sign in with GitHub",
-                                    Kind::Secondary,
-                                    !self.copilot_login_in_progress,
-                                )
-                                .clicked();
-                            }
-                            if self.copilot_login_in_progress
-                                && self.copilot_login_status.is_none()
-                            {
-                                hint(ui, "GitHub CLI is starting device sign-in...");
-                            }
-                            match &self.copilot_login_status {
-                                Some(copilot::LoginUpdate::DeviceCode { code, login_url }) => {
-                                    hint(ui, "Enter this one-time code in the browser opened by GitHub CLI:");
-                                    ui.label(RichText::new(code).font(theme::mono(24.0)));
-                                    ui.hyperlink_to("Open GitHub device login", login_url);
-                                }
-                                Some(copilot::LoginUpdate::Complete) => {
-                                    ui.colored_label(p.ok, "Signed in.");
-                                }
-                                Some(copilot::LoginUpdate::Failed(error)) => {
-                                    ui.colored_label(p.err, error);
-                                }
-                                None => {}
-                            }
+                            self.sign_in_panel(ui);
                         } else {
                             field(
                                 ui,
@@ -538,12 +417,6 @@ impl DesktopApp {
         }
         if remove_key {
             self.remove_saved_api_key();
-        }
-        if start_copilot_login {
-            self.start_copilot_login();
-        }
-        if logout_copilot {
-            self.logout_copilot();
         }
         if save {
             self.save_settings();

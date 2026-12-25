@@ -866,6 +866,13 @@ impl DesktopApp {
             ui.add_space(20.0);
             self.composer(ui, 2);
             ui.add_space(14.0);
+            if self.needs_sign_in() {
+                ui.vertical_centered(|ui| {
+                    ui.set_max_width(420.0);
+                    self.sign_in_panel(ui);
+                });
+                return;
+            }
             let ideas: [(&str, &str); 3] = if self.chat.coding {
                 [
                     (

@@ -1,5 +1,4 @@
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,216 +22,202 @@ use harxes_core_domain::ports::{
     CommandOutput, ConfigStorePort, FileSystemPort, ImageStorePort, ShellExitStatus, ShellPort,
     TextDeltaSink, ToolBackendPort, ToolObserver,
 };
+use harxes_infra_auth::EnvSecretsVault;
 use harxes_infra_fs::images::ImageStore;
 use harxes_infra_fs::WorkspaceFileSystem;
 use harxes_infra_session::JsonConfigStore;
 use harxes_infra_shell::TokioCommandShell;
 use serde_json::{json, Value};
-use tokio::process::Command as TokioCommand;
-use tokio::{
-    io::{AsyncRead, AsyncReadExt},
-    sync::mpsc,
-};
 
 pub const TOKEN_KEY: &str = "HARXES_GITHUB_COPILOT_TOKEN";
 const BUILT_IN_MCP_SERVER: &str = "github-mcp-server";
 
+/// The GitHub account Copilot requests are made with.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Account {
+    pub login: String,
+    /// Copilot plan as GitHub names it, when the account has one.
+    pub plan: Option<String>,
+    /// Signed in from Harxes, so Harxes can sign it out. Otherwise it comes
+    /// from the GitHub CLI or the environment.
+    pub own: bool,
+}
+
 #[derive(Debug)]
 pub enum LoginUpdate {
-    DeviceCode { code: String, login_url: String },
-    Complete,
+    /// Who is signed in now, if anyone.
+    Account(Option<Account>),
+    /// Show this code; the user enters it at `url`.
+    DeviceCode {
+        code: String,
+        url: String,
+    },
+    Complete(Account),
     Failed(String),
 }
 
-const GH_LOGIN_ARGS: [&str; 9] = [
-    "auth",
-    "login",
-    "--hostname",
-    "github.com",
-    "--web",
-    "--git-protocol",
-    "https",
-    "--skip-ssh-key",
-    "--clipboard",
-];
-
-pub fn github_auth_available() -> bool {
-    if ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"]
-        .iter()
-        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
-    {
-        return true;
-    }
-
-    Command::new("gh")
-        .args(["auth", "status", "--hostname", "github.com"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+/// Start the bundled Copilot runtime. It does the signing in and keeps the
+/// credentials in the system's secure storage; Harxes never sees them.
+async fn start_runtime(token: Option<String>) -> Result<Client, String> {
+    let options = ClientOptions::new(ClientMode::Empty).with_github(|github| match token {
+        Some(token) => github.with_token(token).with_use_logged_in_user(false),
+        None => github.with_use_logged_in_user(true),
+    });
+    let runtime_dir = PathBuf::from(crate::compose::default_config_dir()).join("copilot-runtime");
+    std::fs::create_dir_all(&runtime_dir)
+        .map_err(|error| format!("could not prepare Copilot runtime: {error}"))?;
+    // bundled-cli feature only: the in-process runtime (SDK default) is not
+    // compiled in, so spawn the bundled CLI over stdio.
+    let runtime = RuntimeConnection::for_spawned_stdio(copilot_sdk::SpawnedProcessOptions {
+        owned: OwnedRuntimeOptions::new().with_base_directory(runtime_dir),
+        ..Default::default()
+    });
+    Client::start(options.with_runtime(runtime))
+        .await
+        .map_err(|error| format!("could not start Copilot: {error}"))
 }
 
-pub async fn github_cli_login(updates: std::sync::mpsc::Sender<LoginUpdate>) -> Result<(), String> {
-    if github_auth_available() {
-        return Ok(());
+pub const NOT_SIGNED_IN: &str = "You are not signed in to GitHub Copilot";
+
+/// Say what to do about an error that only means nobody is signed in.
+fn explain(error: String) -> String {
+    let lower = error.to_lowercase();
+    let signed_out = [
+        "without authentication",
+        "not created with authentication",
+        "not authenticated",
+    ];
+    if signed_out.iter().any(|sign| lower.contains(sign)) {
+        return format!("{NOT_SIGNED_IN}. Open Harxes and sign in: /login in the terminal, or Settings in the app.");
     }
+    error
+}
 
-    let mut child = TokioCommand::new("gh")
-        .args(GH_LOGIN_ARGS)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                "GitHub CLI (`gh`) is required. Install it, then sign in from Harxes.".to_string()
-            } else {
-                format!("Could not start GitHub CLI login: {error}")
-            }
-        })?;
+fn saved_token() -> Option<String> {
+    EnvSecretsVault.get_stored_secret(TOKEN_KEY)
+}
 
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Could not capture GitHub CLI login output.".to_string())?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "Could not capture GitHub CLI login errors.".to_string())?;
-    let (output_tx, mut output_rx) = mpsc::unbounded_channel();
-    let stdout_task = tokio::spawn(forward_login_output(stdout, false, output_tx.clone()));
-    let stderr_task = tokio::spawn(forward_login_output(stderr, true, output_tx.clone()));
-    drop(output_tx);
+/// Who Copilot requests are made as, or `None` when nobody is signed in.
+#[allow(dead_code)] // One-shot binaries and tests do not ask.
+pub async fn account() -> Result<Option<Account>, String> {
+    let client = start_runtime(saved_token()).await?;
+    let account = current_account(&client).await;
+    let _ = client.stop().await;
+    account
+}
 
-    let mut stdout_bytes = Vec::new();
-    let mut stderr_bytes = Vec::new();
-    let mut device_code_sent = false;
-    let mut output_open = true;
-    let mut wait = Box::pin(child.wait());
-    let status = loop {
-        tokio::select! {
-            status = &mut wait => {
-                break status.map_err(|error| format!("Could not wait for GitHub CLI login: {error}"))?;
-            }
-            output = output_rx.recv(), if output_open => {
-                match output {
-                    Some((is_stderr, bytes)) => {
-                        process_login_output(
-                            is_stderr,
-                            bytes,
-                            &mut stdout_bytes,
-                            &mut stderr_bytes,
-                            &mut device_code_sent,
-                            &updates,
-                        )?;
-                    }
-                    None => output_open = false,
-                }
-            }
-        }
+async fn current_account(client: &Client) -> Result<Option<Account>, String> {
+    client
+        .call("account.getCurrentAuth", Some(json!({})))
+        .await
+        .map(|reply| parse_account(&reply))
+        .map_err(|error| format!("Could not read the GitHub account: {error}"))
+}
+
+fn parse_account(reply: &Value) -> Option<Account> {
+    let info = reply.get("authInfo").filter(|info| info.is_object())?;
+    let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_string);
+    Some(Account {
+        login: text(info.get("login")).unwrap_or_else(|| "GitHub".into()),
+        plan: text(info.pointer("/copilotUser/copilot_plan"))
+            .filter(|plan| !plan.is_empty())
+            .map(|plan| plan.replace('_', " ")),
+        own: info.get("type").and_then(Value::as_str) == Some("user"),
+    })
+}
+
+/// Sign in with a code the user enters on github.com. Reports the code, and
+/// returns once the user has approved it. Dropping this cancels the sign-in.
+#[allow(dead_code)] // As above.
+pub async fn sign_in(on_code: impl Fn(LoginUpdate)) -> Result<Account, String> {
+    let client = start_runtime(None).await?;
+    let account = device_login(&client, on_code).await;
+    let _ = client.stop().await;
+    if account.is_ok() {
+        // An older saved token would otherwise be used instead.
+        let _ = EnvSecretsVault.delete_secret(TOKEN_KEY);
+    }
+    account
+}
+
+async fn device_login(client: &Client, on_code: impl Fn(LoginUpdate)) -> Result<Account, String> {
+    let call = |method: &'static str, params: Value| async move {
+        let reply = client.call(method, Some(params)).await;
+        reply.map_err(|error| format!("GitHub sign-in failed: {error}"))
     };
-
-    stdout_task
-        .await
-        .map_err(|error| format!("GitHub CLI output task failed: {error}"))?
-        .map_err(|error| format!("Could not read GitHub CLI output: {error}"))?;
-    stderr_task
-        .await
-        .map_err(|error| format!("GitHub CLI error-output task failed: {error}"))?
-        .map_err(|error| format!("Could not read GitHub CLI errors: {error}"))?;
-
-    while let Ok((is_stderr, bytes)) = output_rx.try_recv() {
-        process_login_output(
-            is_stderr,
-            bytes,
-            &mut stdout_bytes,
-            &mut stderr_bytes,
-            &mut device_code_sent,
-            &updates,
-        )?;
+    let begun = call(
+        "account.deviceCodeLogin.begin",
+        json!({ "host": "https://github.com" }),
+    )
+    .await?;
+    let mut step = login_step(&begun["step"])?;
+    while let LoginStep::Code { code, url } = step {
+        on_code(LoginUpdate::DeviceCode { code, url });
+        // Answers once the user has approved, refused, or let the code expire.
+        let flow = json!({ "flowId": begun["flowId"] });
+        step = login_step(&call("account.deviceCodeLogin.advance", flow).await?)?;
     }
-
-    if !status.success() {
-        let detail = if stderr_bytes.is_empty() {
-            String::from_utf8_lossy(&stdout_bytes)
-        } else {
-            String::from_utf8_lossy(&stderr_bytes)
-        };
-        let detail = detail.trim();
-        return Err(if detail.is_empty() {
-            format!("GitHub CLI login exited with status {status}.")
-        } else {
-            format!("GitHub CLI login failed: {detail}")
-        });
-    }
-
-    if github_auth_available() {
-        Ok(())
-    } else {
-        Err("GitHub CLI finished login but no GitHub credentials were found.".into())
-    }
+    current_account(client)
+        .await?
+        .ok_or_else(|| "GitHub approved the sign-in, but no account was saved.".to_string())
 }
 
-async fn forward_login_output<R>(
-    mut reader: R,
-    is_stderr: bool,
-    output: mpsc::UnboundedSender<(bool, Vec<u8>)>,
-) -> std::io::Result<()>
-where
-    R: AsyncRead + Unpin,
-{
-    let mut buffer = [0; 512];
-    loop {
-        let count = reader.read(&mut buffer).await?;
-        if count == 0 {
-            return Ok(());
+#[derive(Debug, PartialEq)]
+enum LoginStep {
+    Code { code: String, url: String },
+    Done,
+}
+
+fn login_step(step: &Value) -> Result<LoginStep, String> {
+    let text = |key: &str| step[key].as_str().unwrap_or_default().to_string();
+    match step["kind"].as_str().unwrap_or_default() {
+        "device-code" => {
+            let (code, url) = (text("userCode"), text("verificationUri"));
+            // This opens in a browser, so it must be GitHub's own page.
+            if code.is_empty() || !url.starts_with("https://github.com/") {
+                return Err("GitHub sent an unexpected sign-in page.".into());
+            }
+            Ok(LoginStep::Code { code, url })
         }
-        output
-            .send((is_stderr, buffer[..count].to_vec()))
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "login UI closed"))?;
+        "completed" => match step["result"]["status"].as_str().unwrap_or_default() {
+            "completed" => Ok(LoginStep::Done),
+            // Only offered where there is no keychain. A readable token on
+            // disk is not something to accept on the user's behalf.
+            "needs-plaintext-consent" => Err(
+                "This system has no secure storage for the sign-in. Set COPILOT_GITHUB_TOKEN, \
+                 or sign in with the GitHub CLI (gh auth login)."
+                    .into(),
+            ),
+            other => Err(format!("GitHub sign-in did not finish ({other}).")),
+        },
+        "error" => Err(format!("GitHub sign-in failed: {}", text("message"))),
+        other => Err(format!("GitHub sign-in needs an unknown step ({other}).")),
     }
 }
 
-fn process_login_output(
-    is_stderr: bool,
-    bytes: Vec<u8>,
-    stdout: &mut Vec<u8>,
-    stderr: &mut Vec<u8>,
-    device_code_sent: &mut bool,
-    updates: &std::sync::mpsc::Sender<LoginUpdate>,
-) -> Result<(), String> {
-    if is_stderr {
-        stderr.extend_from_slice(&bytes);
-    } else {
-        stdout.extend_from_slice(&bytes);
+/// Sign out the account that was signed in from Harxes. Returns who is signed
+/// in afterwards: the GitHub CLI's account may still be.
+#[allow(dead_code)] // As above.
+pub async fn sign_out() -> Result<Option<Account>, String> {
+    if saved_token().is_some() {
+        EnvSecretsVault
+            .delete_secret(TOKEN_KEY)
+            .map_err(|error| format!("Could not remove the saved GitHub token: {error}"))?;
     }
-    if !*device_code_sent {
-        let mut output = stdout.clone();
-        output.extend_from_slice(stderr);
-        if let Some(code) = extract_device_code(&String::from_utf8_lossy(&output)) {
-            updates
-                .send(LoginUpdate::DeviceCode {
-                    code,
-                    login_url: "https://github.com/login/device".into(),
-                })
-                .map_err(|_| "The GitHub sign-in window was closed.".to_string())?;
-            *device_code_sent = true;
+    let client = start_runtime(None).await?;
+    let result = async {
+        // Accounts from the GitHub CLI are not Harxes's to sign out.
+        if current_account(&client).await?.is_some_and(|a| a.own) {
+            client
+                .call("account.logoutCurrent", Some(json!({})))
+                .await
+                .map_err(|error| format!("Could not sign out: {error}"))?;
         }
+        current_account(&client).await
     }
-    Ok(())
-}
-
-fn extract_device_code(output: &str) -> Option<String> {
-    output
-        .as_bytes()
-        .windows(9)
-        .find(|code| {
-            code[4] == b'-'
-                && code[..4].iter().all(u8::is_ascii_alphanumeric)
-                && code[5..].iter().all(u8::is_ascii_alphanumeric)
-        })
-        .and_then(|code| String::from_utf8(code.to_vec()).ok())
+    .await;
+    let _ = client.stop().await;
+    result
 }
 
 struct WorkspaceTools {
@@ -923,31 +908,9 @@ impl CopilotAgent {
     }
 
     async fn start_client(&self) -> Result<Client, harxes_core_domain::ports::LlmError> {
-        let mut options = ClientOptions::new(ClientMode::Empty).with_github(|github| {
-            if let Some(token) = &self.token {
-                github
-                    .with_token(token.clone())
-                    .with_use_logged_in_user(false)
-            } else {
-                github.with_use_logged_in_user(true)
-            }
-        });
-        let runtime_dir =
-            PathBuf::from(crate::compose::default_config_dir()).join("copilot-runtime");
-        std::fs::create_dir_all(&runtime_dir).map_err(|error| {
-            copilot_request_error(format!("could not prepare Copilot runtime: {error}"))
-        })?;
-        // bundled-cli feature only: the in-process runtime (SDK default) is not
-        // compiled in, so spawn the bundled CLI over stdio.
-        let runtime = RuntimeConnection::for_spawned_stdio(copilot_sdk::SpawnedProcessOptions {
-            owned: OwnedRuntimeOptions::new().with_base_directory(runtime_dir),
-            ..Default::default()
-        });
-        options = options.with_runtime(runtime);
-
-        Client::start(options)
+        start_runtime(self.token.clone())
             .await
-            .map_err(|error| copilot_request_error(format!("could not start Copilot: {error}")))
+            .map_err(copilot_request_error)
     }
 
     async fn run_session(
@@ -1210,7 +1173,7 @@ impl AgentPort for CopilotAgent {
         let models = client
             .list_models()
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| explain(error.to_string()))?;
         Ok(models.into_iter().map(|m| (m.id, m.name)).collect())
     }
 
@@ -1306,6 +1269,7 @@ fn format_history(history: &[Message], current_prompt: &str) -> String {
 }
 
 fn copilot_request_error(message: String) -> harxes_core_domain::ports::LlmError {
+    let message = explain(message);
     let lowercase = message.to_ascii_lowercase();
     let message = if lowercase.contains("subscription")
         || lowercase.contains("entitlement")
@@ -1328,10 +1292,7 @@ fn copilot_request_error(message: String) -> harxes_core_domain::ports::LlmError
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        extract_device_code, fingerprint, format_history, process_login_output, LoginUpdate,
-        TurnLog, GH_LOGIN_ARGS,
-    };
+    use super::{fingerprint, format_history, login_step, parse_account, LoginStep, TurnLog};
     use harxes_core_domain::domain::value_objects::{Message, Role};
     use serde_json::json;
 
@@ -1401,48 +1362,43 @@ mod tests {
     }
 
     #[test]
-    fn github_cli_login_uses_browser_auth() {
-        assert!(GH_LOGIN_ARGS.contains(&"--web"));
-        assert!(GH_LOGIN_ARGS.contains(&"--hostname"));
-        assert!(GH_LOGIN_ARGS.contains(&"github.com"));
-        assert!(GH_LOGIN_ARGS.contains(&"--git-protocol"));
-        assert!(GH_LOGIN_ARGS.contains(&"--skip-ssh-key"));
-        assert!(GH_LOGIN_ARGS.contains(&"--clipboard"));
+    fn sign_in_shows_the_code_and_ends_when_approved() {
+        let code = json!({
+            "kind": "device-code", "userCode": "A1B2-C3D4",
+            "verificationUri": "https://github.com/login/device",
+            "expiresIn": 899, "interval": 5
+        });
+        let shown = LoginStep::Code {
+            code: "A1B2-C3D4".into(),
+            url: "https://github.com/login/device".into(),
+        };
+        assert_eq!(login_step(&code), Ok(shown));
+        let status = |status: &str| json!({"kind": "completed", "result": {"status": status}});
+        assert_eq!(login_step(&status("completed")), Ok(LoginStep::Done));
+        // Never store a token in the open without the user deciding so.
+        assert!(login_step(&status("needs-plaintext-consent")).is_err());
+        let refused = json!({"kind": "error", "message": "access denied"});
+        assert!(login_step(&refused).unwrap_err().contains("access denied"));
+        let elsewhere = json!({
+            "kind": "device-code", "userCode": "A1B2-C3D4",
+            "verificationUri": "https://github.com.example.org/login"
+        });
+        assert!(login_step(&elsewhere).is_err());
     }
 
     #[test]
-    fn extracts_github_device_code_from_cli_output() {
-        assert_eq!(
-            extract_device_code("First copy your one-time code: A1B2-C3D4"),
-            Some("A1B2-C3D4".into())
-        );
-        assert_eq!(extract_device_code("No device code here"), None);
-    }
-
-    #[test]
-    fn publishes_device_code_as_soon_as_gh_outputs_it() {
-        let (updates, received) = std::sync::mpsc::channel();
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let mut code_sent = false;
-
-        process_login_output(
-            false,
-            b"First copy your one-time code: A1B2-C3D4".to_vec(),
-            &mut stdout,
-            &mut stderr,
-            &mut code_sent,
-            &updates,
-        )
-        .unwrap();
-
-        match received.try_recv().unwrap() {
-            LoginUpdate::DeviceCode { code, login_url } => {
-                assert_eq!(code, "A1B2-C3D4");
-                assert_eq!(login_url, "https://github.com/login/device");
-            }
-            _ => panic!("expected a device-code update"),
-        }
-        assert!(code_sent);
+    fn the_account_says_whose_sign_in_it_is() {
+        assert_eq!(parse_account(&json!({})), None);
+        let reply = |kind: &str| {
+            json!({"authInfo": {
+                "type": kind, "login": "octocat",
+                "copilotUser": {"copilot_plan": "individual_pro"}
+            }})
+        };
+        let own = parse_account(&reply("user")).unwrap();
+        assert_eq!(own.login, "octocat");
+        assert_eq!(own.plan.as_deref(), Some("individual pro"));
+        assert!(own.own);
+        assert!(!parse_account(&reply("gh-cli")).unwrap().own);
     }
 }

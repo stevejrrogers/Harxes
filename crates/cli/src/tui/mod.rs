@@ -22,18 +22,21 @@ use ratatui::text::Line;
 
 use crate::chat::{self, Chat, Env, TurnEvent, TurnOutcome};
 use crate::compose::{self, PermissionMode, RequestKind};
+use crate::copilot::{self, LoginUpdate};
 use crate::workflow::{self, FileChange};
 use editor::Editor;
 use render::{Palette, View};
 
 /// Slash commands: name, what it does, whether it takes text.
-const COMMANDS: [(&str, &str, bool); 22] = [
+const COMMANDS: [(&str, &str, bool); 24] = [
     ("new", "Start a new chat", false),
     ("resume", "Open an earlier chat", false),
     ("rename", "Name this chat", true),
     ("model", "Choose the model", false),
     ("effort", "How hard the model thinks, as /effort high", true),
     ("provider", "Choose the provider", false),
+    ("login", "Sign in with GitHub to use Copilot", false),
+    ("logout", "Sign out of GitHub", false),
     ("permissions", "Choose what needs your approval", false),
     ("plan", "Plan first: explore without editing", true),
     ("compact", "Summarize this chat to free up context", false),
@@ -81,6 +84,7 @@ enum Background {
     Models(String, Result<Vec<(String, String)>, String>),
     Files(Vec<String>),
     Changes(Option<Vec<FileChange>>),
+    Login(LoginUpdate),
 }
 
 /// A command's output, drawn after the message it followed.
@@ -203,6 +207,8 @@ struct App {
     /// Bumped when finished messages change, to redraw them.
     revision: u64,
     cache: draw::Cache,
+    /// A GitHub sign-in waiting for the user.
+    login: Option<tokio::task::AbortHandle>,
     selection: Option<((u16, u16), (u16, u16))>,
     selected_text: String,
     focused: bool,
@@ -344,6 +350,7 @@ impl App {
             view_rows: 0,
             revision: 0,
             cache: draw::Cache::default(),
+            login: None,
             selection: None,
             selected_text: String::new(),
             focused: true,
@@ -461,6 +468,11 @@ impl App {
                     self.fill_model_menu();
                 }
                 Background::Models(_, Err(error)) => {
+                    if error.contains(copilot::NOT_SIGNED_IN) {
+                        self.say(
+                            "You are not signed in to GitHub Copilot. Type /login to sign in.",
+                        );
+                    }
                     let waiting = |menu: &Menu| menu.kind == MenuKind::Model && menu.loading;
                     if self.menu.as_ref().is_some_and(waiting) {
                         self.menu = None;
@@ -468,6 +480,7 @@ impl App {
                     }
                 }
                 Background::Changes(changes) => self.show_changes(changes),
+                Background::Login(update) => self.login_update(update),
             }
         }
     }
@@ -728,6 +741,8 @@ impl App {
                 | "clear"
                 | "resume"
                 | "provider"
+                | "login"
+                | "logout"
                 | "effort"
                 | "plan"
                 | "compact"
@@ -751,6 +766,8 @@ impl App {
             "model" => self.set_model(argument),
             "provider" if argument.is_empty() => self.open_providers(),
             "provider" => self.set_provider(argument),
+            "login" => self.login(),
+            "logout" => self.logout(),
             "effort" => self.set_effort(argument),
             "permissions" => self.open_permissions(),
             "plan" => {
@@ -1117,6 +1134,93 @@ impl App {
         }
     }
 
+    fn login(&mut self) {
+        if let Some(earlier) = self.login.take() {
+            earlier.abort();
+        }
+        self.say("Contacting GitHub…");
+        let results = self.background_tx.clone();
+        let task = self.runtime.spawn(async move {
+            let codes = results.clone();
+            let send = move |update| {
+                let _ = codes.send(Background::Login(update));
+            };
+            let update = match copilot::sign_in(send).await {
+                Ok(account) => LoginUpdate::Complete(account),
+                Err(error) => LoginUpdate::Failed(error),
+            };
+            let _ = results.send(Background::Login(update));
+        });
+        self.login = Some(task.abort_handle());
+    }
+
+    fn logout(&mut self) {
+        if let Some(login) = self.login.take() {
+            login.abort();
+        }
+        let results = self.background_tx.clone();
+        self.runtime.spawn(async move {
+            let update = match copilot::sign_out().await {
+                Ok(account) => LoginUpdate::Account(account),
+                Err(error) => LoginUpdate::Failed(error),
+            };
+            let _ = results.send(Background::Login(update));
+        });
+    }
+
+    fn login_update(&mut self, update: LoginUpdate) {
+        match update {
+            LoginUpdate::DeviceCode { code, url } => {
+                let copied = if copy_to_clipboard(&code) {
+                    " (copied)"
+                } else {
+                    ""
+                };
+                open_in_browser(&url);
+                self.say(format!(
+                    "Your code is {code}{copied}. Enter it at {url} and approve. \
+                     Waiting; /login starts over."
+                ));
+            }
+            LoginUpdate::Complete(account) => {
+                self.login = None;
+                let plan = account.plan.map(|plan| format!(" (Copilot {plan})"));
+                self.say(format!(
+                    "Signed in as {}{}.",
+                    account.login,
+                    plan.unwrap_or_default()
+                ));
+                if self.chat.busy() {
+                    return self.say("Use /provider copilot once the reply is done.");
+                }
+                self.set_provider("copilot");
+            }
+            LoginUpdate::Failed(error) => {
+                self.login = None;
+                self.report(Err(error));
+            }
+            LoginUpdate::Account(None) => {
+                self.say("Signed out of GitHub.");
+                self.reconnect_copilot();
+            }
+            LoginUpdate::Account(Some(account)) => {
+                self.say(format!(
+                    "Harxes is signed out, but Copilot still works as {} through the GitHub CLI \
+                     or a token in your environment. To end that too, run gh auth logout.",
+                    account.login
+                ));
+                self.reconnect_copilot();
+            }
+        }
+    }
+
+    /// The running agent keeps the account it started with.
+    fn reconnect_copilot(&mut self) {
+        if self.chat.provider_id == "copilot" && !self.chat.busy() {
+            self.connect();
+        }
+    }
+
     fn set_provider(&mut self, id: &str) {
         let previous = (self.chat.provider_id.clone(), self.chat.model.clone());
         self.chat.provider_id = id.to_string();
@@ -1463,6 +1567,22 @@ fn git_branch(root: &Path) -> Option<String> {
         .find_map(|dir| std::fs::read_to_string(dir.join(".git/HEAD")).ok())?;
     let branch = head.strip_prefix("ref: refs/heads/")?;
     Some(branch.trim().to_string())
+}
+
+fn open_in_browser(url: &str) {
+    use std::process::{Command, Stdio};
+    let tool = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    // Without a browser, as over SSH, the address on screen is enough.
+    let _ = Command::new(tool)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
 }
 
 fn copy_to_clipboard(text: &str) -> bool {

@@ -15,6 +15,8 @@ mod markdown;
 mod md;
 #[path = "../desktop/settings.rs"]
 mod settings;
+#[path = "../desktop/sign_in.rs"]
+mod sign_in;
 #[path = "../steps.rs"]
 mod steps;
 #[path = "../desktop/theme.rs"]
@@ -152,14 +154,10 @@ struct DesktopApp {
     /// Cached per settings-open (and per draft change): provider list and key
     /// status, so the frame loop does no disk/keychain IO.
     settings_providers: Vec<String>,
-    settings_key_cache: Option<(String, bool, bool, bool)>,
+    settings_key_cache: Option<(String, bool, bool)>,
     settings_error: Option<String>,
     settings_notice: Option<String>,
-    copilot_connected: bool,
-    copilot_login_tx: mpsc::Sender<copilot::LoginUpdate>,
-    copilot_login_rx: mpsc::Receiver<copilot::LoginUpdate>,
-    copilot_login_status: Option<copilot::LoginUpdate>,
-    copilot_login_in_progress: bool,
+    sign_in: sign_in::SignIn,
 }
 
 impl DesktopApp {
@@ -167,7 +165,6 @@ impl DesktopApp {
         let config_dir = compose::default_config_dir();
         let config_store = JsonConfigStore::new(&config_dir);
         let config = config_store.load();
-        let (copilot_login_tx, copilot_login_rx) = mpsc::channel();
         let (events_tx, events_rx) = mpsc::channel();
         let (background_tx, background_rx) = mpsc::channel();
         ui::tui_mode(true);
@@ -218,13 +215,9 @@ impl DesktopApp {
             settings_key_cache: None,
             settings_error: None,
             settings_notice: None,
-            copilot_connected: false,
-            copilot_login_tx,
-            copilot_login_rx,
-            copilot_login_status: None,
-            copilot_login_in_progress: false,
+            sign_in: Default::default(),
         };
-        app.refresh_copilot_auth_status();
+        app.refresh_account();
         app.settings_draft = app.draft_for_provider(&app.chat.provider_id);
         app.refresh_sessions();
         if let Some(latest) = app.sessions.first().map(|session| session.id.clone()) {
@@ -1012,7 +1005,7 @@ impl eframe::App for DesktopApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_copilot_login();
+        self.poll_sign_in();
         self.poll_background();
         self.poll_turns(ctx);
         theme::set_dark(self.dark);

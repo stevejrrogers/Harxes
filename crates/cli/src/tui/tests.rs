@@ -42,6 +42,7 @@ fn app() -> App {
         view_rows: 0,
         revision: 0,
         cache: draw::Cache::default(),
+        login: None,
         selection: None,
         selected_text: String::new(),
         focused: true,

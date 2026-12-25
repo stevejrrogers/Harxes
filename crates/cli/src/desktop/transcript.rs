@@ -202,6 +202,7 @@ impl DesktopApp {
             return;
         };
         let p = pal();
+        let signed_out = error.contains(crate::copilot::NOT_SIGNED_IN);
         let interrupted = error == crate::chat::INTERRUPTED;
         let (title, action, fill) = match interrupted {
             true => ("This reply was interrupted", "Continue", p.code_bg),
@@ -222,6 +223,10 @@ impl DesktopApp {
                 ui.label(RichText::new(title).font(semibold(14.0)));
                 ui.label(RichText::new(error).size(13.0).color(p.text_dim));
                 ui.add_space(4.0);
+                if signed_out && !matches!(self.sign_in.account, Some(Some(_))) {
+                    self.sign_in_panel(ui);
+                    return;
+                }
                 retry = widgets::button(ui, action, Kind::Secondary, true).clicked();
             });
         if retry {
