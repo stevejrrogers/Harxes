@@ -47,6 +47,8 @@ Cách đo:
 - Đề, bộ chấm và lời giải mẫu: `bench/tasks.py`. Kết quả thô: `bench/results/2026-12-25-haiku-4.5.jsonl`.
 - Token vào gồm cả token đọc từ cache, ở cả hai bên.
 
+Sau lần đo này đã tìm ra một phần lý do Harxes chậm: Copilot chờ kết nối server GitHub tích hợp trước câu trả lời đầu tiên. Harxes giờ tắt server đó (khai báo `github-mcp-server` trong `mcp.json` nếu cần). Câu trả lời một chữ giảm từ 6,5-10,2 giây xuống 4,3-5,6; Claude Code là 2,6-3,3. Bảng trên là số trước khi sửa, chưa đo lại 20 việc.
+
 Giới hạn:
 
 - Mỗi việc chỉ chạy một lần: chênh một việc là chưa có ý nghĩa.

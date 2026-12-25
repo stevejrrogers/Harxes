@@ -35,6 +35,7 @@ use tokio::{
 };
 
 pub const TOKEN_KEY: &str = "HARXES_GITHUB_COPILOT_TOKEN";
+const BUILT_IN_MCP_SERVER: &str = "github-mcp-server";
 
 #[derive(Debug)]
 pub enum LoginUpdate {
@@ -1029,25 +1030,24 @@ impl CopilotAgent {
 
         // MCP servers from .harxes/mcp.json (project) or ~/.harxes/mcp.json:
         // the Copilot runtime manages them natively.
-        {
-            if let Some(cfg) = crate::compose::load_mcp_config() {
-                if !cfg.servers.is_empty() {
-                    let mut servers = copilot_sdk::IndexMap::new();
-                    for (name, sc) in cfg.servers {
-                        servers.insert(
-                            name,
-                            copilot_sdk::types::McpServerConfig::Stdio(
-                                copilot_sdk::types::McpStdioServerConfig {
-                                    command: sc.command,
-                                    args: sc.args,
-                                    ..Default::default()
-                                },
-                            ),
-                        );
-                    }
-                    config = config.with_mcp(|mcp| mcp.with_servers(servers));
-                }
-            }
+        let configured = crate::compose::load_mcp_config().map(|config| config.servers);
+        let mut servers = copilot_sdk::IndexMap::new();
+        for (name, server) in configured.into_iter().flatten() {
+            let server = copilot_sdk::types::McpStdioServerConfig {
+                command: server.command,
+                args: server.args,
+                ..Default::default()
+            };
+            servers.insert(name, copilot_sdk::types::McpServerConfig::Stdio(server));
+        }
+        // Copilot connects to its own GitHub server before the first reply,
+        // which takes seconds and adds tools to every request. The agent has
+        // `gh`, and a user who wants that server can list it in mcp.json.
+        if !servers.contains_key(BUILT_IN_MCP_SERVER) {
+            config = config.with_mcp(|mcp| mcp.with_disabled_servers([BUILT_IN_MCP_SERVER]));
+        }
+        if !servers.is_empty() {
+            config = config.with_mcp(|mcp| mcp.with_servers(servers));
         }
 
         if let Some(workspace) = &self.workspace {
