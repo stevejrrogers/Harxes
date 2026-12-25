@@ -56,25 +56,30 @@ pub enum LoginUpdate {
     Failed(String),
 }
 
-/// Start the bundled Copilot runtime. It does the signing in and keeps the
-/// credentials in the system's secure storage; Harxes never sees them.
-async fn start_runtime(token: Option<String>) -> Result<Client, String> {
+/// Start the bundled Copilot runtime, with its files in `dir`.
+///
+/// Empty mode keeps it apart from the user's own Copilot CLI. It also turns
+/// the runtime's keychain off, so Harxes keeps the credential in its own.
+async fn start_runtime(token: Option<String>, dir: PathBuf) -> Result<Client, String> {
     let options = ClientOptions::new(ClientMode::Empty).with_github(|github| match token {
         Some(token) => github.with_token(token).with_use_logged_in_user(false),
         None => github.with_use_logged_in_user(true),
     });
-    let runtime_dir = PathBuf::from(crate::compose::default_config_dir()).join("copilot-runtime");
-    std::fs::create_dir_all(&runtime_dir)
+    std::fs::create_dir_all(&dir)
         .map_err(|error| format!("could not prepare Copilot runtime: {error}"))?;
     // bundled-cli feature only: the in-process runtime (SDK default) is not
     // compiled in, so spawn the bundled CLI over stdio.
     let runtime = RuntimeConnection::for_spawned_stdio(copilot_sdk::SpawnedProcessOptions {
-        owned: OwnedRuntimeOptions::new().with_base_directory(runtime_dir),
+        owned: OwnedRuntimeOptions::new().with_base_directory(dir),
         ..Default::default()
     });
     Client::start(options.with_runtime(runtime))
         .await
         .map_err(|error| format!("could not start Copilot: {error}"))
+}
+
+fn runtime_dir() -> PathBuf {
+    PathBuf::from(crate::compose::default_config_dir()).join("copilot-runtime")
 }
 
 pub const NOT_SIGNED_IN: &str = "You are not signed in to GitHub Copilot";
@@ -100,7 +105,7 @@ fn saved_token() -> Option<String> {
 /// Who Copilot requests are made as, or `None` when nobody is signed in.
 #[allow(dead_code)] // One-shot binaries and tests do not ask.
 pub async fn account() -> Result<Option<Account>, String> {
-    let client = start_runtime(saved_token()).await?;
+    let client = start_runtime(saved_token(), runtime_dir()).await?;
     let account = current_account(&client).await;
     let _ = client.stop().await;
     account
@@ -110,11 +115,11 @@ async fn current_account(client: &Client) -> Result<Option<Account>, String> {
     client
         .call("account.getCurrentAuth", Some(json!({})))
         .await
-        .map(|reply| parse_account(&reply))
+        .map(|reply| parse_account(&reply, saved_token().is_some()))
         .map_err(|error| format!("Could not read the GitHub account: {error}"))
 }
 
-fn parse_account(reply: &Value) -> Option<Account> {
+fn parse_account(reply: &Value, own: bool) -> Option<Account> {
     let info = reply.get("authInfo").filter(|info| info.is_object())?;
     let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_string);
     Some(Account {
@@ -122,25 +127,55 @@ fn parse_account(reply: &Value) -> Option<Account> {
         plan: text(info.pointer("/copilotUser/copilot_plan"))
             .filter(|plan| !plan.is_empty())
             .map(|plan| plan.replace('_', " ")),
-        own: info.get("type").and_then(Value::as_str) == Some("user"),
+        own,
     })
+}
+
+/// The runtime can only save a new sign-in to a file. This folder holds that
+/// file for the moment until the token is in the keychain, and goes when
+/// dropped, also when the sign-in is cancelled.
+struct SignInFolder(PathBuf);
+
+impl SignInFolder {
+    fn new(parent: PathBuf) -> Result<Self, String> {
+        let path = parent.join("copilot-sign-in");
+        // One may be left from a sign-in that was killed.
+        let _ = std::fs::remove_dir_all(&path);
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder
+            .create(&path)
+            .map_err(|error| format!("could not prepare the sign-in: {error}"))?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for SignInFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// Sign in with a code the user enters on github.com. Reports the code, and
 /// returns once the user has approved it. Dropping this cancels the sign-in.
 #[allow(dead_code)] // As above.
 pub async fn sign_in(on_code: impl Fn(LoginUpdate)) -> Result<Account, String> {
-    let client = start_runtime(None).await?;
-    let account = device_login(&client, on_code).await;
+    let folder = SignInFolder::new(crate::compose::default_config_dir().into())?;
+    let client = start_runtime(None, folder.0.clone()).await?;
+    let token = device_login(&client, on_code).await;
     let _ = client.stop().await;
-    if account.is_ok() {
-        // An older saved token would otherwise be used instead.
-        let _ = EnvSecretsVault.delete_secret(TOKEN_KEY);
-    }
-    account
+    drop(folder);
+    EnvSecretsVault
+        .set_secret(TOKEN_KEY, &token?)
+        .map_err(|error| format!("Could not save the sign-in to the keychain: {error}"))?;
+    account()
+        .await?
+        .ok_or_else(|| "GitHub did not accept the new sign-in.".to_string())
 }
 
-async fn device_login(client: &Client, on_code: impl Fn(LoginUpdate)) -> Result<Account, String> {
+async fn device_login(client: &Client, on_code: impl Fn(LoginUpdate)) -> Result<String, String> {
     let call = |method: &'static str, params: Value| async move {
         let reply = client.call(method, Some(params)).await;
         reply.map_err(|error| format!("GitHub sign-in failed: {error}"))
@@ -151,21 +186,48 @@ async fn device_login(client: &Client, on_code: impl Fn(LoginUpdate)) -> Result<
     )
     .await?;
     let mut step = login_step(&begun["step"])?;
-    while let LoginStep::Code { code, url } = step {
-        on_code(LoginUpdate::DeviceCode { code, url });
+    let mut flow = json!({ "flowId": begun["flowId"] });
+    loop {
+        match step {
+            LoginStep::Code { code, url } => on_code(LoginUpdate::DeviceCode { code, url }),
+            // Into the private folder, see `SignInFolder`.
+            LoginStep::MayUseFile if flow.get("allowPlaintext").is_none() => {
+                flow["allowPlaintext"] = true.into();
+            }
+            LoginStep::MayUseFile => return Err("Could not save the GitHub sign-in.".into()),
+            LoginStep::Done { login } => {
+                let users = call("account.getAllUsers", json!({})).await?;
+                return new_token(&users, &login)
+                    .ok_or_else(|| "GitHub approved, but gave no credential.".to_string());
+            }
+        }
         // Answers once the user has approved, refused, or let the code expire.
-        let flow = json!({ "flowId": begun["flowId"] });
-        step = login_step(&call("account.deviceCodeLogin.advance", flow).await?)?;
+        step = login_step(&call("account.deviceCodeLogin.advance", flow.clone()).await?)?;
     }
-    current_account(client)
-        .await?
-        .ok_or_else(|| "GitHub approved the sign-in, but no account was saved.".to_string())
+}
+
+/// The credential of the sign-in just made; the list can also hold the GitHub
+/// CLI's account, which may be the same person.
+fn new_token(users: &Value, login: &str) -> Option<String> {
+    let found = users.as_array()?.iter().find(|user| {
+        user["authInfo"]["type"] == "user"
+            && (login.is_empty() || user["authInfo"]["login"] == login)
+    })?;
+    let token = found["token"].as_str().filter(|token| !token.is_empty());
+    token.map(str::to_string)
 }
 
 #[derive(Debug, PartialEq)]
 enum LoginStep {
-    Code { code: String, url: String },
-    Done,
+    Code {
+        code: String,
+        url: String,
+    },
+    /// The credential can only be saved to a file.
+    MayUseFile,
+    Done {
+        login: String,
+    },
 }
 
 fn login_step(step: &Value) -> Result<LoginStep, String> {
@@ -180,14 +242,10 @@ fn login_step(step: &Value) -> Result<LoginStep, String> {
             Ok(LoginStep::Code { code, url })
         }
         "completed" => match step["result"]["status"].as_str().unwrap_or_default() {
-            "completed" => Ok(LoginStep::Done),
-            // Only offered where there is no keychain. A readable token on
-            // disk is not something to accept on the user's behalf.
-            "needs-plaintext-consent" => Err(
-                "This system has no secure storage for the sign-in. Set COPILOT_GITHUB_TOKEN, \
-                 or sign in with the GitHub CLI (gh auth login)."
-                    .into(),
-            ),
+            "completed" => Ok(LoginStep::Done {
+                login: step["result"]["login"].as_str().unwrap_or_default().into(),
+            }),
+            "needs-plaintext-consent" => Ok(LoginStep::MayUseFile),
             other => Err(format!("GitHub sign-in did not finish ({other}).")),
         },
         "error" => Err(format!("GitHub sign-in failed: {}", text("message"))),
@@ -195,29 +253,14 @@ fn login_step(step: &Value) -> Result<LoginStep, String> {
     }
 }
 
-/// Sign out the account that was signed in from Harxes. Returns who is signed
+/// Forget the account that was signed in from Harxes. Returns who is signed
 /// in afterwards: the GitHub CLI's account may still be.
 #[allow(dead_code)] // As above.
 pub async fn sign_out() -> Result<Option<Account>, String> {
-    if saved_token().is_some() {
-        EnvSecretsVault
-            .delete_secret(TOKEN_KEY)
-            .map_err(|error| format!("Could not remove the saved GitHub token: {error}"))?;
-    }
-    let client = start_runtime(None).await?;
-    let result = async {
-        // Accounts from the GitHub CLI are not Harxes's to sign out.
-        if current_account(&client).await?.is_some_and(|a| a.own) {
-            client
-                .call("account.logoutCurrent", Some(json!({})))
-                .await
-                .map_err(|error| format!("Could not sign out: {error}"))?;
-        }
-        current_account(&client).await
-    }
-    .await;
-    let _ = client.stop().await;
-    result
+    EnvSecretsVault
+        .delete_secret(TOKEN_KEY)
+        .map_err(|error| format!("Could not remove the saved GitHub sign-in: {error}"))?;
+    account().await
 }
 
 struct WorkspaceTools {
@@ -908,7 +951,7 @@ impl CopilotAgent {
     }
 
     async fn start_client(&self) -> Result<Client, harxes_core_domain::ports::LlmError> {
-        start_runtime(self.token.clone())
+        start_runtime(self.token.clone(), runtime_dir())
             .await
             .map_err(copilot_request_error)
     }
@@ -1292,7 +1335,10 @@ fn copilot_request_error(message: String) -> harxes_core_domain::ports::LlmError
 
 #[cfg(test)]
 mod tests {
-    use super::{fingerprint, format_history, login_step, parse_account, LoginStep, TurnLog};
+    use super::{
+        fingerprint, format_history, login_step, new_token, parse_account, LoginStep, SignInFolder,
+        TurnLog,
+    };
     use harxes_core_domain::domain::value_objects::{Message, Role};
     use serde_json::json;
 
@@ -1374,9 +1420,11 @@ mod tests {
         };
         assert_eq!(login_step(&code), Ok(shown));
         let status = |status: &str| json!({"kind": "completed", "result": {"status": status}});
-        assert_eq!(login_step(&status("completed")), Ok(LoginStep::Done));
-        // Never store a token in the open without the user deciding so.
-        assert!(login_step(&status("needs-plaintext-consent")).is_err());
+        let done = LoginStep::Done { login: "".into() };
+        assert_eq!(login_step(&status("completed")), Ok(done));
+        // What the runtime answers when its keychain is off.
+        let file = login_step(&status("needs-plaintext-consent"));
+        assert_eq!(file, Ok(LoginStep::MayUseFile));
         let refused = json!({"kind": "error", "message": "access denied"});
         assert!(login_step(&refused).unwrap_err().contains("access denied"));
         let elsewhere = json!({
@@ -1388,17 +1436,40 @@ mod tests {
 
     #[test]
     fn the_account_says_whose_sign_in_it_is() {
-        assert_eq!(parse_account(&json!({})), None);
-        let reply = |kind: &str| {
-            json!({"authInfo": {
-                "type": kind, "login": "octocat",
-                "copilotUser": {"copilot_plan": "individual_pro"}
-            }})
-        };
-        let own = parse_account(&reply("user")).unwrap();
-        assert_eq!(own.login, "octocat");
-        assert_eq!(own.plan.as_deref(), Some("individual pro"));
-        assert!(own.own);
-        assert!(!parse_account(&reply("gh-cli")).unwrap().own);
+        assert_eq!(parse_account(&json!({}), true), None);
+        let reply = json!({"authInfo": {
+            "type": "token", "login": "octocat",
+            "copilotUser": {"copilot_plan": "individual_pro"}
+        }});
+        let account = parse_account(&reply, true).unwrap();
+        assert_eq!(account.login, "octocat");
+        assert_eq!(account.plan.as_deref(), Some("individual pro"));
+        assert!(account.own);
+        assert!(!parse_account(&reply, false).unwrap().own);
+    }
+
+    #[test]
+    fn the_new_sign_in_is_kept_and_not_the_github_clis() {
+        let user = |kind: &str, login: &str, token: &str| json!({"authInfo": {"type": kind, "login": login}, "token": token});
+        let users = json!([user("gh-cli", "me", "old"), user("user", "me", "new")]);
+        assert_eq!(new_token(&users, "me").as_deref(), Some("new"));
+        assert_eq!(new_token(&users, "").as_deref(), Some("new"));
+        assert_eq!(new_token(&json!([user("gh-cli", "me", "old")]), "me"), None);
+        assert_eq!(new_token(&json!([user("user", "me", "")]), "me"), None);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_sign_in_folder_is_private_and_goes_away() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = std::env::temp_dir().join(format!("hx-sign-in-{}", std::process::id()));
+        let folder = SignInFolder::new(parent.clone()).unwrap();
+        let path = folder.0.clone();
+        std::fs::write(path.join("config.json"), "secret").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        drop(folder);
+        assert!(!path.exists());
+        std::fs::remove_dir_all(parent).unwrap();
     }
 }
