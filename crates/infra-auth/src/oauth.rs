@@ -251,6 +251,50 @@ async fn chatgpt(
         Ok(callback) => callback,
         Err(_) => Callback::listen("127.0.0.1", 0).await?,
     };
+    // The first sign-in registers this app and is given an id to keep.
+    let known = earlier.map(|login| (login.client_id, login.id_token));
+    match chatgpt_once(site, &callback, known, host_id, &open).await {
+        // OpenAI's advice for a refused code: ask again, as the app it has
+        // just registered. Once only, or the browser would keep opening.
+        Err(ChatGptFailure::CodeRefused { client_id }) => {
+            let known = Some((client_id, None));
+            chatgpt_once(site, &callback, known, host_id, &open).await
+        }
+        result => result,
+    }
+    .map_err(|failure| match failure {
+        ChatGptFailure::CodeRefused { .. } => {
+            "ChatGPT approved, then refused to finish the sign-in, twice (invalid_grant)".into()
+        }
+        ChatGptFailure::Other(error) => error,
+    })
+}
+
+enum ChatGptFailure {
+    CodeRefused { client_id: String },
+    Other(String),
+}
+
+impl From<String> for ChatGptFailure {
+    fn from(error: String) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<&str> for ChatGptFailure {
+    fn from(error: &str) -> Self {
+        Self::Other(error.into())
+    }
+}
+
+/// `known` is this app's id, and the account that used it before.
+async fn chatgpt_once(
+    site: &str,
+    callback: &Callback,
+    known: Option<(String, Option<String>)>,
+    host_id: &str,
+    open: impl Fn(String),
+) -> Result<Login, ChatGptFailure> {
     let (verifier, state, nonce) = (secret()?, secret()?, secret()?);
     let scope = format!("openid profile email offline_access resource.invoke {PLAN_USE}");
     let challenge = challenge(&verifier);
@@ -265,15 +309,12 @@ async fn chatgpt(
         ("code_challenge", &challenge),
         ("code_challenge_method", "S256"),
     ];
-    // The first sign-in registers this app and is given an id to keep.
-    let known = earlier.as_ref().and_then(|login| {
-        let id_token = login.id_token.as_deref()?;
-        Some((login.client_id.as_str(), id_token))
-    });
-    match known {
+    match &known {
         Some((client_id, id_token)) => {
             query.push(("client_id", client_id));
-            query.push(("id_token_hint", id_token));
+            if let Some(id_token) = id_token {
+                query.push(("id_token_hint", id_token));
+            }
         }
         None => {
             query.push(("client_id", "dynamic_agent_client"));
@@ -285,11 +326,11 @@ async fn chatgpt(
     if answer.get("iss").is_ok_and(|issuer| issuer != site) {
         return Err("the answer did not come from ChatGPT".into());
     }
-    let client_id = match (known, answer.get("client_id")) {
-        (Some((known, _)), Ok(given)) if given != known => {
+    let client_id = match (&known, answer.get("client_id")) {
+        (Some((known, _)), Ok(given)) if given != known.as_str() => {
             return Err("ChatGPT answered for another app".into());
         }
-        (Some((known, _)), _) => known.to_string(),
+        (Some((known, _)), _) => known.clone(),
         (None, given) => given?.to_string(),
     };
     let token_url = format!("{site}/api/accounts/oauth/token");
@@ -301,7 +342,12 @@ async fn chatgpt(
         ("redirect_uri", &callback.address),
         ("resource", CHATGPT_API),
     ];
-    let reply = post_form(&token_url, &form).await.map_err(Failure::text)?;
+    let reply = match post_form(&token_url, &form).await {
+        Err(Failure::Refused(text)) if text.contains("invalid_grant") => {
+            return Err(ChatGptFailure::CodeRefused { client_id });
+        }
+        reply => reply.map_err(Failure::text)?,
+    };
     let tokens = Tokens::read(&reply)?;
     let id_token = tokens.id.ok_or("ChatGPT sent no account")?;
     let claims = claims(&id_token, site, &client_id, &nonce)?;

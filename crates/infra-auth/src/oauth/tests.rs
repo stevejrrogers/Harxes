@@ -250,3 +250,24 @@ fn only_our_own_answer_counts() {
     assert!(origin("localhost:4000").is_err());
     assert!(uuid([255; 16]).starts_with("urn:uuid:ffffffff-ffff-4fff-bfff-"));
 }
+
+#[tokio::test]
+async fn chatgpt_asks_once_more_when_the_code_is_refused() {
+    let fake = fake(|_, _| (400, json!({ "error": "invalid_grant" }))).await;
+    let (approve, _) = approve("redirect_uri", "&client_id=oaiapp_1");
+    let pages: Arc<Mutex<Vec<String>>> = Default::default();
+    let seen = pages.clone();
+    let open = move |url: String| {
+        seen.lock().unwrap().push(url.clone());
+        approve(url);
+    };
+    let result = chatgpt(&fake.site, None, "urn:uuid:1", open).await;
+    assert!(result.err().unwrap().contains("invalid_grant"));
+    let pages = pages.lock().unwrap();
+    assert_eq!(pages.len(), 2);
+    let (first, second) = (query(&pages[0]), query(&pages[1]));
+    assert_eq!(first["client_id"], "dynamic_agent_client");
+    assert_eq!(second["client_id"], "oaiapp_1");
+    assert_ne!(first["state"], second["state"]);
+    assert_ne!(first["code_challenge"], second["code_challenge"]);
+}
