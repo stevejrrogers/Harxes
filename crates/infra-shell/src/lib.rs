@@ -1,13 +1,18 @@
 //! Driven-port adapter (hexagonal infrastructure ring): executes shell
 //! commands on the host OS with a configurable timeout.
 
+mod sandbox;
+
 use std::process::Stdio;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use harxes_core_domain::ports::{CommandOutput, ShellError, ShellExitStatus, ShellPort};
+use harxes_core_domain::ports::{
+    CommandOutput, SandboxAccess, ShellError, ShellExitStatus, ShellPort,
+};
 
 /// Adapter that spawns the host OS command shell with a timeout.
+#[derive(Clone)]
 pub struct TokioCommandShell {
     default_timeout: Duration,
 }
@@ -34,6 +39,16 @@ impl ShellPort for TokioCommandShell {
     ) -> Result<CommandOutput, ShellError> {
         run_shell(self.default_timeout, working_dir, cmd, env).await
     }
+
+    async fn run_sandboxed(
+        &self,
+        working_dir: &str,
+        cmd: &str,
+        access: SandboxAccess,
+    ) -> Option<Result<CommandOutput, ShellError>> {
+        let (command, _scratch) = sandbox::command(working_dir, access)?;
+        Some(run(command, self.default_timeout, working_dir, cmd).await)
+    }
 }
 
 async fn run_shell(
@@ -57,6 +72,16 @@ async fn run_shell(
     for (k, v) in env {
         command.env(k, v);
     }
+    run(command, timeout, working_dir, cmd).await
+}
+
+/// Run `cmd` with a shell that takes it as its last argument.
+async fn run(
+    mut command: tokio::process::Command,
+    timeout: Duration,
+    working_dir: &str,
+    cmd: &str,
+) -> Result<CommandOutput, ShellError> {
     // Run in its own process group so a timeout can kill the whole tree,
     // not just /bin/sh.
     #[cfg(unix)]

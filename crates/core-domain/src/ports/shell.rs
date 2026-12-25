@@ -39,6 +39,14 @@ impl std::fmt::Display for ShellError {
 
 impl std::error::Error for ShellError {}
 
+/// What a command may change while nobody has approved it. The network and the
+/// user's own files are out of reach either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxAccess {
+    ReadOnly,
+    WriteProject,
+}
+
 /// Driven port (hexagonal): infrastructure implements this by spawning OS
 /// processes. Domain/application never touch the process directly.
 #[async_trait]
@@ -55,5 +63,16 @@ pub trait ShellPort: Send + Sync {
         _env: &[(String, String)],
     ) -> Result<CommandOutput, ShellError> {
         self.run_command(working_dir, cmd).await
+    }
+
+    /// Run where it can do no harm. None when that is not possible here, and
+    /// then nothing has run.
+    async fn run_sandboxed(
+        &self,
+        _working_dir: &str,
+        _cmd: &str,
+        _access: SandboxAccess,
+    ) -> Option<Result<CommandOutput, ShellError>> {
+        None
     }
 }

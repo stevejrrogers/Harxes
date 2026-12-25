@@ -385,7 +385,10 @@ impl AgentLoop {
         let mut images = Vec::new();
         let text = match ToolId::parse(call.name.as_str()) {
             Some(tool) => match parse_args(tool, &call.arguments) {
-                ParsedArgs::Bash { command } => self.run_bash(&command).await,
+                ParsedArgs::Bash {
+                    command,
+                    unrestricted,
+                } => self.run_bash(&command, unrestricted).await,
                 ParsedArgs::Read {
                     path,
                     offset,
@@ -464,38 +467,14 @@ impl AgentLoop {
         a.replace('\n', " ")
     }
 
-    async fn run_bash(&self, cmd: &str) -> String {
-        use harxes_core_domain::ports::ShellExitStatus;
+    async fn run_bash(&self, cmd: &str, unrestricted: bool) -> String {
+        use crate::services::commands;
+        let folder = self.working_directory.to_string_lossy();
         if self.require_bash_approval || Self::is_dangerous(cmd) {
-            match &self.decider {
-                Some(d) => {
-                    if !d.decide_bash(cmd) {
-                        return format!("permission denied: '{cmd}' was not approved");
-                    }
-                }
-                // Fail closed: approval required but nobody can grant it.
-                None => {
-                    return format!(
-                        "permission required: '{cmd}' needs approval but no approver is attached"
-                    )
-                }
-            }
-        }
-        let working_directory = self.working_directory.to_string_lossy();
-        match self.shell.run_command(&working_directory, cmd).await {
-            Ok(o) => {
-                let code = match o.exit_status {
-                    ShellExitStatus::Success => 0,
-                    ShellExitStatus::Failure(c) => c,
-                };
-                format!(
-                    "exit={} stdout={} stderr={}",
-                    code,
-                    o.stdout.trim(),
-                    o.stderr.trim()
-                )
-            }
-            Err(e) => format!("shell error {e}"),
+            let decider = self.decider.as_deref();
+            commands::run(&*self.shell, decider, &folder, cmd, unrestricted).await
+        } else {
+            commands::run_freely(&*self.shell, &folder, cmd).await
         }
     }
 
@@ -1922,11 +1901,11 @@ mod tests {
         let a = AgentLoop::new(llm, shell, fsys).with_decider(gate);
 
         // Dangerous prefix -> decider consulted and denies.
-        let denied = a.run_bash("rm -rf /").await;
+        let denied = a.run_bash("rm -rf /", false).await;
         assert!(denied.contains("permission denied"), "got: {denied}");
 
         // Safe command runs without consulting the decider.
-        let ran = a.run_bash("echo hi").await;
+        let ran = a.run_bash("echo hi", false).await;
         assert!(ran.contains("exit=0"));
 
         let gate = Arc::new(DenyAll(AtomicBool::new(true)));
@@ -1937,7 +1916,7 @@ mod tests {
         )
         .with_decider(gate)
         .with_bash_approval(true);
-        let denied = requires_approval.run_bash("echo hi").await;
+        let denied = requires_approval.run_bash("echo hi", false).await;
         assert!(denied.contains("permission denied"));
     }
 

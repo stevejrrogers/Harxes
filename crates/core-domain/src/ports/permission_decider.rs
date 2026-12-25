@@ -12,6 +12,11 @@ pub trait PermissionDecider: Send + Sync {
     }
     /// Called before running a command flagged as potentially dangerous.
     fn decide_bash(&self, command: &str) -> bool;
+    /// How to try a command before asking about it. None to ask right away, or
+    /// when it needs no approval at all.
+    fn sandbox(&self, _command: &str) -> Option<super::SandboxAccess> {
+        None
+    }
     /// Called before an external tool (MCP, web) runs. Refused unless the
     /// caller knows how to ask.
     fn decide_tool(&self, _approval: &super::ToolApproval) -> bool {

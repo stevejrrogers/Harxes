@@ -50,6 +50,22 @@ The terminal and the desktop app share chats, settings and behaviour.
 - Events log to `~/.harxes/sessions/<id>.events.jsonl` for audit and tooling
   (terminal chats).
 
+### Commands and the sandbox
+
+On macOS and Linux (with `bubblewrap` installed) a command that would need your
+approval is tried in a sandbox first, and you are asked only when it needs more:
+
+- no network, and no access to the keychain, clipboard or other programs;
+- your home folder is hidden except for the project and installed toolchains,
+  and variables that look like keys or tokens are removed;
+- in "Ask first" and "Plan" nothing can be written; in "Accept edits" only the
+  project can, without its git hooks, git config and editor or agent settings.
+
+Commands you always allow, and everything in "Skip approvals", run without it.
+So do hooks and MCP servers. Turn it off with `"sandbox": false` in
+`~/.harxes/config.json`. It limits accidents and unseen changes; for code you
+do not trust at all, use a virtual machine.
+
 ### In your editor
 
 VS Code has its own extension: see [editors/vscode](editors/vscode/README.md).

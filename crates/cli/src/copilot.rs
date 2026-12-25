@@ -14,13 +14,12 @@ use harxes_app::ports::{AgentPort, ConversationResult};
 use harxes_app::services::hooks::ToolHooks;
 use harxes_app::usecases::agent_loop::{LoopLimits, LoopOutcome};
 use harxes_core_domain::domain::services::tool_protocol::{
-    clip_output, glob_parameters, parse_args, parse_todo, todo_parameters, ParsedArgs, ToolId,
-    GLOB_DESCRIPTION, TODO_DESCRIPTION,
+    bash_parameters, clip_output, glob_parameters, parse_args, parse_todo, todo_parameters,
+    ParsedArgs, ToolId, BASH_DESCRIPTION, GLOB_DESCRIPTION, TODO_DESCRIPTION,
 };
 use harxes_core_domain::domain::value_objects::{ImageRef, Message, ProviderId, Role, ToolCall};
 use harxes_core_domain::ports::{
-    CommandOutput, ConfigStorePort, FileSystemPort, ImageStorePort, ShellExitStatus, ShellPort,
-    TextDeltaSink, ToolBackendPort, ToolObserver,
+    ConfigStorePort, FileSystemPort, ImageStorePort, TextDeltaSink, ToolBackendPort, ToolObserver,
 };
 use harxes_infra_auth::EnvSecretsVault;
 use harxes_infra_fs::images::ImageStore;
@@ -285,15 +284,8 @@ impl WorkspaceTools {
         });
         let mut tools = vec![
             Tool::new("workspace_bash")
-                .with_description("Run a shell command in the selected workspace.")
-                .with_parameters(json!({
-                    "type": "object",
-                    "properties": {
-                        "command": { "type": "string", "description": "Shell command to run." }
-                    },
-                    "required": ["command"],
-                    "additionalProperties": false
-                }))
+                .with_description(BASH_DESCRIPTION)
+                .with_parameters(bash_parameters())
                 .with_skip_permission(true)
                 .with_handler(self.clone()),
             Tool::new("workspace_read")
@@ -372,40 +364,33 @@ impl WorkspaceTools {
     ) -> Result<ToolResult, copilot_sdk::Error> {
         match invocation.tool_name.as_str() {
             "workspace_bash" => {
-                let Some(command) = invocation.arguments.get("command").and_then(Value::as_str)
+                let arguments = invocation.arguments.to_string();
+                let ParsedArgs::Bash {
+                    command,
+                    unrestricted,
+                } = parse_args(ToolId::Bash, &arguments)
                 else {
                     return Ok(ToolResult::Text(
                         "tool error: command must be a string".into(),
                     ));
                 };
-                // Respect the user's always-allow list before asking.
-                let decider = self.decider.clone();
-                let cmd_for_decider = command.to_string();
-                let approved = tokio::task::spawn_blocking(move || {
-                    use harxes_core_domain::ports::PermissionDecider;
-                    decider.decide_bash(&cmd_for_decider)
-                })
-                .await
-                .map_err(|e| format!("could not complete approval: {e}"));
-                match approved {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        return Ok(ToolResult::Text(
-                            "permission denied: command was not approved".into(),
-                        ));
-                    }
-                    Err(error) => {
-                        return Ok(ToolResult::Text(format!("permission error: {error}")));
-                    }
-                }
-                let working_dir = self.workspace.to_string_lossy();
-                let result = match self.shell.run_command(&working_dir, command).await {
-                    Ok(result) => result,
-                    Err(error) => {
-                        return Ok(ToolResult::Text(format!("shell error: {error}")));
-                    }
-                };
-                Ok(ToolResult::Text(format_command_output(result)))
+                let (shell, decider) = (self.shell.clone(), self.decider.clone());
+                let folder = self.workspace.to_string_lossy().into_owned();
+                let runtime = tokio::runtime::Handle::current();
+                // Waiting for the user's answer blocks its thread.
+                let result = tokio::task::spawn_blocking(move || {
+                    let run = harxes_app::services::commands::run(
+                        &shell,
+                        Some(&*decider),
+                        &folder,
+                        &command,
+                        unrestricted,
+                    );
+                    runtime.block_on(run)
+                });
+                Ok(ToolResult::Text(result.await.unwrap_or_else(|error| {
+                    format!("permission error: could not run the command: {error}")
+                })))
             }
             "workspace_read" => {
                 let arguments = invocation.arguments.to_string();
@@ -666,18 +651,6 @@ impl ToolHandler for WorkspaceTools {
             other => other,
         })
     }
-}
-
-fn format_command_output(output: CommandOutput) -> String {
-    let code = match output.exit_status {
-        ShellExitStatus::Success => 0,
-        ShellExitStatus::Failure(code) => code,
-    };
-    format!(
-        "exit={code} stdout={} stderr={}",
-        output.stdout.trim(),
-        output.stderr.trim()
-    )
 }
 
 pub struct CopilotAgent {

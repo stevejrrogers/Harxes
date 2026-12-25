@@ -51,6 +51,8 @@ impl ToolId {
 pub enum ParsedArgs {
     Bash {
         command: String,
+        /// Must run outside the sandbox.
+        unrestricted: bool,
     },
     Read {
         path: String,
@@ -184,18 +186,24 @@ pub fn clip_output(output: String) -> String {
     )
 }
 
+pub const BASH_DESCRIPTION: &str = "Run a shell command in the project and capture its output. It may first run in a sandbox without network, where the home folder is hidden and writing is limited.";
+
+pub fn bash_parameters() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "command": { "type": "string" },
+            "unrestricted": { "type": "boolean", "description": "Skip the sandbox, which can mean asking the user. Only for a command that needs the network, writes outside the project, or was stopped by the sandbox." }
+        },
+        "required": ["command"],
+        "additionalProperties": false
+    })
+}
+
 /// The full set of tool specifications offered to the model.
 pub fn all_tool_specs() -> Vec<ToolSpec> {
     vec![
-        ToolSpec::new("Bash", "Run a shell command and capture its output.")
-            .with_parameters(serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "command": { "type": "string" }
-                },
-                "required": ["command"],
-                "additionalProperties": false
-            })),
+        ToolSpec::new("Bash", BASH_DESCRIPTION).with_parameters(bash_parameters()),
         ToolSpec::new("Read", "Read a file from disk by path; images are shown to you. Long files come in parts: pass offset and limit to read a given range of lines.")
             .with_parameters(serde_json::json!({
                 "type": "object",
@@ -281,6 +289,7 @@ pub fn parse_args(tool: ToolId, raw: &str) -> ParsedArgs {
                     return match obj.get("command").and_then(|x| x.as_str()) {
                         Some(command) => ParsedArgs::Bash {
                             command: command.to_string(),
+                            unrestricted: obj.get("unrestricted") == Some(&true.into()),
                         },
                         None => ParsedArgs::Invalid {
                             reason: "Bash requires a string 'command' argument".into(),
@@ -381,6 +390,7 @@ pub fn parse_args(tool: ToolId, raw: &str) -> ParsedArgs {
     match tool {
         ToolId::Bash => ParsedArgs::Bash {
             command: raw.trim().to_string(),
+            unrestricted: false,
         },
         ToolId::Read => ParsedArgs::Read {
             path: raw.trim().to_string(),
@@ -443,7 +453,7 @@ mod tests {
     #[test]
     fn parse_json_bash_args() {
         match parse_args(ToolId::Bash, r#"{"command":"echo hi"}"#) {
-            ParsedArgs::Bash { command } => assert_eq!(command, "echo hi"),
+            ParsedArgs::Bash { command, .. } => assert_eq!(command, "echo hi"),
             _ => panic!("expected bash"),
         }
     }

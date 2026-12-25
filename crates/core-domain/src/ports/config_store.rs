@@ -53,6 +53,9 @@ pub struct HarxesConfig {
     /// everything else, also when nothing needs approval.
     #[serde(default)]
     pub denied_commands: Vec<String>,
+    /// Try commands in a sandbox before asking about them. On unless false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<bool>,
     /// How hard the model thinks: low, medium, high, xhigh or max. The
     /// model's own default when missing.
     #[serde(default)]

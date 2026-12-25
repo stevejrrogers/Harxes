@@ -160,8 +160,10 @@ Done khi: có test tắt tiến trình ở giữa lượt mà không mất bư�
 
 ## Phase 9 — An toàn hơn hỏi quyền
 
-1. Sandbox lệnh trên macOS và Linux: chỉ ghi trong workspace, mạng tắt mặc định.
-2. Lệnh nằm gọn trong sandbox chạy không cần hỏi; vượt ra mới hỏi.
+1. Sandbox lệnh trên macOS và Linux: chỉ ghi trong workspace, mạng tắt mặc định. **Đã xong trên macOS**,
+   có bộ test thử thoát ra; bản Linux (bubblewrap) đã viết nhưng chưa chạy thử lần nào.
+2. Lệnh nằm gọn trong sandbox chạy không cần hỏi; vượt ra mới hỏi. **Đã xong.** Còn thiếu: cho phép từng
+   tên miền, và biên dịch C/Swift (clang ghi file tạm ngoài thư mục cho phép nên vẫn phải hỏi).
 3. Điểm khôi phục tự động trước mỗi lượt, gồm cả thay đổi do lệnh gây ra.
 
 Done khi: bộ test thử ghi ra ngoài và gọi mạng đều bị chặn; số lần hỏi giảm rõ ở bộ đo Phase 7.

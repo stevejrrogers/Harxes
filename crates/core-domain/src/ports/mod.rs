@@ -21,6 +21,6 @@ pub use llm::{AgentResponse, LlmError, LlmPort, TextDeltaSink};
 pub use permission_decider::PermissionDecider;
 pub use secrets_vault::{keys, ApiKeyPort, SecretsVaultPort};
 pub use session::{SessionRecord, SessionStoreError, SessionStorePort, TurnUsage};
-pub use shell::{CommandOutput, ShellError, ShellExitStatus, ShellPort};
+pub use shell::{CommandOutput, SandboxAccess, ShellError, ShellExitStatus, ShellPort};
 pub use tool_backend::{ImageStorePort, ToolApproval, ToolBackendPort, ToolReply, WEB_NOTICE};
 pub use tool_observer::ToolObserver;

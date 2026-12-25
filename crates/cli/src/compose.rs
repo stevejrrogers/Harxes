@@ -7,8 +7,8 @@ use std::sync::Arc;
 use harxes_app::ports::AgentPort;
 use harxes_app::services::provider_registry::{ProviderDescriptor, ProviderRegistry};
 use harxes_app::usecases::agent_loop::{AgentLoop, LoopLimits};
-use harxes_core_domain::ports::ProviderConfig;
 use harxes_core_domain::ports::{ApiKeyPort, ConfigStorePort, LlmPort, SecretsVaultPort};
+use harxes_core_domain::ports::{ProviderConfig, SandboxAccess};
 use harxes_infra_auth::oauth::{LoginKey, Service};
 use harxes_infra_auth::EnvSecretsVault;
 use harxes_infra_fs::{HostFileSystem, WorkspaceFileSystem};
@@ -715,6 +715,8 @@ pub struct GateDecider {
     pub allowed_commands: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
     /// Patterns of commands never to run, whatever the mode.
     pub denied_commands: Vec<String>,
+    /// Try commands in a sandbox before asking.
+    pub sandbox: bool,
 }
 
 impl GateDecider {
@@ -725,7 +727,25 @@ impl GateDecider {
             gate,
             allowed_commands: Arc::new(std::sync::Mutex::new(allowed)),
             denied_commands: config.denied_commands,
+            sandbox: config.sandbox.unwrap_or(true),
         }
+    }
+
+    fn is_denied(&self, command: &str) -> bool {
+        use harxes_app::services::patterns::line_contains;
+        self.denied_commands
+            .iter()
+            .any(|p| line_contains(p, command))
+    }
+
+    /// Allowed earlier, or harmless.
+    fn is_known(&self, command: &str) -> bool {
+        use harxes_app::services::patterns::covers_command;
+        is_read_only(command)
+            || command_word(command).is_some_and(|word| {
+                let allowed = self.allowed_commands.lock().unwrap();
+                allowed.contains(&word) || allowed.iter().any(|p| covers_command(p, command))
+            })
     }
 }
 
@@ -785,25 +805,25 @@ impl harxes_core_domain::ports::PermissionDecider for GateDecider {
         self.gate
             .request_with_command(&approval.description, Some(key.clone()))
     }
+    fn sandbox(&self, command: &str) -> Option<SandboxAccess> {
+        if !self.sandbox || self.is_denied(command) || self.is_known(command) {
+            return None;
+        }
+        // It may do on its own what edits may do in this mode, and no more.
+        match self.gate.mode() {
+            PermissionMode::Ask | PermissionMode::Plan => Some(SandboxAccess::ReadOnly),
+            PermissionMode::AcceptEdits => Some(SandboxAccess::WriteProject),
+            PermissionMode::Auto => None,
+        }
+    }
     fn decide_bash(&self, command: &str) -> bool {
-        use harxes_app::services::patterns::{covers_command, line_contains};
-        if self
-            .denied_commands
-            .iter()
-            .any(|p| line_contains(p, command))
-        {
+        if self.is_denied(command) {
             return false;
         }
-        if is_read_only(command) {
+        if self.is_known(command) {
             return true;
         }
         let word = command_word(command);
-        if let Some(w) = &word {
-            let allowed = self.allowed_commands.lock().unwrap();
-            if allowed.contains(w) || allowed.iter().any(|p| covers_command(p, command)) {
-                return true;
-            }
-        }
         self.gate
             .request_with_command(&format!("run bash \"{command}\""), word)
     }
@@ -926,7 +946,15 @@ mod tests {
                 ["cargo".to_string()].into_iter().collect(),
             )),
             denied_commands: vec!["cargo publish".into()],
+            sandbox: true,
         };
+        // Only what would be asked about is tried first, as the mode allows.
+        assert_eq!(decider.sandbox("make"), Some(SandboxAccess::ReadOnly));
+        for command in ["cargo build", "cargo publish", "git status"] {
+            assert_eq!(decider.sandbox(command), None, "{command}");
+        }
+        gate.set_mode(PermissionMode::AcceptEdits);
+        assert_eq!(decider.sandbox("make"), Some(SandboxAccess::WriteProject));
         // Denied wins, also when nothing needs approval.
         gate.set_mode(PermissionMode::Auto);
         for command in ["cargo publish", "cd x && cargo publish"] {
