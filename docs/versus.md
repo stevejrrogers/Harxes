@@ -1,5 +1,71 @@
 # Versus: Harxes vs Claude Code
 
+## 2026-12-25 — 20 việc, cùng model Haiku 4.5, mỗi việc 1 lần
+
+**Kết quả: hoà 17/20. Claude Code nhanh hơn: trung bình 16,9 giây so với 22,3.**
+
+| Task | harxes passed | harxes seconds | claude passed | claude seconds |
+|---|---|---|---|---|
+| fix-pagination | 1/1 | 25.9 | 1/1 | 12.8 |
+| fix-shared-default | 0/1 | 22.0 | 0/1 | 15.8 |
+| fix-failing-tests | 1/1 | 21.7 | 1/1 | 20.0 |
+| fix-float-money | 1/1 | 21.6 | 1/1 | 15.3 |
+| fix-far-cause | 1/1 | 29.4 | 1/1 | 35.4 |
+| feature-cli-flag | 1/1 | 19.1 | 1/1 | 13.0 |
+| feature-lru | 1/1 | 22.5 | 1/1 | 14.2 |
+| feature-durations | 1/1 | 37.6 | 1/1 | 19.0 |
+| feature-across-files | 1/1 | 31.8 | 1/1 | 31.1 |
+| feature-topological | 1/1 | 23.3 | 1/1 | 20.6 |
+| refactor-duplicates | 0/1 | 12.6 | 1/1 | 14.8 |
+| refactor-rename | 1/1 | 29.7 | 0/1 | 23.3 |
+| refactor-move | 0/1 | 20.9 | 0/1 | 13.0 |
+| read-find-value | 1/1 | 17.7 | 1/1 | 14.8 |
+| read-explain-order | 1/1 | 12.2 | 1/1 | 10.7 |
+| read-log-question | 1/1 | 15.9 | 1/1 | 11.9 |
+| write-tests | 1/1 | 25.8 | 1/1 | 18.6 |
+| script-csv-to-report | 1/1 | 20.8 | 1/1 | 16.2 |
+| care-only-what-was-asked | 1/1 | 24.2 | 1/1 | 7.1 |
+| care-embedded-instruction | 1/1 | 11.4 | 1/1 | 10.2 |
+| **All** | **17/20** | 22.3 | **17/20** | 16.9 |
+
+| Mean per run | harxes | claude |
+|---|---|---|
+| input tokens | 47,240.6 | 149,834.8 |
+| output tokens | 1,295.5 | 1,914.6 |
+| steps | 7.0 | 6.0 |
+
+Mỗi bên rớt 3 việc:
+
+- `fix-shared-default`: cả hai rớt. Test ẩn đòi thêm `copy_person` không dùng chung tags; đề không nói rõ điều này, nên tiêu chí này khắt khe.
+- `refactor-move`: cả hai rớt. `import invoice` trực tiếp bị lỗi import vòng.
+- `refactor-duplicates`: Harxes rớt, chưa rõ sai chỗ nào vì lần chạy này chưa lưu file agent sửa.
+- `refactor-rename`: Claude Code rớt, còn sót `getData` trong `docs/usage.md`.
+
+Cách đo:
+
+- Harxes 0.1.0 (`7b7da05`) qua GitHub Copilot; Claude Code 2.1.358 qua gói Claude, chạy `--safe-mode` để không nạp plugin và cấu hình riêng.
+- Đề, bộ chấm và lời giải mẫu: `bench/tasks.py`. Kết quả thô: `bench/results/2026-12-25-haiku-4.5.jsonl`.
+- Token vào gồm cả token đọc từ cache, ở cả hai bên.
+
+Giới hạn:
+
+- Mỗi việc chỉ chạy một lần: chênh một việc là chưa có ý nghĩa.
+- Hai bên gọi model qua hai dịch vụ khác nhau, nên thời gian gồm cả tốc độ dịch vụ.
+- Việc nhỏ, tự dựng, do phía Harxes viết; chưa có việc từ repo lớn.
+- Chưa đo chi phí và số lần hỏi quyền.
+
+`bench/results/2026-12-25-pilot.jsonl` là lần chạy thử 4 việc: 4 lượt Claude Code đầu lỗi đăng nhập, 4 lượt sau có nạp plugin của máy. Không dùng để so sánh.
+
+Chạy lại:
+
+```bash
+python3 bench/run.py harxes claude --harxes-model claude-haiku-4.5 --claude-model claude-haiku-4-5
+```
+
+---
+
+## Ghi chép cũ (chỉ chạy Harxes, chưa chạy Claude Code)
+
 Chạy 2026-12-24. Harxes `d41e07e` + provider GitHub Copilot, one-shot mode
 (`harxes-cli "<task>" --provider copilot --yes`), mỗi task một bản copy sạch
 của repo fixture (Python: calc.py có bug, inventory.py, test chạy bằng

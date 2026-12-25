@@ -139,7 +139,7 @@ Done khi: mỗi tính năng của `main` được chuyển hoặc ghi lý do b�
 ## Phase 7 — Đo thật với Claude Code
 
 1. (Xong) Bộ 20 việc nhỏ tự dựng trong `bench/`: sửa lỗi, thêm tính năng, refactor, đọc hiểu; mỗi việc có test ẩn và lời giải mẫu. Còn thiếu việc lấy từ repo lớn.
-2. Chạy Harxes và Claude Code cùng model, cùng repo, mỗi việc 3 lần.
+2. Chạy Harxes và Claude Code cùng model, cùng repo, mỗi việc 3 lần. Đã chạy 1 lần (2026-12-25): hoà 17/20, Harxes chậm hơn 5,4 giây mỗi việc.
 3. Ghi tỉ lệ đạt, thời gian, token, chi phí, số lần phải hỏi quyền.
 4. Sửa từ việc thua nhiều nhất trước.
 

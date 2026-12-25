@@ -4,9 +4,12 @@
     python3 bench/run.py --validate                  check the checks
     python3 bench/run.py harxes claude --runs 3      run both agents
     python3 bench/run.py harxes --only fix-,read-    some tasks
+    python3 bench/run.py --report FILE...            results as Markdown
 
 Each run works on its own copy in a temporary folder, and both agents approve
-their own steps there. Results are added to a JSON Lines file.
+their own steps there. The folder is not a sandbox: an agent can still reach
+the rest of the computer. Results are added to a JSON Lines file; those worth
+keeping belong in bench/results/, with a summary in docs/versus.md.
 """
 import argparse, concurrent.futures, hashlib, json, os, pathlib, shutil, subprocess, sys, tempfile, time
 
@@ -47,14 +50,20 @@ def unchanged(name=None):
                               text=True, timeout=60)
     except subprocess.TimeoutExpired:
         return "the check took too long"
-    return None if done.returncode == 0 else (done.stderr.strip().splitlines() or ["failed"])[-1][:300]
+    if done.returncode == 0:
+        return None
+    lines = done.stderr.strip().splitlines() or ["failed"]
+    where = [line.strip() for line in lines if 'File "<string>"' in line][:1]
+    return " ".join(where + [lines[-1][:300]])
 
 
 def command(agent, model, prompt):
     if agent == "harxes":
         binary = os.environ.get("HARXES_BIN", str(ROOT / "target/release/harxes-cli"))
         return [binary, prompt, "--yes", "--json"] + (["--model", model] if model else [])
-    return ["claude", "-p", prompt, "--output-format", "json", "--dangerously-skip-permissions"] + \
+    return ["claude", "-p", prompt, "--output-format", "json", "--dangerously-skip-permissions",
+            # Without the plugins, hooks and instructions of whoever runs this.
+            "--safe-mode", "--no-session-persistence"] + \
         (["--model", model] if model else [])
 
 
@@ -89,6 +98,14 @@ def run(agent, model, name, number, limit):
         record["error"] = error
         record["failure"] = error or grade(folder, task, original, str(report.get("result") or ""))
         record["passed"] = record["failure"] is None
+        if not record["passed"]:
+            # Enough to see what went wrong after the folder is gone.
+            now = digests(folder)
+            changed = [n for n in now if now[n] != original.get(n)]
+            record["changed"] = {n: pathlib.Path(folder, n).read_text(errors="replace")[:4000] for n in changed[:12]}
+            record["reply"] = str(report.get("result") or "")[:2000]
+            for path in (os.path.realpath(folder), folder):
+                record = json.loads(json.dumps(record).replace(path, "PROJECT"))
         return record
     finally:
         shutil.rmtree(folder, ignore_errors=True)
@@ -124,10 +141,31 @@ def summary(records):
             print(f"  {r['agent']} {r['task']} #{r['run']}: {r['failure']}")
 
 
+def report(paths):
+    records = [json.loads(line) for path in paths for line in open(path)]
+    agents = sorted({r["agent"] for r in records}, reverse=True)
+    rows = lambda agent, name=None: [r for r in records if r["agent"] == agent and name in (None, r["task"])]
+    mean = lambda found, key: sum(r[key] or 0 for r in found) / max(len(found), 1)
+    score = lambda found: f"{sum(r['passed'] for r in found)}/{len(found)}"
+    print("| Task | " + " | ".join(f"{a} passed | {a} seconds" for a in agents) + " |")
+    print("|---" * (1 + 2 * len(agents)) + "|")
+    for name in [n for n in TASKS if any(r["task"] == n for r in records)]:
+        cells = [f"{score(rows(a, name))} | {mean(rows(a, name), 'seconds'):.1f}" for a in agents]
+        print(f"| {name} | " + " | ".join(cells) + " |")
+    print(f"| **All** | " + " | ".join(f"**{score(rows(a))}** | {mean(rows(a), 'seconds'):.1f}" for a in agents) + " |")
+    print("\n| Mean per run | " + " | ".join(agents) + " |\n|---" + "|---" * len(agents) + "|")
+    for key in ("input_tokens", "output_tokens", "steps"):
+        print(f"| {key.replace('_', ' ')} | " + " | ".join(f"{mean(rows(a), key):,.1f}" for a in agents) + " |")
+    for r in records:
+        if not r["passed"]:
+            print(f"\n- {r['agent']}, {r['task']}, run {r['run']}: `{r['failure']}`")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("agents", nargs="*", choices=["harxes", "claude", []])
     parser.add_argument("--validate", action="store_true")
+    parser.add_argument("--report", nargs="+", metavar="FILE")
     parser.add_argument("--runs", type=int, default=1)
     parser.add_argument("--only", default="", help="comma-separated starts of task names")
     parser.add_argument("--harxes-model")
@@ -138,6 +176,8 @@ def main():
     args = parser.parse_args()
     if args.validate:
         sys.exit(bool(validate()))
+    if args.report:
+        return report(args.report)
     names = [n for n in TASKS if any(n.startswith(start) for start in args.only.split(","))]
     models = {"harxes": args.harxes_model, "claude": args.claude_model}
     # Alternate the agents, so that a slow hour hits both alike.
