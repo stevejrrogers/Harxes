@@ -124,3 +124,16 @@ copilot-sdk). E2E với Playwright MCP headless:
 Script: scratchpad phiên dev (`versus/run.sh`) — copy fixture, chạy one-shot,
 verify bằng shell. Tái tạo: tạo repo fixture nhỏ, mỗi task một working copy,
 `harxes-cli "<prompt>" --provider copilot --yes`, rồi lệnh check.
+
+## Provider thật đã thử (2026-12-25)
+
+Bài thử: `cart.py` có ba lỗi, model phải chạy test, sửa đến khi đạt, không đụng file test. Mỗi model một lần, không phải benchmark.
+
+| Provider | Đăng nhập | Kết quả |
+|---|---|---|
+| GitHub Copilot | Mã trên github.com, thật | Chat và benchmark ở trên |
+| OpenRouter, `recursive/flint-v1.1:free` | Trình duyệt, thật | Đạt 3/3 test, 25 giây |
+| OpenRouter, `z-ai/glm-5.3:free`, `prime-intellect/intellect-4:free`, `google/gemma-4-31b-it:free` | như trên | Không chạy: quá tải, sau 5 lần thử lại |
+| OpenRouter, `nvidia/nemotron-3-ultra-550b-a55b:free` | như trên | Không chạy: nhà chạy model trả HTTP 404 |
+| ChatGPT | OpenAI không cho gói của tài khoản thử | Chỉ thử với máy chủ giả |
+| Claude, OpenAI, Gemini, LiteLLM | Chưa có key thật | Chưa thử |

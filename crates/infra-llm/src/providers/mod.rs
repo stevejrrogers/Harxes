@@ -89,6 +89,17 @@ fn refusal(status: u16, body: &str) -> String {
     if reason.is_empty() {
         return format!("the provider answered HTTP {status}");
     }
+    let mut reason = reason.to_string();
+    // OpenRouter passes on what the company running the model said.
+    if let Some(raw) = parsed.pointer("/error/metadata/raw") {
+        let said = match raw.as_str() {
+            Some(text) => text.to_string(),
+            None => raw.to_string(),
+        };
+        let name = parsed.pointer("/error/metadata/provider_name");
+        let name = name.and_then(serde_json::Value::as_str);
+        reason = format!("{reason} ({}: {said})", name.unwrap_or("it said"));
+    }
     let reason: String = reason.chars().take(400).collect();
     format!("HTTP {status}: {reason}")
 }
@@ -145,6 +156,12 @@ mod tests {
         assert_eq!(text, "HTTP 400: effort: not supported");
         assert!(blames(&LlmError::Request(text), "effort"));
         assert_eq!(refusal(404, "<html>"), "the provider answered HTTP 404");
+        let passed_on = r#"{"error":{"message":"Provider returned error",
+            "metadata":{"raw":"no such model","provider_name":"Acme"}}}"#;
+        assert_eq!(
+            refusal(404, passed_on),
+            "HTTP 404: Provider returned error (Acme: no such model)"
+        );
 
         let effort = Effort::new(Some("high".into()));
         effort.forget_for("old");
