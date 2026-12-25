@@ -432,6 +432,7 @@ impl WorkspaceTools {
                 let result = self.fs.read(&path).await;
                 Ok(ToolResult::Text(match result {
                     Ok(contents) => {
+                        let contents = harxes_app::services::notebook::shown(&path, contents);
                         harxes_app::services::listing::file_part(contents, offset, limit)
                     }
                     Err(error) => format!("read error: {error}"),
@@ -503,8 +504,15 @@ impl WorkspaceTools {
                     Ok(original) => original,
                     Err(error) => return Ok(ToolResult::Text(format!("write error: {error}"))),
                 };
+                let content =
+                    match harxes_app::services::notebook::written(path, original.as_deref(), content) {
+                        Ok(content) => content,
+                        Err(error) => {
+                            return Ok(ToolResult::Text(format!("write error: {error}")))
+                        }
+                    };
                 let result = self
-                    .approve_and_write(path, original, content, "write")
+                    .approve_and_write(path, original, &content, "write")
                     .await;
                 Ok(ToolResult::Text(result))
             }
@@ -534,8 +542,8 @@ impl WorkspaceTools {
                     Ok(original) => original,
                     Err(error) => return Ok(ToolResult::Text(format!("edit error: {error}"))),
                 };
-                let updated = match harxes_app::services::file_edit::apply_exact_patch(
-                    &original, old_string, new_string,
+                let updated = match harxes_app::services::notebook::patched(
+                    path, &original, old_string, new_string,
                 ) {
                     Ok(updated) => updated,
                     Err(error) => return Ok(ToolResult::Text(format!("edit error: {error}"))),
@@ -1072,7 +1080,7 @@ impl CopilotAgent {
                 hooks: ToolHooks::new(
                     Arc::new(TokioCommandShell::new(120)),
                     workspace.clone(),
-                    self.config.all_hooks(),
+                    crate::compose::all_hooks(&self.config),
                 ),
                 approval_gate: self.approval_gate.clone(),
                 decider: self.decider.clone(),

@@ -16,6 +16,10 @@ pub struct HookRule {
     #[serde(default)]
     pub matcher: String,
     pub command: String,
+    /// Folder of the plugin it comes from. Such hooks get their input and
+    /// answer the way Claude Code's do.
+    #[serde(skip)]
+    pub plugin: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +94,7 @@ impl HarxesConfig {
         let rule = |command: &String| HookRule {
             matcher: String::new(),
             command: command.clone(),
+            plugin: None,
         };
         hooks.pre_tool.extend(self.pre_tool_hook.iter().map(rule));
         hooks.post_tool.extend(self.post_tool_hook.iter().map(rule));

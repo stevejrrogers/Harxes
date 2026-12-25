@@ -20,6 +20,9 @@ cargo build --release
 | Session replay & fork | `harxes --replay <id>` steps through a session; `f` forks at any step into a resumable session. |
 | Parallel tools & subagents | Tool calls in one turn run concurrently; the `Agent` tool spawns isolated subagents that inherit the remaining budget. |
 | Web | `Fetch` reads a page as text and `WebSearch` searches without a key. Both ask first; allow a site once or always. |
+| Plugins | `harxes-cli --plugin add owner/repo` (or `/plugin add`) installs commands, skills, tool hooks and MCP servers from a plugin made for Claude Code, after showing what it runs. Other hooks, agents and language servers are left out, and it says so. |
+| Coming from Claude Code | `CLAUDE.md`, `.claude/skills` and `.claude/commands` are read as they are. |
+| Notebooks | `.ipynb` files are read and edited cell by cell; outputs of other cells are kept. |
 | MCP | `.harxes/mcp.json` (or `~/.harxes/mcp.json`) plugs MCP servers, local or remote, into every provider path, Copilot included. A project's own servers start only after `/mcp allow`, and each tool asks before it runs. |
 | Hooks | `hooks.pre_tool` / `hooks.post_tool` in config, each a list of `{"matcher": "Edit\|Write", "command": "..."}`. A failing pre-hook blocks the tool; what a failing post-hook prints goes to the model. |
 | Command rules | `allowed_commands` and `denied_commands` take patterns such as `git push *`. Denied always wins, but it only sees commands written plainly. |

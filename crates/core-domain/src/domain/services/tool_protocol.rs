@@ -204,7 +204,7 @@ pub fn bash_parameters() -> serde_json::Value {
 pub fn all_tool_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec::new("Bash", BASH_DESCRIPTION).with_parameters(bash_parameters()),
-        ToolSpec::new("Read", "Read a file from disk by path; images are shown to you. Long files come in parts: pass offset and limit to read a given range of lines.")
+        ToolSpec::new("Read", "Read a file from disk by path; images are shown to you, and notebooks (.ipynb) as cells that start with a line like `# %% [code] 2`. Edit and Write take that form too; a new cell has no number. Long files come in parts: pass offset and limit to read a given range of lines.")
             .with_parameters(serde_json::json!({
                 "type": "object",
                 "properties": {

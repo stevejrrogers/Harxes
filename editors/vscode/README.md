@@ -12,7 +12,7 @@ OpenRouter, LiteLLM or your own endpoint.
 - In Plan mode the plan opens as a document: comment on its lines, send the
   comments back, or build it.
 - The agent can look at the Problems panel, and at your terminal if you allow it.
-- "MCP Servers" in the chat's menu adds, checks and removes them.
+- "MCP Servers" and "Plugins" in the chat's menu add, check and remove them.
 - New errors in the files a reply changed are pointed out, with a button to fix
   them.
 - Chats run side by side, in the side bar and in editor tabs.

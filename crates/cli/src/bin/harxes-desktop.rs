@@ -5,13 +5,13 @@ mod chat;
 #[allow(dead_code)]
 #[path = "../compose.rs"]
 mod compose;
-#[path = "../mcp.rs"]
-mod mcp;
 #[allow(dead_code)]
 #[path = "../copilot.rs"]
 mod copilot;
 #[path = "../desktop/markdown.rs"]
 mod markdown;
+#[path = "../mcp.rs"]
+mod mcp;
 #[allow(dead_code)]
 #[path = "../md.rs"]
 mod md;
@@ -81,11 +81,12 @@ struct Notice {
 }
 
 /// Built-in slash commands: name, what it does, whether it takes text.
-const COMMANDS: [(&str, &str, bool); 13] = [
+const COMMANDS: [(&str, &str, bool); 14] = [
     ("new", "Start a new chat", false),
     ("plan", "Plan first: explore without editing", true),
     ("compact", "Summarize this chat to free up context", false),
     ("undo", "Take back your last message", false),
+    ("plugin", "Plugins; /plugin add owner/repo adds one", true),
     ("mcp", "MCP servers; /mcp allow starts the project's", true),
     (
         "rewind",
@@ -745,7 +746,7 @@ impl DesktopApp {
         if self.chat.busy()
             && matches!(
                 name,
-                "compact" | "undo" | "revert" | "rewind" | "mcp" | "plan"
+                "compact" | "undo" | "revert" | "rewind" | "mcp" | "plugin" | "plan"
             )
         {
             self.say("Stop the running reply first.");
@@ -773,6 +774,15 @@ impl DesktopApp {
                 None => self.say("Nothing to undo."),
             },
             "revert" => self.revert_file(),
+            "plugin" => {
+                let done = self.chat.plugin_command(argument);
+                let text = done.unwrap_or_else(|error| error);
+                self.commands = workflow::custom_commands(
+                    self.chat.project(),
+                    Path::new(&crate::compose::default_config_dir()),
+                );
+                self.say(text.replace("**", "").replace('`', ""));
+            }
             "mcp" => {
                 let text = self.chat.mcp_command(argument);
                 self.say(text.replace("**", "").replace('`', ""));

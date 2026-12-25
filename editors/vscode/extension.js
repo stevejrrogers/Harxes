@@ -745,6 +745,39 @@ class Harxes {
     vscode.window.setStatusBarMessage(`$(check) ${name} is ready`, 4000);
   }
 
+  // ---- Plugins ----
+
+  async plugins() {
+    const chat = this.chat;
+    const agent = await this.open(chat);
+    const ask = (argument) => agent.request('_harxes/plugin', { sessionId: chat.id, argument });
+    const { installed } = await ask('list');
+    const add = { label: '$(add) Add a plugin' };
+    const items = [...installed.map((name) => ({ label: `$(extensions) ${name}`, name })), add];
+    const item = await vscode.window.showQuickPick(items, { title: 'Plugins', placeHolder: 'Commands, skills, hooks and MCP servers in one. Choose one to remove it.' });
+    if (!item) return;
+    if (item !== add) {
+      const choice = await vscode.window.showWarningMessage(`Remove the plugin ${item.name}?`, { modal: true }, 'Remove');
+      if (choice === 'Remove') await ask(`remove ${item.name}`);
+      return;
+    }
+    const source = await vscode.window.showInputBox({
+      title: 'Where is the plugin?',
+      placeHolder: 'owner/repo   or   https://example.com/plugin.git   or a folder',
+      prompt: 'For a marketplace, add the name of the plugin after a space',
+      ignoreFocusOut: true,
+    });
+    if (!source?.trim()) return;
+    const how = { location: vscode.ProgressLocation.Notification, title: 'Fetching the plugin' };
+    const { text } = await vscode.window.withProgress(how, () => ask(`add ${source.trim()}`));
+    const detail = text.split('\n\nIts hooks')[0].replace(/\*\*|`/g, '');
+    const choice = await vscode.window.showWarningMessage('Install this plugin?', {
+      modal: true,
+      detail: `${detail}\n\nIts hooks and servers run on your computer outside the sandbox. Only install it if you trust it.`,
+    }, 'Install');
+    if (choice === 'Install') this.record(chat, { type: 'note', text: (await ask('allow')).text });
+  }
+
   // ---- Plans ----
 
   offerPlan(chat, log, reason) {
@@ -1279,6 +1312,7 @@ function activate(context) {
     command('harxes.history', () => harxes.history()),
     command('harxes.connect', () => harxes.connect()),
     command('harxes.mcp', () => harxes.servers()),
+    command('harxes.plugins', () => harxes.plugins()),
     command('harxes.plan.comment', (reply) => harxes.comment(reply)),
     command('harxes.plan.send', () => harxes.answerPlan(harxes.chat, false)),
     command('harxes.plan.go', () => harxes.answerPlan(harxes.chat, true)),

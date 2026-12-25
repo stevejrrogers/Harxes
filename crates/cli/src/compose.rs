@@ -158,6 +158,49 @@ fn override_url(rp: ResolvedProvider, url: &str) -> ResolvedProvider {
     }
 }
 
+/// The user's hooks, and those of plugins.
+pub fn all_hooks(
+    config: &harxes_core_domain::ports::HarxesConfig,
+) -> harxes_core_domain::ports::HooksConfig {
+    let mut hooks = config.all_hooks();
+    for plugin in harxes_infra_fs::plugins::installed(std::path::Path::new(&default_config_dir())) {
+        let (more, _) = plugin.hooks();
+        hooks.pre_tool.extend(more.pre_tool);
+        hooks.post_tool.extend(more.post_tool);
+    }
+    hooks
+}
+
+/// The plugin command, in every interface: nothing to list them, `add SOURCE
+/// [NAME]` to look at one, `allow` to install it, `remove NAME`. Also says
+/// whether the agent has to be started again.
+pub fn plugin_command(argument: &str) -> Result<(String, bool), String> {
+    use harxes_infra_fs::plugins;
+    let home = default_config_dir();
+    let home = std::path::Path::new(&home);
+    let words: Vec<&str> = argument.split_whitespace().collect();
+    match words[..] {
+        [] | ["list"] => {
+            let all = plugins::installed(home);
+            let all: Vec<String> = all.iter().map(plugins::Plugin::describe).collect();
+            let none = "No plugins. Add one with `add owner/repo`, a Git address or a folder.";
+            Ok(match all.is_empty() {
+                true => (none.into(), false),
+                false => (all.join("\n\n"), false),
+            })
+        }
+        ["add", source] => plugins::fetch(home, source, None).map(|one| (one.describe(), false)),
+        ["add", source, name] => {
+            plugins::fetch(home, source, Some(name)).map(|one| (one.describe(), false))
+        }
+        ["allow"] => plugins::allow(home).map(|one| (format!("Installed {}.", one.name), true)),
+        ["remove", name] => {
+            plugins::remove(home, name).map(|()| (format!("Removed {name}."), true))
+        }
+        _ => Err("Use add SOURCE [NAME], allow, remove NAME, or nothing to list them.".into()),
+    }
+}
+
 /// What an editor adds to the agent.
 #[derive(Clone, Default)]
 pub struct Extras {
@@ -435,7 +478,7 @@ pub fn assemble_with_workspace(
         .with_fallback_models(config.fallback_models.clone())
         .with_bash_approval(require_bash_approval)
         .with_write_approval(tools_enabled)
-        .with_tool_hooks(config.all_hooks());
+        .with_tool_hooks(all_hooks(&config));
     agent_loop = agent_loop.with_tool_backend(Arc::new(harxes_infra_web::WebBackend::default()));
     for backend in &extras.backends {
         agent_loop = agent_loop.with_tool_backend(backend.clone());

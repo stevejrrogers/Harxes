@@ -401,3 +401,66 @@ for line in sys.stdin:
     assert!(editor.said().contains("Result: a.txt:1: bad"));
     std::fs::remove_dir_all(home.parent().unwrap()).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn a_plugin_is_shown_then_allowed_and_its_parts_work() {
+    let (home, project) = folders("plugin");
+    let source = home.parent().unwrap().join("guard");
+    let write = |name: &str, text: &str| {
+        let path = source.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "commands/look.md",
+        "---\ndescription: d\n---\nPlease look at $ARGUMENTS",
+    );
+    // Reads its input the way Claude Code gives it.
+    write(
+        "hooks/hooks.json",
+        &json!({ "hooks": { "PreToolUse": [{ "matcher": "Edit", "hooks": [{
+            "type": "command",
+            "command": "grep -q 'file_path.*a.txt' && test -d \"$CLAUDE_PLUGIN_ROOT\" && echo guarded >&2 && exit 2"
+        }] }] } })
+        .to_string(),
+    );
+    let mut editor = Editor::start(&home, &project);
+    let session = open(&mut editor, &project);
+    let plugin = |editor: &mut Editor, argument: String| {
+        editor.call(
+            "_harxes/plugin",
+            json!({ "sessionId": session, "argument": argument }),
+        )
+    };
+    let shown = plugin(&mut editor, format!("add {}", source.display()));
+    assert!(
+        shown["result"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Runs before Edit"),
+        "{shown}"
+    );
+    assert_eq!(shown["result"]["installed"], json!([]));
+    let done = plugin(&mut editor, "allow".into());
+    assert_eq!(done["result"]["installed"], json!(["guard"]), "{done}");
+
+    let turn = editor.prompt(&session, "/guard:look here");
+    editor.reply(turn);
+    assert!(
+        editor.said().contains("Please look at here"),
+        "{}",
+        editor.said()
+    );
+    let turn = editor.prompt(&session, "edit it");
+    editor.reply(turn);
+    assert!(
+        editor.said().contains("blocked by pre-tool hook: guarded"),
+        "{}",
+        editor.said()
+    );
+
+    let gone = plugin(&mut editor, "remove guard".into());
+    assert_eq!(gone["result"]["installed"], json!([]));
+    std::fs::remove_dir_all(home.parent().unwrap()).unwrap();
+}

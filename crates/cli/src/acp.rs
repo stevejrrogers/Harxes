@@ -290,6 +290,22 @@ impl Server {
                 Ok(json!({ "checkpoints": points.map_or(Vec::new(), |points| points.list(id)) }))
             }
             "_harxes/changes" => self.changes(params),
+            "_harxes/plugin" => {
+                let id = text(params, "sessionId")?.to_string();
+                let chat = &mut self.session(&id)?.chat;
+                let argument = text(params, "argument")?;
+                let changes = argument.starts_with("allow") || argument.starts_with("remove");
+                if chat.busy() && changes {
+                    return Err((BAD_PARAMS, "Wait for the reply to end first".into()));
+                }
+                let said = chat.plugin_command(argument);
+                let said = said.map_err(|error| (BAD_PARAMS, error))?;
+                self.introduce(Some(&id));
+                let home = compose::default_config_dir();
+                let installed = harxes_infra_fs::plugins::installed(Path::new(&home));
+                let names: Vec<_> = installed.into_iter().map(|one| one.name).collect();
+                Ok(json!({ "text": said, "installed": names }))
+            }
             "_harxes/mcp" => self.mcp(params),
             "_harxes/mcp_allow" => {
                 let project = self.project(params)?;
@@ -527,6 +543,7 @@ impl Server {
             let scope = match entry.scope {
                 Scope::User => "user",
                 Scope::Project => "project",
+                Scope::Plugin => "plugin",
                 Scope::Editor => "editor",
             };
             json!({ "name": entry.name, "scope": scope, "target": entry.target(),

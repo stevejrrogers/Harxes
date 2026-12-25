@@ -30,7 +30,7 @@ use login::{BrowserLogin, Prompt};
 use render::{Palette, View};
 
 /// Slash commands: name, what it does, whether it takes text.
-const COMMANDS: [(&str, &str, bool); 26] = [
+const COMMANDS: [(&str, &str, bool); 27] = [
     ("new", "Start a new chat", false),
     ("resume", "Open an earlier chat", false),
     ("rename", "Name this chat", true),
@@ -43,6 +43,7 @@ const COMMANDS: [(&str, &str, bool); 26] = [
     ("plan", "Plan first: explore without editing", true),
     ("compact", "Summarize this chat to free up context", false),
     ("diff", "Show uncommitted changes", false),
+    ("plugin", "Plugins; /plugin add owner/repo adds one", true),
     ("mcp", "MCP servers; /mcp allow starts the project's", true),
     (
         "rewind",
@@ -774,6 +775,7 @@ impl App {
                 | "revert"
                 | "rewind"
                 | "mcp"
+                | "plugin"
                 | "undo"
                 | "retry"
         );
@@ -820,6 +822,15 @@ impl App {
                     .and_then(harxes_infra_fs::undo_last)
                     .unwrap_or_else(|| "No agent file change to undo".into());
                 self.say(format!("{undone}."));
+            }
+            "plugin" => {
+                let done = self.chat.plugin_command(argument);
+                let text = done.unwrap_or_else(|error| error);
+                self.commands = workflow::custom_commands(
+                    self.chat.project(),
+                    Path::new(&crate::compose::default_config_dir()),
+                );
+                self.note(NoteLine::Markdown(text));
             }
             "mcp" => {
                 let text = self.chat.mcp_command(argument);

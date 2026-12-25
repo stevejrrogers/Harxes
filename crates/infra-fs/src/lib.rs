@@ -5,6 +5,7 @@ pub mod context;
 mod glob;
 pub mod checkpoints;
 pub mod images;
+pub mod plugins;
 
 use async_trait::async_trait;
 use harxes_core_domain::ports::{FileList, FileSystemPort, FsError, TextMatch, TextSearchResult};

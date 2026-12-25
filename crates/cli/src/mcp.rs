@@ -14,6 +14,7 @@ use crate::compose::default_config_dir;
 pub enum Scope {
     User,
     Project,
+    Plugin,
     Editor,
 }
 
@@ -50,7 +51,7 @@ pub fn file(scope: Scope, project: Option<&Path>) -> Option<PathBuf> {
     match scope {
         Scope::User => Some(Path::new(&default_config_dir()).join("mcp.json")),
         Scope::Project => Some(project?.join(".harxes").join("mcp.json")),
-        Scope::Editor => None,
+        Scope::Plugin | Scope::Editor => None,
     }
 }
 
@@ -80,6 +81,12 @@ pub fn entries(
             all.insert(name, entry);
         }
     };
+    for plugin in harxes_infra_fs::plugins::installed(Path::new(&default_config_dir())) {
+        let servers = plugin.servers().into_iter();
+        let servers =
+            servers.filter_map(|(name, one)| Some((name, serde_json::from_value(one).ok()?)));
+        add(Scope::Plugin, servers.collect(), State::Ready(None));
+    }
     if let Some((_, _, config)) = read(Scope::User, project) {
         add(Scope::User, config.servers, State::Ready(None));
     }

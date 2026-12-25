@@ -515,6 +515,7 @@ impl AgentLoop {
             Ok(content) => content,
             Err(e) => return format!("read error {e}"),
         };
+        let content = crate::services::notebook::shown(path, content);
         crate::services::listing::file_part(content, offset, limit)
     }
 
@@ -586,8 +587,12 @@ impl AgentLoop {
             Ok(original) => original,
             Err(error) => return format!("write error: {error}"),
         };
-        self.write_candidate(path, original, content.to_string(), "write")
-            .await
+        let content = crate::services::notebook::written(path, original.as_deref(), content);
+        let content = match content {
+            Ok(content) => content.into_owned(),
+            Err(error) => return format!("write error: {error}"),
+        };
+        self.write_candidate(path, original, content, "write").await
     }
 
     async fn search_files(&self, query: &str, path: Option<&str>, max_results: usize) -> String {
@@ -628,7 +633,7 @@ impl AgentLoop {
             Ok(None) => return format!("edit error: file not found: {path}"),
             Err(error) => return format!("edit error: {error}"),
         };
-        let updated = match crate::services::file_edit::apply_exact_patch(&original, old, new) {
+        let updated = match crate::services::notebook::patched(path, &original, old, new) {
             Ok(updated) => updated,
             Err(error) => return format!("edit error: {error}"),
         };
@@ -1505,6 +1510,7 @@ mod tests {
             pre_tool: vec![harxes_core_domain::ports::HookRule {
                 matcher: "Bash|Read|Write|Edit".into(),
                 command: "block-tools".into(),
+                plugin: None,
             }],
             post_tool: vec![],
         });

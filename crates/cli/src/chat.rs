@@ -340,6 +340,17 @@ impl Chat {
         servers.into_iter().any(|one| one.state == State::Waiting)
     }
 
+    /// The `/plugin` command.
+    pub fn plugin_command(&mut self, argument: &str) -> Result<String, String> {
+        let (mut text, changed) = compose::plugin_command(argument)?;
+        if changed {
+            self.connect()?;
+        } else if argument.trim_start().starts_with("add ") {
+            text.push_str("\n\nIts hooks and servers run on your computer outside the sandbox. Install it with `/plugin allow` if you trust it.");
+        }
+        Ok(text)
+    }
+
     /// The `/mcp` command: what is running, or `allow` for the project's.
     #[allow(dead_code)] // Editors show a list of their own.
     pub fn mcp_command(&mut self, argument: &str) -> String {

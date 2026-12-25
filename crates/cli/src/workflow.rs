@@ -305,16 +305,19 @@ pub fn mention_token(input: &str) -> Option<&str> {
         .filter(|rest| !rest.contains('@'))
 }
 
-/// User-defined commands as (name, prompt): `.harxes/commands/*.md` in the
-/// project, then the global folder. The project wins on a name clash.
+/// User-defined commands as (name, prompt): `commands/*.md` in the project's
+/// `.harxes` and `.claude`, then in the user's, then those of plugins. The
+/// first wins on a name clash.
 pub fn custom_commands(root: Option<&Path>, config_dir: &Path) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
+    let users = std::env::var_os("HOME").map(|home| Path::new(&home).join(".claude"));
     let dirs = root
-        .map(|root| root.join(".harxes/commands"))
         .into_iter()
-        .chain([config_dir.join("commands")]);
+        .flat_map(|root| [root.join(".harxes"), root.join(".claude")])
+        .chain([config_dir.to_path_buf()])
+        .chain(users);
     for dir in dirs {
-        let mut paths: Vec<_> = std::fs::read_dir(&dir)
+        let mut paths: Vec<_> = std::fs::read_dir(dir.join("commands"))
             .into_iter()
             .flatten()
             .flatten()
@@ -330,21 +333,42 @@ pub fn custom_commands(root: Option<&Path>, config_dir: &Path) -> Vec<(String, S
                 continue;
             }
             if let Ok(body) = std::fs::read_to_string(&path) {
-                out.push((name.to_string(), body));
+                out.push((name.to_string(), without_front_matter(&body)));
+            }
+        }
+    }
+    for plugin in harxes_infra_fs::plugins::installed(config_dir) {
+        for text in plugin.commands().into_iter().chain(plugin.skills()) {
+            // A plugin may offer one thing as a command and as a skill.
+            if out.iter().any(|(seen, _)| *seen == text.name) {
+                continue;
+            }
+            if let Ok(body) = std::fs::read_to_string(&text.file) {
+                out.push((text.name, plugin.fill(&without_front_matter(&body))));
             }
         }
     }
     out
 }
 
+/// Settings at the top of a command are not part of the prompt.
+fn without_front_matter(body: &str) -> String {
+    let rest = body
+        .strip_prefix("---\n")
+        .and_then(|body| body.split_once("\n---\n"));
+    rest.map_or(body, |(_, rest)| rest).trim().to_string()
+}
+
 /// The prompt behind `/name arguments`, when `name` is a custom command.
 pub fn expand_command(input: &str, commands: &[(String, String)]) -> Option<String> {
     let rest = input.strip_prefix('/')?;
     let (name, arguments) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-    commands
-        .iter()
-        .find(|(known, _)| known == name)
-        .map(|(_, body)| body.replace("$ARGUMENTS", arguments.trim()))
+    let (_, body) = commands.iter().find(|(known, _)| known == name)?;
+    let arguments = arguments.trim();
+    if body.contains("$ARGUMENTS") || arguments.is_empty() {
+        return Some(body.replace("$ARGUMENTS", arguments));
+    }
+    Some(format!("{body}\n\nArguments: {arguments}"))
 }
 
 /// One changed file in the working tree.
@@ -627,6 +651,14 @@ mod tests {
             Some("Fix issue 12 now")
         );
         assert_eq!(expand_command("/other", &commands), None);
+        let plain = [(
+            "a:b".to_string(),
+            without_front_matter("---\nx: y\n---\nDo it"),
+        )];
+        assert_eq!(
+            expand_command("/a:b now", &plain).as_deref(),
+            Some("Do it\n\nArguments: now")
+        );
     }
 
     #[test]

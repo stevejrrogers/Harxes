@@ -72,6 +72,10 @@ struct Cli {
     #[arg(long, conflicts_with = "prompt")]
     acp: bool,
 
+    /// Plugins: `list`, `add SOURCE [NAME]` or `remove NAME`.
+    #[arg(long, num_args = 0..=3, value_name = "ACTION", conflicts_with = "prompt")]
+    plugin: Option<Vec<String>>,
+
     /// Session cost cap in USD; the agent loop stops before exceeding it.
     #[arg(long, value_name = "USD")]
     budget: Option<f64>,
@@ -95,6 +99,9 @@ fn main() {
     }
     if let Some(id) = &cli.replay {
         return exit_on_error(run_replay(id));
+    }
+    if let Some(words) = &cli.plugin {
+        return exit_on_error(run_plugin(words, cli.yes));
     }
     if cli.acp {
         return exit_on_error(acp::serve());
@@ -124,6 +131,26 @@ fn main() {
         budget: cli.budget,
         resume,
     }));
+}
+
+/// Manage plugins. One is installed after the user has seen what it runs.
+fn run_plugin(words: &[String], yes: bool) -> Result<(), String> {
+    let (text, _) = compose::plugin_command(&words.join(" "))?;
+    println!("{}", text.replace("**", "").replace('`', ""));
+    if words.first().is_some_and(|word| word == "add") {
+        if !yes {
+            eprint!(
+                "\nIts hooks and servers run on your computer outside the sandbox. Install? [y/N] "
+            );
+            let mut line = String::new();
+            let _ = std::io::stdin().read_line(&mut line);
+            if !matches!(line.trim(), "y" | "Y" | "yes") {
+                return Err("not installed".into());
+            }
+        }
+        println!("{}", compose::plugin_command("allow")?.0);
+    }
+    Ok(())
 }
 
 fn exit_on_error(result: Result<(), String>) {
