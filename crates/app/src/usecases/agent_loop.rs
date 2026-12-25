@@ -1008,6 +1008,7 @@ impl AgentLoop {
                 // Keep whatever usage log the CLI has already stored.
                 turn_usage: store.load(id).map(|r| r.turn_usage).unwrap_or_default(),
                 title: None,
+                workspace: None,
             };
             let _ = store.save(&rec);
         }

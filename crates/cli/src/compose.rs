@@ -555,6 +555,15 @@ struct Request {
     allowed: Option<bool>,
 }
 
+/// A request that waits for the user.
+#[allow(dead_code)] // For editors; the desktop app reads the gate directly.
+pub struct PendingRequest {
+    pub id: u64,
+    pub kind: RequestKind,
+    pub description: String,
+    pub command_word: Option<String>,
+}
+
 impl ApprovalGate {
     /// Request approval for `description`; blocks the caller thread until a
     /// decision is made (or auto-denies if the process is shutting down).
@@ -639,6 +648,38 @@ impl ApprovalGate {
             .rev()
             .find(|r| r.allowed.is_none())
             .map(|r| r.description.clone())
+    }
+
+    /// The oldest request still waiting, with an id to answer it by.
+    #[allow(dead_code)] // Editors answer by id; the desktop app does not.
+    pub fn next_pending(&self) -> Option<PendingRequest> {
+        let q = self.inner.lock().unwrap();
+        let request = q.iter().find(|r| r.allowed.is_none())?;
+        Some(PendingRequest {
+            id: request.id,
+            kind: request.kind,
+            description: request.description.clone(),
+            command_word: request.command_word.clone(),
+        })
+    }
+
+    #[allow(dead_code)] // As above.
+    pub fn is_waiting(&self, id: u64) -> bool {
+        let q = self.inner.lock().unwrap();
+        q.iter().any(|r| r.id == id && r.allowed.is_none())
+    }
+
+    /// Answer exactly this request. False when it is no longer waiting.
+    #[allow(dead_code)] // As above.
+    pub fn answer(&self, id: u64, allowed: bool) -> bool {
+        let mut q = self.inner.lock().unwrap();
+        let waiting = |r: &&mut Request| r.id == id && r.allowed.is_none();
+        let Some(request) = q.iter_mut().find(waiting) else {
+            return false;
+        };
+        request.allowed = Some(allowed);
+        self.wake.notify_all();
+        true
     }
 
     /// Resolve the most recent pending request with `allowed`.
@@ -948,11 +989,18 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert_eq!(gate.has_pending().as_deref(), Some("second change"));
 
+        // By id, the older one can be answered while a newer one waits.
+        let oldest = gate.next_pending().unwrap();
+        assert_eq!(oldest.description, "first change");
+        assert!(gate.is_waiting(oldest.id));
+        assert!(!gate.answer(99, true));
+
         assert!(gate.resolve(true));
         assert!(second.join().unwrap());
         assert_eq!(gate.has_pending().as_deref(), Some("first change"));
 
-        assert!(gate.resolve(false));
+        assert!(gate.answer(oldest.id, false));
+        assert!(!gate.answer(oldest.id, true));
         assert!(!first.join().unwrap());
         assert!(gate.has_pending().is_none());
     }

@@ -191,6 +191,7 @@ mod session_tests {
             ],
             turn_usage: vec![],
             title: None,
+            workspace: None,
         };
         store.save(&rec).unwrap();
         let loaded = store.load("s1").expect("should load");

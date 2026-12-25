@@ -1521,7 +1521,7 @@ fn git_branch(root: &Path) -> Option<String> {
     Some(branch.trim().to_string())
 }
 
-fn open_in_browser(url: &str) {
+pub(crate) fn open_in_browser(url: &str) {
     use std::process::{Command, Stdio};
     let tool = if cfg!(target_os = "macos") {
         "open"

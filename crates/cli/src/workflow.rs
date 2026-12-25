@@ -66,6 +66,11 @@ pub fn summary(transcript: &[Message]) -> Option<&str> {
         .find_map(|m| m.content.strip_prefix(SUMMARY_PREFIX))
 }
 
+/// Text attached below a message for the model.
+pub fn attachment(label: &str, text: &str) -> String {
+    format!("{ATTACHMENT_MARK}{label}]\n```\n{text}\n```")
+}
+
 /// What the user typed, without the file contents attached for the model.
 pub fn typed_text(content: &str) -> &str {
     content

@@ -1,0 +1,317 @@
+//! Drives `harxes-cli --acp` as an editor would, with a stand-in for the model.
+#![cfg(unix)]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+/// Answers like a chat model: the last user message says what to do.
+fn model() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/v1", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut length, mut first, mut line) = (0, String::new(), String::new());
+                while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                    if first.is_empty() {
+                        first.clone_from(&line);
+                    }
+                    let lower = line.to_lowercase();
+                    if let Some(value) = lower.strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let reply = if first.starts_with("GET") {
+                    json!({"data": [{"id": "small"}, {"id": "large"}]}).to_string()
+                } else {
+                    stream_reply(&serde_json::from_slice(&body).unwrap())
+                };
+                let mut stream = stream;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+            });
+        }
+    });
+    address
+}
+
+fn stream_reply(request: &Value) -> String {
+    let messages = request["messages"].as_array().unwrap();
+    let last = messages.last().unwrap();
+    let content = last["content"].as_str().unwrap_or_default();
+    let call = |name: &str, args: Value| {
+        json!({"content": "On it.", "tool_calls": [{"index": 0, "id": "call_1", "function":
+            {"name": name, "arguments": args.to_string()}}]})
+    };
+    let delta = if last["role"] == "tool" {
+        json!({ "content": format!("Result: {content}") })
+    } else if content.starts_with("edit") {
+        let args = json!({"path": "a.txt", "old_string": "one", "new_string": "two"});
+        call("Edit", args)
+    } else if content.starts_with("run") {
+        call("Bash", json!({"command": "touch made && sleep 30"}))
+    } else {
+        json!({ "content": format!("You said: {content}") })
+    };
+    let usage = json!({"prompt_tokens": 10, "completion_tokens": 2});
+    let events = [
+        json!({ "choices": [{ "delta": delta }] }),
+        json!({ "choices": [], "usage": usage }),
+    ];
+    let events = events.map(|event| format!("data: {event}\n\n"));
+    format!("{}data: [DONE]\n\n", events.concat())
+}
+
+struct Editor {
+    agent: Child,
+    input: ChildStdin,
+    output: mpsc::Receiver<Value>,
+    next: u64,
+    /// Everything received that was not the reply being waited for.
+    seen: Vec<Value>,
+}
+
+impl Editor {
+    fn start(home: &Path, project: &Path) -> Self {
+        let mut agent = Command::new(env!("CARGO_BIN_EXE_harxes-cli"))
+            .arg("--acp")
+            .current_dir(project)
+            .env("HARXES_HOME", home)
+            .env("FAKE_KEY", "key")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = agent.stdin.take().unwrap();
+        let lines = BufReader::new(agent.stdout.take().unwrap()).lines();
+        let (sender, output) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in lines.map_while(Result::ok) {
+                // Anything that is not a message would break an editor.
+                let message = serde_json::from_str(&line).expect(&line);
+                if sender.send(message).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut editor = Self {
+            agent,
+            input,
+            output,
+            next: 0,
+            seen: Vec::new(),
+        };
+        let early = editor.call("session/list", json!({}));
+        assert_eq!(early["error"]["code"], -32600);
+        let hello = editor.call("initialize", json!({ "protocolVersion": 1 }));
+        assert_eq!(hello["result"]["protocolVersion"], 1);
+        editor
+    }
+
+    fn write(&mut self, message: &Value) {
+        writeln!(self.input, "{message}").unwrap();
+    }
+
+    fn ask(&mut self, method: &str, params: Value) -> u64 {
+        self.next += 1;
+        let id = self.next;
+        self.write(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        id
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        let id = self.ask(method, params);
+        self.reply(id)
+    }
+
+    fn until(&mut self, wanted: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            let next = self.output.recv_timeout(Duration::from_secs(20));
+            let message = next.unwrap_or_else(|_| panic!("no answer; seen: {:#?}", self.seen));
+            if wanted(&message) {
+                return message;
+            }
+            self.seen.push(message);
+        }
+    }
+
+    fn reply(&mut self, id: u64) -> Value {
+        self.until(|message| message["id"] == id && message.get("method").is_none())
+    }
+
+    fn prompt(&mut self, session: &str, text: &str) -> u64 {
+        let prompt = json!([{ "type": "text", "text": text }]);
+        self.ask(
+            "session/prompt",
+            json!({ "sessionId": session, "prompt": prompt }),
+        )
+    }
+
+    fn permission(&mut self) -> Value {
+        self.until(|message| message["method"] == "session/request_permission")
+    }
+
+    fn answer(&mut self, request: &Value, option: &str) {
+        let outcome = json!({ "outcome": "selected", "optionId": option });
+        self.write(&json!({
+            "jsonrpc": "2.0", "id": request["id"], "result": { "outcome": outcome }
+        }));
+    }
+
+    /// All text the agent has said so far.
+    fn said(&self) -> String {
+        let update = |message: &Value| {
+            let update = &message["params"]["update"];
+            let spoken = update["sessionUpdate"] == "agent_message_chunk";
+            let text = update["content"]["text"].as_str().unwrap_or_default();
+            spoken.then(|| text.to_string())
+        };
+        self.seen.iter().filter_map(update).collect()
+    }
+}
+
+impl Drop for Editor {
+    fn drop(&mut self) {
+        let _ = self.agent.kill();
+        let _ = self.agent.wait();
+    }
+}
+
+fn folders(name: &str) -> (PathBuf, PathBuf) {
+    let root = std::env::temp_dir().join(format!("hx-acp-{name}-{}", std::process::id()));
+    let (home, project) = (root.join("home"), root.join("project"));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    let project = project.canonicalize().unwrap();
+    std::fs::write(project.join("a.txt"), "one\n").unwrap();
+    let provider = json!({
+        "id": "fake", "base_url": format!("{}/chat/completions", model()),
+        "default_model": "small", "api_key_env": "FAKE_KEY"
+    });
+    let config = json!({ "active_provider": "fake", "providers": { "fake": provider } });
+    std::fs::write(home.join("config.json"), config.to_string()).unwrap();
+    (home, project)
+}
+
+fn open(editor: &mut Editor, project: &Path) -> String {
+    let params = json!({ "cwd": project, "mcpServers": [] });
+    let made = editor.call("session/new", params);
+    made["result"]["sessionId"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn edits_wait_for_the_user_and_chats_can_be_reopened() {
+    let (home, project) = folders("edit");
+    let mut editor = Editor::start(&home, &project);
+    let session = open(&mut editor, &project);
+    let file = project.join("a.txt");
+
+    // Refused: the file stays as it is.
+    let turn = editor.prompt(&session, "edit it");
+    let asked = editor.permission();
+    let change = &asked["params"]["toolCall"]["content"][0];
+    assert_eq!(change["oldText"], "one\n");
+    assert_eq!(change["newText"], "two\n");
+    assert_eq!(asked["params"]["toolCall"]["toolCallId"], "call_1");
+    editor.answer(&asked, "no");
+    assert_eq!(editor.reply(turn)["result"]["stopReason"], "end_turn");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n");
+
+    // Something other than a yes is a no as well.
+    let turn = editor.prompt(&session, "edit it");
+    let asked = editor.permission();
+    editor.write(&json!({
+        "jsonrpc": "2.0", "id": asked["id"], "error": { "code": -1, "message": "closed" }
+    }));
+    editor.reply(turn);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n");
+
+    // Accepted for the whole chat: the next edit does not ask.
+    let turn = editor.prompt(&session, "edit it");
+    let asked = editor.permission();
+    editor.answer(&asked, "always");
+    editor.reply(turn);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "two\n");
+    std::fs::write(&file, "one\n").unwrap();
+    editor.seen.clear();
+    let turn = editor.prompt(&session, "edit it");
+    editor.reply(turn);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "two\n");
+    let said = editor.said();
+    assert_eq!(said.matches("On it.").count(), 1, "{said}");
+    assert_eq!(said.matches("Result:").count(), 1, "{said}");
+    drop(editor);
+
+    // Another start of the editor finds the chat, for this folder only.
+    let mut editor = Editor::start(&home, &project);
+    let elsewhere = editor.call("session/list", json!({ "cwd": home }));
+    assert_eq!(elsewhere["result"]["sessions"], json!([]));
+    let listed = editor.call("session/list", json!({ "cwd": project }));
+    let found = &listed["result"]["sessions"][0];
+    assert_eq!(found["sessionId"], *session);
+    assert_eq!(found["title"], "Edit it");
+    let params = json!({ "sessionId": session, "cwd": project, "mcpServers": [] });
+    editor.call("session/load", params);
+    assert_eq!(editor.said().matches("Result:").count(), 4);
+    std::fs::remove_dir_all(home.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn a_stopped_turn_ends_at_once_and_selected_code_is_sent() {
+    let (home, project) = folders("stop");
+    let mut editor = Editor::start(&home, &project);
+    let session = open(&mut editor, &project);
+
+    let turn = editor.prompt(&session, "run it");
+    let asked = editor.permission();
+    assert_eq!(asked["params"]["toolCall"]["kind"], "execute");
+    let busy = editor.prompt(&session, "more");
+    assert!(editor.reply(busy)["error"].is_object());
+    let stop = json!({ "sessionId": session });
+    editor.write(&json!({"jsonrpc": "2.0", "method": "session/cancel", "params": stop}));
+    assert_eq!(editor.reply(turn)["result"]["stopReason"], "cancelled");
+    // An answer that comes too late must not run anything.
+    editor.answer(&asked, "yes");
+
+    let code = json!({ "uri": format!("file://{}/a.txt#L1-1", project.display()),
+                       "text": "@a.txt stays text" });
+    let prompt = json!([
+        { "type": "text", "text": "what is this" }, { "type": "resource", "resource": code }
+    ]);
+    let params = json!({ "sessionId": session, "prompt": prompt });
+    let answer = editor.call("session/prompt", params);
+    assert_eq!(answer["result"]["stopReason"], "end_turn");
+    let said = editor.said();
+    assert!(
+        said.contains("code from the editor: a.txt, lines 1-1"),
+        "{said}"
+    );
+    assert!(said.contains("@a.txt stays text"), "{said}");
+    assert!(!said.contains("[attached file: a.txt"), "{said}");
+    assert!(!project.join("made").exists());
+
+    let set = json!({ "sessionId": session, "configId": "model", "value": "large" });
+    let options = editor.call("session/set_config_option", set);
+    assert_eq!(
+        options["result"]["configOptions"][1]["currentValue"],
+        "large"
+    );
+    let set = json!({ "sessionId": session, "configId": "mode", "value": "nonsense" });
+    let refused = editor.call("session/set_config_option", set);
+    assert_eq!(refused["error"]["code"], -32602);
+    std::fs::remove_dir_all(home.parent().unwrap()).unwrap();
+}

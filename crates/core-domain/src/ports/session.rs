@@ -34,6 +34,9 @@ pub struct SessionRecord {
     /// Name given by the user. Saving None keeps the stored one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Folder the chat worked in. Unknown for older chats.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
 }
 
 /// Driven port for storing/loading [`SessionRecord`]s on disk.

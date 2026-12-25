@@ -123,6 +123,8 @@ pub struct Chat {
     pub notice: Option<String>,
     /// Endpoint to use instead of the provider's own.
     pub base_url: Option<String>,
+    /// What an editor adds to the next message, such as the selected code.
+    pub attachments: Vec<(String, String)>,
 }
 
 fn image_store() -> ImageStore {
@@ -170,6 +172,7 @@ impl Chat {
             error: None,
             notice: None,
             base_url: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -350,7 +353,7 @@ impl Chat {
         result
     }
 
-    fn window(&self) -> u64 {
+    pub fn window(&self) -> u64 {
         self.context_window
             .unwrap_or_else(|| crate::ui::context_window(&self.model))
     }
@@ -406,6 +409,10 @@ impl Chat {
         if let Some(root) = self.project() {
             message = workflow::expand_file_mentions(root, &message).0;
         }
+        // Last, so that an `@` inside them is never read as a file to attach.
+        for (label, text) in &self.attachments {
+            message.push_str(&workflow::attachment(label, text));
+        }
         let system = workflow::system_prompt(
             self.project(),
             &context_store.build_context_block(&self.id),
@@ -428,6 +435,7 @@ impl Chat {
             return Err(error);
         }
         self.reset_live();
+        self.attachments.clear();
         self.error = None;
         self.notice = None;
 
@@ -460,7 +468,9 @@ impl Chat {
                 // Saved here too: the window may be stalled or closed before
                 // it gets to handle the reply. It reports any error itself.
                 let (id, usage) = (saver.record.id.clone(), saver.record.turn_usage.clone());
-                saver.write(&finished_record(id, &model, usage, result));
+                let mut record = finished_record(id, &model, usage, result);
+                record.workspace.clone_from(&saver.record.workspace);
+                saver.write(&record);
             }
             TurnOutcome::Reply(result.map(Box::new).map_err(|error| error.to_string()))
         });
@@ -622,6 +632,7 @@ impl Chat {
             transcript,
             turn_usage: self.usage.clone(),
             title,
+            workspace: self.project().map(|path| path.display().to_string()),
         }
     }
 }
@@ -646,6 +657,7 @@ fn finished_record(
         transcript: with_final_response(result.transcript.clone(), outcome.final_text.clone()),
         turn_usage: usage,
         title: None,
+        workspace: None,
     }
 }
 

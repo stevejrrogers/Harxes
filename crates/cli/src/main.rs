@@ -4,6 +4,7 @@
 //! adapters into the application ports, then either runs a one-shot prompt or
 //! opens the terminal UI.
 
+mod acp;
 mod chat;
 mod compose;
 #[allow(dead_code)]
@@ -66,6 +67,10 @@ struct Cli {
     #[arg(long, requires = "prompt")]
     json: bool,
 
+    /// Serve an editor over stdin and stdout, with the Agent Client Protocol.
+    #[arg(long, conflicts_with = "prompt")]
+    acp: bool,
+
     /// Session cost cap in USD; the agent loop stops before exceeding it.
     #[arg(long, value_name = "USD")]
     budget: Option<f64>,
@@ -89,6 +94,9 @@ fn main() {
     }
     if let Some(id) = &cli.replay {
         return exit_on_error(run_replay(id));
+    }
+    if cli.acp {
+        return exit_on_error(acp::serve());
     }
     // Create the standard agent-scoped project structure (AGENTS.md + .harxes/)
     // that is shared with other AI agents, before any work begins.
@@ -298,6 +306,7 @@ fn run_replay(id: &str) -> Result<(), String> {
         transcript: record.transcript[..length].to_vec(),
         turn_usage: vec![],
         title: None,
+        workspace: record.workspace,
     };
     store
         .save(&fork)
