@@ -50,6 +50,21 @@ The terminal and the desktop app share chats, settings and behaviour.
 - Events log to `~/.harxes/sessions/<id>.events.jsonl` for audit and tooling
   (terminal chats).
 
+### In your editor
+
+VS Code has its own extension: see [editors/vscode](editors/vscode/README.md).
+
+Zed, JetBrains and other editors that speak the
+[Agent Client Protocol](https://agentclientprotocol.com) can start Harxes
+themselves. The command is `harxes-cli --acp`; in Zed's settings:
+
+```json
+{ "agent_servers": { "Harxes": { "type": "custom", "command": "/path/to/harxes-cli", "args": ["--acp"] } } }
+```
+
+MCP servers come from `.harxes/mcp.json`; those an editor offers are not used
+yet.
+
 ## Configuration
 
 `~/.harxes/config.json` — providers, `allowed_commands`, hooks, themes, and

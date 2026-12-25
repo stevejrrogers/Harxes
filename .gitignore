@@ -19,3 +19,4 @@
 .harxes/sessions/
 bench/results.jsonl
 __pycache__/
+*.vsix

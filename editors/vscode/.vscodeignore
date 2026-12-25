@@ -1,0 +1,5 @@
+test/**
+host-test/**
+package.sh
+*.vsix
+.vscodeignore

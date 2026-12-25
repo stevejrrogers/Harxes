@@ -1,0 +1,89 @@
+{
+  "name": "harxes",
+  "displayName": "Harxes",
+  "description": "A coding agent beside your code: review its changes in the editor, with Copilot, ChatGPT, Claude, Gemini, OpenRouter or your own models.",
+  "version": "0.1.0",
+  "publisher": "harxes",
+  "private": true,
+  "repository": { "type": "git", "url": "https://github.com/stevejrrogers/Harxes" },
+  "engines": { "vscode": "^1.90.0" },
+  "categories": ["AI", "Chat", "Programming Languages"],
+  "main": "./extension.js",
+  "activationEvents": ["onStartupFinished"],
+  "extensionKind": ["workspace"],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "Harxes reads and changes files and runs commands in this folder."
+    },
+    "virtualWorkspaces": false
+  },
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [{ "id": "harxes", "title": "Harxes", "icon": "media/icon.svg" }]
+    },
+    "views": {
+      "harxes": [{ "type": "webview", "id": "harxes.chat", "name": "Chat" }]
+    },
+    "commands": [
+      { "command": "harxes.focus", "title": "Open Chat", "category": "Harxes" },
+      { "command": "harxes.new", "title": "New Chat", "category": "Harxes", "icon": "$(add)" },
+      { "command": "harxes.history", "title": "Earlier Chats", "category": "Harxes", "icon": "$(history)" },
+      { "command": "harxes.connect", "title": "Connect a Provider", "category": "Harxes", "icon": "$(plug)" },
+      { "command": "harxes.model", "title": "Choose Model", "category": "Harxes" },
+      { "command": "harxes.stop", "title": "Stop", "category": "Harxes" },
+      { "command": "harxes.ask", "title": "Ask Harxes About This", "category": "Harxes" },
+      { "command": "harxes.fix", "title": "Fix With Harxes", "category": "Harxes" },
+      { "command": "harxes.accept", "title": "Accept Change", "category": "Harxes", "icon": "$(check)" },
+      { "command": "harxes.reject", "title": "Reject Change", "category": "Harxes", "icon": "$(close)" }
+    ],
+    "keybindings": [
+      { "command": "harxes.ask", "key": "ctrl+k h", "mac": "cmd+k h" },
+      { "command": "harxes.accept", "key": "ctrl+enter", "mac": "cmd+enter", "when": "harxes.asking && resourceScheme == harxes-diff" },
+      { "command": "harxes.reject", "key": "ctrl+backspace", "mac": "cmd+backspace", "when": "harxes.asking && resourceScheme == harxes-diff" }
+    ],
+    "menus": {
+      "view/title": [
+        { "command": "harxes.new", "when": "view == harxes.chat", "group": "navigation@1" },
+        { "command": "harxes.history", "when": "view == harxes.chat", "group": "navigation@2" },
+        { "command": "harxes.connect", "when": "view == harxes.chat", "group": "navigation@3" }
+      ],
+      "editor/title": [
+        { "command": "harxes.accept", "when": "harxes.asking && resourceScheme == harxes-diff", "group": "navigation@1" },
+        { "command": "harxes.reject", "when": "harxes.asking && resourceScheme == harxes-diff", "group": "navigation@2" }
+      ],
+      "editor/context": [
+        { "command": "harxes.ask", "when": "editorTextFocus && resourceScheme == file", "group": "1_modification@9" }
+      ],
+      "commandPalette": [
+        { "command": "harxes.fix", "when": "false" },
+        { "command": "harxes.accept", "when": "harxes.asking" },
+        { "command": "harxes.reject", "when": "harxes.asking" }
+      ]
+    },
+    "configuration": {
+      "title": "Harxes",
+      "properties": {
+        "harxes.path": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "Where `harxes-cli` is. Leave empty to look on your PATH."
+        },
+        "harxes.reviewInEditor": {
+          "type": "boolean",
+          "default": true,
+          "description": "Open each proposed change as a diff in the editor while it waits for your answer."
+        },
+        "harxes.saveBeforeSending": {
+          "type": "boolean",
+          "default": true,
+          "description": "Save changed files of this project before the agent works, so that it sees what you see."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "test": "node --test"
+  }
+}
