@@ -264,7 +264,9 @@ async fn chatgpt(
     }
     .map_err(|failure| match failure {
         ChatGptFailure::CodeRefused { .. } => {
-            "ChatGPT approved, then refused to finish the sign-in, twice (invalid_grant)".into()
+            "ChatGPT refused to finish the sign-in (invalid_grant). Your ChatGPT plan may \
+             not allow use in other apps; its approval page says so"
+                .into()
         }
         ChatGptFailure::Other(error) => error,
     })

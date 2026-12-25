@@ -63,7 +63,7 @@ Type `/login`, or open Settings in the desktop app.
 | Provider | How |
 |---|---|
 | GitHub Copilot | Sign in with GitHub: enter a code on github.com. No `gh` needed; an existing `gh` sign-in is used too |
-| ChatGPT | Continue with ChatGPT in the browser; uses your plan |
+| ChatGPT | Continue with ChatGPT in the browser; uses your plan. OpenAI does not allow this on every plan, and its page says so |
 | OpenRouter | Sign in in the browser, or a key |
 | Claude, OpenAI, Gemini | API key. Anthropic and Google do not let other apps use a Claude or Gemini CLI account |
 | LiteLLM | Proxy address and virtual key, or the proxy's single sign-on. Models come from the proxy |
