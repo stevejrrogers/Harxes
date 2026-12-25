@@ -18,7 +18,8 @@ Phía Harxes là những gì có test.
 | Mở plan thành tài liệu, ghi chú lên plan | có | có |
 | Quản lý MCP bằng giao diện | có, chưa đăng nhập OAuth được | có |
 | Plugin | có, đọc plugin của Claude Code; chưa chạy hook ngoài `PreToolUse`/`PostToolUse`, chưa có agent | có |
-| Notebook, đọc chính tả, phiên trên cloud | **chưa** | có |
+| Notebook | đọc và sửa từng ô; **chưa** chạy ô | có |
+| Đọc chính tả, phiên trên cloud | **chưa** | có |
 | Provider | Copilot, ChatGPT, Claude, Gemini, OpenRouter, LiteLLM, tự khai báo | Claude, qua Anthropic hoặc cloud khác |
 | Chuẩn mở để editor khác dùng chung | có (ACP) | không thấy nêu |
 | Sandbox lệnh | bật sẵn | tắt cho tới khi bật |
