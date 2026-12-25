@@ -144,7 +144,7 @@ fn resolve_model(wiring: &compose::Wiring, cli: &Cli) -> String {
     }
     match compose::resolve_provider(&wiring.provider_id) {
         Ok(rp) => compose::effective_model(&rp, None),
-        Err(_) => "claude-sonnet-4-5".to_string(),
+        Err(_) => "claude-sonnet-5-6".to_string(),
     }
 }
 

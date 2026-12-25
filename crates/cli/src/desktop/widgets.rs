@@ -501,9 +501,15 @@ pub fn round_button(ui: &mut Ui, icon: Icon, enabled: bool, label: &str) -> Resp
 pub const SEGMENT_WIDTH: f32 = 72.0;
 
 /// Segmented control; returns the index clicked, if any.
-pub fn segmented(ui: &mut Ui, labels: &[&str], current: usize, enabled: bool) -> Option<usize> {
+pub fn segmented(
+    ui: &mut Ui,
+    labels: &[&str],
+    current: usize,
+    width: f32,
+    enabled: bool,
+) -> Option<usize> {
     let p = pal();
-    let size = vec2(SEGMENT_WIDTH * labels.len() as f32 + 6.0, 32.0);
+    let size = vec2(width * labels.len() as f32 + 6.0, 32.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     ui.painter()
         .rect_filled(rect, CornerRadius::same(10), p.sidebar);
@@ -516,8 +522,8 @@ pub fn segmented(ui: &mut Ui, labels: &[&str], current: usize, enabled: bool) ->
     let mut clicked = None;
     for (i, label) in labels.iter().enumerate() {
         let cell = Rect::from_min_size(
-            rect.min + vec2(3.0 + SEGMENT_WIDTH * i as f32, 3.0),
-            vec2(SEGMENT_WIDTH, 26.0),
+            rect.min + vec2(3.0 + width * i as f32, 3.0),
+            vec2(width, 26.0),
         );
         let response = ui.interact(cell, ui.id().with(("segment", i)), sense(enabled));
         if i == current {

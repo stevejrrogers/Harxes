@@ -11,7 +11,9 @@ use harxes_core_domain::ports::ProviderConfig;
 use harxes_core_domain::ports::{ConfigStorePort, LlmPort, SecretsVaultPort};
 use harxes_infra_auth::EnvSecretsVault;
 use harxes_infra_fs::{HostFileSystem, WorkspaceFileSystem};
-use harxes_infra_llm::providers::{anthropic::AnthropicClient, openai::OpenAiClient};
+use harxes_infra_llm::providers::{
+    anthropic::AnthropicClient, openai::OpenAiClient, responses::ResponsesClient,
+};
 use harxes_infra_session::JsonConfigStore;
 use harxes_infra_shell::TokioCommandShell;
 
@@ -159,6 +161,21 @@ pub fn load_mcp_config() -> Option<harxes_infra_mcp::McpConfig> {
     harxes_infra_mcp::load_config(&project).or_else(|| harxes_infra_mcp::load_config(&global))
 }
 
+/// OpenAI's own service gets its Responses API, also when an older config names
+/// Chat Completions, which refuses tools with newer models.
+fn openai_client(url: &str, key: String, effort: Option<String>) -> Arc<dyn LlmPort> {
+    let url = url.trim_end_matches('/');
+    let url = match url.strip_prefix("https://api.openai.com/") {
+        Some("v1/chat/completions") => "https://api.openai.com/v1/responses",
+        _ => url,
+    };
+    if url.ends_with("/responses") {
+        Arc::new(ResponsesClient::new(url, key).with_effort(effort))
+    } else {
+        Arc::new(OpenAiClient::new(url, key).with_effort(effort))
+    }
+}
+
 pub fn build_llm(
     rp: &ResolvedProvider,
     effort: Option<String>,
@@ -176,9 +193,7 @@ pub fn build_llm(
                 "anthropic" => Ok(Arc::new(
                     AnthropicClient::new(d.base_url, key).with_effort(effort),
                 )),
-                _ => Ok(Arc::new(
-                    OpenAiClient::new(d.base_url, key).with_effort(effort),
-                )),
+                _ => Ok(openai_client(d.base_url, key, effort)),
             }
         }
         ResolvedProvider::Custom(c) => {
@@ -191,9 +206,7 @@ pub fn build_llm(
                 ));
             }
             // Any OpenAI-compatible endpoint (LiteLLM proxy, local model server).
-            Ok(Arc::new(
-                OpenAiClient::new(c.base_url.clone(), key).with_effort(effort),
-            ))
+            Ok(openai_client(&c.base_url, key, effort))
         }
     }
 }

@@ -292,7 +292,10 @@ impl Chat {
     /// start, the text goes back to the composer.
     pub fn start(&mut self, text: String, env: &Env) -> Result<(), String> {
         // Copilot compacts its own sessions; other providers need room made.
-        let full = self.context_percent() >= 80 && self.provider_id != "copilot";
+        // Very long prompts are slow and costly even where they fit.
+        const LONG: u64 = 400_000;
+        let full = self.context_percent() >= 80 || self.context_tokens >= LONG;
+        let full = full && self.provider_id != "copilot";
         if full {
             self.queue.insert(0, text);
             return self.compact(env);

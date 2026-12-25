@@ -16,15 +16,15 @@ pub const ANTHROPIC: ProviderDescriptor = ProviderDescriptor {
     id: "anthropic",
     display_name: "Anthropic Claude",
     base_url: "https://api.anthropic.com/v1/messages",
-    default_model: "claude-sonnet-4-5",
+    default_model: "claude-sonnet-5-6",
     api_key_env_var: "ANTHROPIC_API_KEY",
 };
 
 pub const OPENAI: ProviderDescriptor = ProviderDescriptor {
     id: "openai",
     display_name: "OpenAI GPT",
-    base_url: "https://api.openai.com/v1/chat/completions",
-    default_model: "gpt-4o",
+    base_url: "https://api.openai.com/v1/responses",
+    default_model: "gpt-6.2-sol",
     api_key_env_var: "OPENAI_API_KEY",
 };
 

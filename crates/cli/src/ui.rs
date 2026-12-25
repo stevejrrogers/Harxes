@@ -200,8 +200,28 @@ pub fn tui_mode(mode: bool) {
 /// Context window size for a model id (tokens). Conservative defaults.
 pub fn context_window(model: &str) -> u64 {
     let m = model.to_lowercase();
-    if m.contains("claude") {
+    let m = m.replace('.', "-");
+    let large = [
+        "fable",
+        "mythos",
+        "opus-5",
+        "opus-4-6",
+        "opus-4-7",
+        "opus-4-8",
+        "sonnet-5",
+        "sonnet-4-6",
+        "haiku-5",
+    ];
+    if large.iter().any(|name| m.contains(name)) {
+        1_000_000
+    } else if m.contains("claude") {
         200_000
+    } else if ["gpt-6", "gpt-5-4", "gpt-5-5", "gpt-5-6"]
+        .iter()
+        .any(|name| m.contains(name))
+    {
+        // They take more, but at up to twice the price per token.
+        272_000
     } else if m.contains("gemini") {
         1_000_000
     } else {

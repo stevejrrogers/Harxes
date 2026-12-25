@@ -301,9 +301,19 @@ fn tool_body(
             out.extend(head(&clean(content), 6, view));
             out
         }
-        "Read" if output == "[image attached]" => vec![note("Looked at the image".into())],
         "Read" if !failed && !view.detail => {
-            vec![note(format!("Read {} lines", output.lines().count()))]
+            // A hook's complaint about the file is not part of the file.
+            let (text, hook) = match output.split_once("\n[post-tool hook failed: ") {
+                Some((text, hook)) => (text, Some(hook.trim_end_matches(']'))),
+                None => (output, None),
+            };
+            let mut out = vec![note(if text == "[image attached]" {
+                "Looked at the image".into()
+            } else {
+                format!("Read {} lines", text.lines().count())
+            })];
+            out.extend(hook.map(|hook| note(format!("Hook: {}", clean(hook)))));
+            out
         }
         "Search" if !failed && !view.detail => {
             vec![note(format!("Found {} lines", output.lines().count()))]

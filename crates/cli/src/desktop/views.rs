@@ -265,6 +265,7 @@ impl DesktopApp {
                     &mut center,
                     &["Chat", "Code"],
                     usize::from(self.chat.coding),
+                    widgets::SEGMENT_WIDTH,
                     !self.chat.busy(),
                 )
                 .map(|index| index == 1);
@@ -622,11 +623,12 @@ impl DesktopApp {
             self.model_input = current.clone();
         }
         let mut chosen = None;
+        let mut effort = None;
         let mut settings = false;
         egui::Popup::menu(&chip)
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
             .frame(widgets::menu_frame())
-            .width(280.0)
+            .width(330.0)
             .show(|ui| {
                 let note = |ui: &mut egui::Ui, text: &str| {
                     ui.label(RichText::new(text).size(12.5).color(pal().text_faint));
@@ -660,11 +662,28 @@ impl DesktopApp {
                     }
                 }
                 ui.separator();
+                ui.horizontal(|ui| {
+                    ui.add_space(10.0);
+                    note(ui, "Effort");
+                });
+                let levels = harxes_core_domain::ports::EFFORT_LEVELS;
+                let names: Vec<&str> = ["auto"].into_iter().chain(levels).collect();
+                let saved = self.config.reasoning_effort.as_deref();
+                let on = saved.and_then(|saved| levels.iter().position(|level| *level == saved));
+                let width = (ui.available_width() - 6.0) / names.len() as f32;
+                let picked = widgets::segmented(ui, &names, on.map_or(0, |on| on + 1), width, true);
+                effort = picked.map(|index| index.checked_sub(1).map(|i| levels[i].to_string()));
+                ui.add_space(4.0);
+                ui.separator();
                 settings = widgets::menu_row(ui, "Change provider...", "", false, false).clicked();
                 if settings || chosen.is_some() {
                     ui.close();
                 }
             });
+        if let Some(level) = effort {
+            self.update_config(|config| config.reasoning_effort = level);
+            self.reconnect();
+        }
         if let Some(model) = chosen.filter(|model| !model.is_empty()) {
             self.set_model(&model);
             self.focus_composer = true;

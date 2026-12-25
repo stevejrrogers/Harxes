@@ -272,7 +272,7 @@ impl DesktopApp {
         self.settings_draft = SettingsDraft {
             provider_id: id,
             original_provider_id: None,
-            model: "gpt-4o".into(),
+            model: String::new(),
             base_url: "https://api.openai.com/v1/chat/completions".into(),
             api_key_env: format!("HARXES_{env_suffix}_API_KEY"),
             api_key: String::new(),

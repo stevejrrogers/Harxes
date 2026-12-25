@@ -1,5 +1,6 @@
 pub mod anthropic;
 pub mod openai;
+pub mod responses;
 
 use harxes_core_domain::domain::value_objects::ProviderId;
 use harxes_core_domain::ports::LlmError;

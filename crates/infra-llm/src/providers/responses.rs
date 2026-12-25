@@ -1,0 +1,369 @@
+//! OpenAI Responses API driven adapter. Newer OpenAI models call tools only
+//! here, and it lets them keep their reasoning between tool calls.
+
+use std::collections::BTreeMap;
+
+use async_trait::async_trait;
+use harxes_core_domain::domain::value_objects::{
+    ImageRef, Message, ProviderId, Role, TokenUsage, ToolCall, ToolSpec,
+};
+use harxes_core_domain::ports::{AgentResponse, LlmError, LlmPort, TextDeltaSink};
+use serde_json::{json, Value};
+
+pub struct ResponsesClient {
+    http: reqwest::Client,
+    base_url: String,
+    api_key: String,
+    effort: super::Effort,
+}
+
+impl ResponsesClient {
+    /// `base_url` is the full endpoint, such as `.../v1/responses`.
+    pub fn new(base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
+        Self {
+            http: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .read_timeout(std::time::Duration::from_secs(150))
+                .build()
+                .unwrap_or_default(),
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            api_key: api_key.into(),
+            effort: Default::default(),
+        }
+    }
+
+    pub fn with_effort(mut self, level: Option<String>) -> Self {
+        self.effort = super::Effort::new(level);
+        self
+    }
+
+    /// Send a request, leaving out once what the model does not accept.
+    async fn send(
+        &self,
+        provider: &ProviderId,
+        model: &str,
+        messages: &[Message],
+        tools: &[ToolSpec],
+    ) -> Result<reqwest::Response, LlmError> {
+        let mut request = json!({
+            "model": model,
+            "input": input_items(messages, true),
+            "store": false,
+            "stream": true,
+            "include": ["reasoning.encrypted_content"],
+        });
+        let system: Vec<&str> = messages
+            .iter()
+            .filter(|message| message.role == Role::System)
+            .map(|message| message.content.as_str())
+            .collect();
+        if !system.is_empty() {
+            request["instructions"] = system.join("\n\n").into();
+        }
+        if !tools.is_empty() {
+            request["tools"] = tools.iter().map(tool_definition).collect();
+        }
+        if let Some(level) = self.effort.for_model(model) {
+            request["reasoning"] = json!({ "effort": level });
+        }
+        let mut replayed = messages.iter().any(|m| replay_items(m).is_some());
+        loop {
+            let response = self
+                .http
+                .post(&self.base_url)
+                .bearer_auth(&self.api_key)
+                .json(&request)
+                .send()
+                .await
+                .map_err(|error| LlmError::Request(format!("transport error: {error}")))?;
+            let error = match super::checked(provider, response).await {
+                Ok(response) => return Ok(response),
+                Err(error) => error,
+            };
+            if super::blames(&error, "effort") && request.get("reasoning").is_some() {
+                self.effort.forget_for(model);
+                if let Some(request) = request.as_object_mut() {
+                    request.remove("reasoning");
+                }
+            } else if replayed
+                && (super::blames(&error, "reasoning") || super::blames(&error, "encrypted"))
+            {
+                // Such as reasoning written by another model or account.
+                replayed = false;
+                request["input"] = input_items(messages, false).into();
+            } else {
+                return Err(error);
+            }
+        }
+    }
+}
+
+fn tool_definition(tool: &ToolSpec) -> Value {
+    json!({
+        "type": "function",
+        "name": tool.id,
+        "description": tool.description,
+        "parameters": tool.parameters,
+        // Strict schemas allow no optional fields, which the tools have.
+        "strict": false,
+    })
+}
+
+/// A reply's own output items, when it came from this API with reasoning.
+fn replay_items(message: &Message) -> Option<Vec<Value>> {
+    let items: Vec<Value> = serde_json::from_str(message.reasoning.as_deref()?).ok()?;
+    let ours = items.iter().any(|item| item["type"] == "reasoning");
+    ours.then_some(items)
+}
+
+fn input_items(messages: &[Message], replay: bool) -> Vec<Value> {
+    let mut items = Vec::new();
+    for message in messages {
+        match message.role {
+            // Sent as `instructions`.
+            Role::System => {}
+            Role::User => items.push(json!({
+                "role": "user",
+                "content": content(&message.content, &message.images),
+            })),
+            Role::Tool => items.push(json!({
+                "type": "function_call_output",
+                "call_id": message.tool_call_id,
+                "output": content(&message.content, &message.images),
+            })),
+            Role::Assistant => {
+                if let Some(own) = replay_items(message).filter(|_| replay) {
+                    items.extend(own);
+                    continue;
+                }
+                if !message.content.is_empty() {
+                    items.push(json!({ "role": "assistant", "content": message.content }));
+                }
+                items.extend(message.tool_calls.iter().map(|call| {
+                    json!({
+                        "type": "function_call",
+                        "call_id": call.id,
+                        "name": call.name,
+                        "arguments": call.arguments,
+                    })
+                }));
+            }
+        }
+    }
+    items
+}
+
+fn content(text: &str, images: &[ImageRef]) -> Value {
+    if images.is_empty() {
+        return text.into();
+    }
+    let images = images.iter().map(|image| match super::image_data(image) {
+        Some(data) => json!({
+            "type": "input_image",
+            "image_url": format!("data:{};base64,{data}", image.media_type),
+        }),
+        None => json!({ "type": "input_text", "text": super::IMAGE_GONE }),
+    });
+    images
+        .chain([json!({ "type": "input_text", "text": text })])
+        .collect()
+}
+
+/// What has arrived of a reply.
+#[derive(Default)]
+struct Reply {
+    items: BTreeMap<u64, Value>,
+    /// The closing summary of the whole reply.
+    end: Option<Value>,
+}
+
+impl Reply {
+    fn take_event(&mut self, data: &str, on_delta: &TextDeltaSink) -> Result<(), LlmError> {
+        if data == "[DONE]" {
+            return Ok(());
+        }
+        let mut event: Value = serde_json::from_str(data)
+            .map_err(|error| LlmError::Request(format!("invalid stream event: {error}")))?;
+        let kind = event["type"].as_str().unwrap_or_default().to_string();
+        match kind.as_str() {
+            "response.output_text.delta" => {
+                if let Some(text) = event["delta"].as_str().filter(|text| !text.is_empty()) {
+                    on_delta(text.to_string());
+                }
+            }
+            "response.output_item.done" => {
+                let next = self.items.len() as u64;
+                let index = event["output_index"].as_u64().unwrap_or(next);
+                self.items.insert(index, event["item"].take());
+            }
+            "response.completed" | "response.incomplete" => {
+                self.end = Some(event["response"].take());
+            }
+            "response.failed" | "error" => {
+                let reason = ["/response/error/message", "/error/message", "/message"]
+                    .iter()
+                    .find_map(|path| event.pointer(path)?.as_str())
+                    .unwrap_or("no reason given");
+                return Err(LlmError::Request(format!("the reply failed: {reason}")));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<AgentResponse, LlmError> {
+        let mut end = self.end.ok_or_else(|| {
+            LlmError::Request("the connection closed before the reply was complete".into())
+        })?;
+        let items = match end["output"].take() {
+            Value::Array(items) if !items.is_empty() => items,
+            _ => self.items.into_values().collect(),
+        };
+        let mut text = String::new();
+        let mut tool_calls = Vec::new();
+        for item in &items {
+            let field = |key: &str| item[key].as_str().unwrap_or_default().to_string();
+            match item["type"].as_str() {
+                Some("message") => {
+                    for part in item["content"].as_array().into_iter().flatten() {
+                        let part = part["text"].as_str().or(part["refusal"].as_str());
+                        text.push_str(part.unwrap_or_default());
+                    }
+                }
+                Some("function_call") => tool_calls.push(ToolCall {
+                    id: field("call_id"),
+                    name: field("name"),
+                    arguments: field("arguments"),
+                }),
+                _ => {}
+            }
+        }
+        // A call cut short is broken JSON, and would spoil later requests.
+        if end["status"] == "incomplete" && !tool_calls.is_empty() {
+            return Err(LlmError::Request(
+                "the reply was cut off in the middle of a tool call".into(),
+            ));
+        }
+        let count = |path: &str| end.pointer(path).and_then(Value::as_u64).unwrap_or(0);
+        let usage = TokenUsage::new(count("/usage/input_tokens"), count("/usage/output_tokens"))
+            .with_cache(
+                count("/usage/input_tokens_details/cached_tokens"),
+                count("/usage/input_tokens_details/cache_write_tokens"),
+            );
+        let reasoned = items.iter().any(|item| item["type"] == "reasoning");
+        Ok(AgentResponse {
+            content: text,
+            usage,
+            tool_calls,
+            reasoning: reasoned.then(|| Value::Array(items).to_string()),
+        })
+    }
+}
+
+#[async_trait]
+impl LlmPort for ResponsesClient {
+    async fn generate(
+        &self,
+        provider: &ProviderId,
+        model_id: &str,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        temperature: Option<f64>,
+    ) -> Result<AgentResponse, LlmError> {
+        let ignore: TextDeltaSink = std::sync::Arc::new(|_| {});
+        self.generate_stream(provider, model_id, messages, tools, temperature, ignore)
+            .await
+    }
+
+    async fn generate_stream(
+        &self,
+        provider: &ProviderId,
+        model_id: &str,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        // Reasoning models do not take one.
+        _temperature: Option<f64>,
+        on_delta: TextDeltaSink,
+    ) -> Result<AgentResponse, LlmError> {
+        let response = self.send(provider, model_id, messages, tools).await?;
+        let mut reply = Reply::default();
+        crate::sse::read_data_events(response, |data| reply.take_event(data, &on_delta)).await?;
+        reply.finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    fn read(events: &[Value]) -> (Result<AgentResponse, LlmError>, String) {
+        let seen = Arc::new(Mutex::new(String::new()));
+        let sink = seen.clone();
+        let on_delta: TextDeltaSink = Arc::new(move |text| sink.lock().unwrap().push_str(&text));
+        let mut reply = Reply::default();
+        let failed = events
+            .iter()
+            .find_map(|event| reply.take_event(&event.to_string(), &on_delta).err());
+        let result = failed.map_or_else(|| reply.finish(), Err);
+        let seen = seen.lock().unwrap().clone();
+        (result, seen)
+    }
+
+    #[test]
+    fn a_reply_is_read_and_replayed_whole() {
+        let items = json!([
+            {"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"abc"},
+            {"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"Looking."}]},
+            {"type":"function_call","id":"fc_1","call_id":"call_1","name":"Read","arguments":"{}"}
+        ]);
+        let (result, seen) = read(&[
+            json!({"type":"response.output_text.delta","delta":"Looking."}),
+            json!({"type":"response.completed","response":{"status":"completed","output":items,
+                "usage":{"input_tokens":9,"output_tokens":4,"input_tokens_details":{"cached_tokens":6}}}}),
+        ]);
+        let reply = result.unwrap();
+        assert_eq!(
+            (seen.as_str(), reply.content.as_str()),
+            ("Looking.", "Looking.")
+        );
+        assert_eq!(reply.usage, TokenUsage::new(9, 4).with_cache(6, 0));
+        assert_eq!(reply.tool_calls[0].id, "call_1");
+
+        let mut step =
+            Message::assistant_with_tools(reply.tool_calls).with_reasoning(reply.reasoning);
+        step.content = reply.content;
+        let history = [step, Message::tool_result("call_1", "text")];
+        let sent = input_items(&history, true);
+        assert_eq!(sent[..3], items.as_array().unwrap()[..]);
+        assert_eq!(sent[3]["type"], "function_call_output");
+        // Without the reasoning, the same step is built from its parts.
+        let plain = input_items(&history, false);
+        assert_eq!(plain[0], json!({"role":"assistant","content":"Looking."}));
+        assert_eq!(plain[1]["call_id"], "call_1");
+    }
+
+    #[test]
+    fn unfinished_and_failed_replies_are_errors() {
+        let call = json!({"type":"function_call","call_id":"c","name":"Read","arguments":"{\"pa"});
+        let done = json!({"type":"response.output_item.done","output_index":0,"item":call});
+        assert!(read(std::slice::from_ref(&done)).0.is_err());
+        let cut =
+            json!({"type":"response.incomplete","response":{"status":"incomplete","output":[]}});
+        assert!(read(&[done, cut]).0.is_err());
+        let failed =
+            json!({"type":"response.failed","response":{"error":{"message":"overloaded"}}});
+        let error = read(&[failed]).0.unwrap_err().to_string();
+        assert!(error.contains("overloaded"), "{error}");
+    }
+
+    #[test]
+    fn thinking_from_another_provider_is_left_out() {
+        let message = Message::new(Role::Assistant, "hi")
+            .with_reasoning(Some(r#"[{"type":"thinking","thinking":""}]"#.into()));
+        assert_eq!(
+            input_items(&[message], true),
+            [json!({"role":"assistant","content":"hi"})]
+        );
+    }
+}
