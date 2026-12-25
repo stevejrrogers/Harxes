@@ -353,7 +353,16 @@ impl DesktopApp {
             match result {
                 Background::Models(provider, models) => {
                     let models = match models {
-                        Ok(models) => Models::Ready(models),
+                        Ok(models) => {
+                            // LiteLLM has no default model: its proxy names them.
+                            let ours = provider == self.chat.provider_id;
+                            if let (true, true, Some((first, _))) =
+                                (ours, self.chat.model.is_empty(), models.first())
+                            {
+                                self.set_model(&first.clone());
+                            }
+                            Models::Ready(models)
+                        }
                         Err(error) => Models::Failed(error),
                     };
                     self.models.insert(provider, models);
@@ -1005,7 +1014,7 @@ impl eframe::App for DesktopApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_sign_in();
+        self.poll_sign_in(ctx);
         self.poll_background();
         self.poll_turns(ctx);
         theme::set_dark(self.dark);

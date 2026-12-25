@@ -99,4 +99,10 @@ pub trait LlmPort: Send + Sync {
         }
         Ok(response)
     }
+
+    /// Models the account can use, as (id, name). Empty when the provider
+    /// cannot list them.
+    async fn models(&self) -> Result<Vec<(String, String)>, LlmError> {
+        Ok(Vec::new())
+    }
 }

@@ -19,7 +19,7 @@ pub use config_store::{
 pub use file_system::{FileList, FileSystemPort, FsError, TextMatch, TextSearchResult};
 pub use llm::{AgentResponse, LlmError, LlmPort, TextDeltaSink};
 pub use permission_decider::PermissionDecider;
-pub use secrets_vault::{keys, SecretsVaultPort};
+pub use secrets_vault::{keys, ApiKeyPort, SecretsVaultPort};
 pub use session::{SessionRecord, SessionStoreError, SessionStorePort, TurnUsage};
 pub use shell::{CommandOutput, ShellError, ShellExitStatus, ShellPort};
 pub use tool_backend::{ImageStorePort, ToolApproval, ToolBackendPort, ToolReply, WEB_NOTICE};

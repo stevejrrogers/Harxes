@@ -4,6 +4,8 @@
 //! Reads from the process environment, shell rc files, and the OS credential
 //! store (Windows Credential Manager, macOS Keychain, or Linux Secret Service).
 
+pub mod oauth;
+
 use std::env;
 
 use harxes_core_domain::ports::{keys, SecretsVaultPort};

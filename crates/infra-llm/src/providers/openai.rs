@@ -5,10 +5,11 @@ use async_trait::async_trait;
 use harxes_core_domain::domain::value_objects::{
     ImageRef, Message, ProviderId, Role, TokenUsage, ToolCall, ToolSpec,
 };
-use harxes_core_domain::ports::{AgentResponse, LlmError, LlmPort, TextDeltaSink};
+use harxes_core_domain::ports::{AgentResponse, ApiKeyPort, LlmError, LlmPort, TextDeltaSink};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 fn is_false(value: &bool) -> bool {
     !value
@@ -375,12 +376,12 @@ struct PromptDetails {
 pub struct OpenAiClient {
     http: reqwest::Client,
     base_url: String,
-    api_key: String,
+    api_key: Arc<dyn ApiKeyPort>,
     effort: super::Effort,
 }
 
 impl OpenAiClient {
-    pub fn new(base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
+    pub fn new(base_url: impl Into<String>, api_key: Arc<dyn ApiKeyPort>) -> Self {
         Self {
             // A stalled connection must not hang the agent forever.
             http: reqwest::Client::builder()
@@ -390,7 +391,7 @@ impl OpenAiClient {
                 .unwrap_or_default(),
             // `base_url` is a FULL endpoint URL; do not append path.
             base_url: base_url.into().trim_end_matches('/').to_string(),
-            api_key: api_key.into(),
+            api_key,
             effort: Default::default(),
         }
     }
@@ -418,7 +419,7 @@ impl OpenAiClient {
             let response = self
                 .http
                 .post(&self.base_url)
-                .bearer_auth(&self.api_key)
+                .bearer_auth(super::key(&self.api_key).await?)
                 .json(&request)
                 .send()
                 .await
@@ -442,6 +443,11 @@ impl OpenAiClient {
 
 #[async_trait]
 impl LlmPort for OpenAiClient {
+    async fn models(&self) -> Result<Vec<(String, String)>, LlmError> {
+        let request = self.http.get(super::models::url_for(&self.base_url));
+        super::models::fetch(request.bearer_auth(super::key(&self.api_key).await?)).await
+    }
+
     async fn generate(
         &self,
         provider: &ProviderId,
@@ -609,7 +615,7 @@ mod tests {
         });
         let deltas = Arc::new(Mutex::new(Vec::new()));
         let captured = deltas.clone();
-        let reply = OpenAiClient::new(url, "key")
+        let reply = OpenAiClient::new(url, Arc::new("key".to_string()))
             .generate_stream(
                 &ProviderId::new("p").unwrap(),
                 "m",

@@ -1016,6 +1016,10 @@ impl AgentLoop {
 
 #[async_trait::async_trait]
 impl crate::ports::AgentPort for AgentLoop {
+    async fn models(&self) -> Result<Vec<(String, String)>, String> {
+        self.llm.models().await.map_err(|error| error.to_string())
+    }
+
     async fn run(
         &self,
         provider_id: &ProviderId,

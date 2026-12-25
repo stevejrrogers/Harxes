@@ -14,11 +14,11 @@ settings, workspace-scoped file operations, and an approval-gated shell.
 
 ## Provider authentication
 
-- GitHub Copilot uses the official Copilot SDK. It can use credentials from GitHub CLI
-  (`gh auth login`) or the SDK's existing Copilot CLI login; Settings can launch GitHub CLI's
-  browser/device login without asking the user for an OAuth Client ID. Harxes displays the
-  one-time device code while GitHub CLI opens the browser, then refreshes the connected state
-  after authorization. GitHub CLI manages its own credential storage; Harxes does not copy its token.
+- GitHub Copilot uses the official Copilot SDK. Its bundled runtime signs in with a
+  one-time code (`account.deviceCodeLogin.*`) and keeps the credentials; Harxes never
+  sees them. A GitHub CLI sign-in is used when there is one.
+- ChatGPT, OpenRouter and LiteLLM sign in through the browser (`infra-auth/src/oauth.rs`).
+  Claude and Gemini take API keys only: their terms do not let other apps use an account.
 - Anthropic, OpenAI, LiteLLM, and custom OpenAI-compatible endpoints use API keys when required.
 - Saved API keys are stored in the OS credential store, not `config.json`.
 

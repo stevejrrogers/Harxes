@@ -2,24 +2,25 @@
 //! here, and it lets them keep their reasoning between tool calls.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use harxes_core_domain::domain::value_objects::{
     ImageRef, Message, ProviderId, Role, TokenUsage, ToolCall, ToolSpec,
 };
-use harxes_core_domain::ports::{AgentResponse, LlmError, LlmPort, TextDeltaSink};
+use harxes_core_domain::ports::{AgentResponse, ApiKeyPort, LlmError, LlmPort, TextDeltaSink};
 use serde_json::{json, Value};
 
 pub struct ResponsesClient {
     http: reqwest::Client,
     base_url: String,
-    api_key: String,
+    api_key: Arc<dyn ApiKeyPort>,
     effort: super::Effort,
 }
 
 impl ResponsesClient {
     /// `base_url` is the full endpoint, such as `.../v1/responses`.
-    pub fn new(base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
+    pub fn new(base_url: impl Into<String>, api_key: Arc<dyn ApiKeyPort>) -> Self {
         Self {
             http: reqwest::Client::builder()
                 .connect_timeout(std::time::Duration::from_secs(10))
@@ -27,7 +28,7 @@ impl ResponsesClient {
                 .build()
                 .unwrap_or_default(),
             base_url: base_url.into().trim_end_matches('/').to_string(),
-            api_key: api_key.into(),
+            api_key,
             effort: Default::default(),
         }
     }
@@ -71,7 +72,7 @@ impl ResponsesClient {
             let response = self
                 .http
                 .post(&self.base_url)
-                .bearer_auth(&self.api_key)
+                .bearer_auth(super::key(&self.api_key).await?)
                 .json(&request)
                 .send()
                 .await
@@ -204,6 +205,7 @@ impl Reply {
                     .iter()
                     .find_map(|path| event.pointer(path)?.as_str())
                     .unwrap_or("no reason given");
+                let reason = super::plan_refusal(data).unwrap_or(reason);
                 return Err(LlmError::Request(format!("the reply failed: {reason}")));
             }
             _ => {}
@@ -262,6 +264,11 @@ impl Reply {
 
 #[async_trait]
 impl LlmPort for ResponsesClient {
+    async fn models(&self) -> Result<Vec<(String, String)>, LlmError> {
+        let request = self.http.get(super::models::url_for(&self.base_url));
+        super::models::fetch(request.bearer_auth(super::key(&self.api_key).await?)).await
+    }
+
     async fn generate(
         &self,
         provider: &ProviderId,

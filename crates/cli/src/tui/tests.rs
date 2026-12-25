@@ -43,6 +43,7 @@ fn app() -> App {
         revision: 0,
         cache: draw::Cache::default(),
         login: None,
+        prompt: None,
         selection: None,
         selected_text: String::new(),
         focused: true,
@@ -222,4 +223,23 @@ fn replay_never_stops_between_a_call_and_its_result() {
         Message::new(Role::Assistant, "done"),
     ];
     assert_eq!(replay_steps(&transcript), [2, 4, 5]);
+}
+
+#[test]
+fn entering_a_key_never_reaches_the_chat() {
+    let mut app = app();
+    app.editor.set("/login");
+    app.update_suggestions();
+    app.handle_key(KeyCode::Enter.into());
+    // The menu opens at once, so nothing typed next can become a message.
+    assert!(app.menu.is_some());
+    app.menu = None;
+    app.connect_provider("nonsense");
+    assert!(app.prompt.is_none());
+    app.connect_provider("gemini");
+    app.handle(Event::Paste("sk-secret".into()));
+    assert!(app.editor.is_empty());
+    assert_eq!(app.prompt.as_ref().unwrap().shown(), "•••••••••");
+    app.handle_key(KeyCode::Esc.into());
+    assert!(app.prompt.is_none());
 }

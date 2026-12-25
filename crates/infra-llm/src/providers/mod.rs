@@ -2,8 +2,16 @@ pub mod anthropic;
 pub mod openai;
 pub mod responses;
 
+mod models;
+
+use std::sync::Arc;
+
 use harxes_core_domain::domain::value_objects::ProviderId;
-use harxes_core_domain::ports::LlmError;
+use harxes_core_domain::ports::{ApiKeyPort, LlmError};
+
+async fn key(source: &Arc<dyn ApiKeyPort>) -> Result<String, LlmError> {
+    source.api_key().await.map_err(LlmError::Request)
+}
 
 /// A refused request, with the wait the provider asks for when it names one.
 fn rate_limited(response: &reqwest::Response) -> LlmError {
@@ -22,17 +30,49 @@ async fn checked(
     if status.is_success() {
         return Ok(response);
     }
-    match status.as_u16() {
-        429 => Err(rate_limited(&response)),
+    let limited = rate_limited(&response);
+    let status = status.as_u16();
+    let body = if matches!(status, 500..) {
+        String::new()
+    } else {
+        response.text().await.unwrap_or_default()
+    };
+    if let Some(reason) = plan_refusal(&body) {
+        return Err(LlmError::Request(reason.into()));
+    }
+    match status {
+        429 => Err(limited),
         401 | 403 => Err(LlmError::Auth {
             provider: provider.clone(),
         }),
         status @ 500.. => Err(LlmError::Http { status }),
-        status => {
-            let body = response.text().await.unwrap_or_default();
-            Err(LlmError::Request(refusal(status, &body)))
-        }
+        status => Err(LlmError::Request(refusal(status, &body))),
     }
+}
+
+/// Refusals that concern a ChatGPT plan, which a retry or a new key does not
+/// mend.
+fn plan_refusal(text: &str) -> Option<&'static str> {
+    let reasons = [
+        (
+            "subscription_sharing_usage_limit_exceeded",
+            "your ChatGPT plan's usage limit is reached; wait for it to reset or switch model",
+        ),
+        (
+            "subscription_sharing_user_not_eligible",
+            "this ChatGPT account cannot use its plan in other apps",
+        ),
+        (
+            "chatpass_v2",
+            "ChatGPT did not grant plan use; sign in again and allow it",
+        ),
+        (
+            "subscription_sharing_invalid_user",
+            "the ChatGPT sign-in is no longer valid; sign in again",
+        ),
+    ];
+    let found = reasons.iter().find(|(code, _)| text.contains(code));
+    found.map(|(_, reason)| *reason)
 }
 
 fn refusal(status: u16, body: &str) -> String {
@@ -40,6 +80,7 @@ fn refusal(status: u16, body: &str) -> String {
     let reason = parsed
         .pointer("/error/message")
         .or_else(|| parsed.get("message"))
+        .or_else(|| parsed.get("detail"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
     if reason.is_empty() {

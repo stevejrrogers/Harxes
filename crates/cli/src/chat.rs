@@ -355,6 +355,11 @@ impl Chat {
             .unwrap_or_else(|| crate::ui::context_window(&self.model))
     }
 
+    /// Whether a subscription pays for this chat, rather than each token.
+    pub fn on_plan(&self) -> bool {
+        matches!(self.provider_id.as_str(), "copilot" | "chatgpt")
+    }
+
     /// How full the context is, 0 to 100.
     pub fn context_percent(&self) -> u64 {
         let window = self.window();

@@ -8,7 +8,8 @@ use harxes_app::ports::AgentPort;
 use harxes_app::services::provider_registry::{ProviderDescriptor, ProviderRegistry};
 use harxes_app::usecases::agent_loop::{AgentLoop, LoopLimits};
 use harxes_core_domain::ports::ProviderConfig;
-use harxes_core_domain::ports::{ConfigStorePort, LlmPort, SecretsVaultPort};
+use harxes_core_domain::ports::{ApiKeyPort, ConfigStorePort, LlmPort, SecretsVaultPort};
+use harxes_infra_auth::oauth::{LoginKey, Service};
 use harxes_infra_auth::EnvSecretsVault;
 use harxes_infra_fs::{HostFileSystem, WorkspaceFileSystem};
 use harxes_infra_llm::providers::{
@@ -163,7 +164,7 @@ pub fn load_mcp_config() -> Option<harxes_infra_mcp::McpConfig> {
 
 /// OpenAI's own service gets its Responses API, also when an older config names
 /// Chat Completions, which refuses tools with newer models.
-fn openai_client(url: &str, key: String, effort: Option<String>) -> Arc<dyn LlmPort> {
+fn openai_client(url: &str, key: Arc<dyn ApiKeyPort>, effort: Option<String>) -> Arc<dyn LlmPort> {
     let url = url.trim_end_matches('/');
     let url = match url.strip_prefix("https://api.openai.com/") {
         Some("v1/chat/completions") => "https://api.openai.com/v1/responses",
@@ -180,15 +181,22 @@ pub fn build_llm(
     rp: &ResolvedProvider,
     effort: Option<String>,
 ) -> Result<Arc<dyn LlmPort>, String> {
-    let vault = EnvSecretsVault;
+    let key_of = |id: &str, env: &str, url: &str| -> Option<Arc<dyn ApiKeyPort>> {
+        if let Some(key) = EnvSecretsVault.get_secret(env).filter(|_| !env.is_empty()) {
+            return Some(Arc::new(key));
+        }
+        let login = LoginKey::new(&sign_in_service(id, url)?, default_config_dir())?;
+        Some(Arc::new(login))
+    };
     match rp {
         ResolvedProvider::Native(d) => {
             if d.id == "copilot" {
                 return Err("GitHub Copilot uses the official Copilot SDK agent.".into());
             }
-            let key = vault
-                .get_secret(d.api_key_env_var)
-                .ok_or_else(|| format!("missing API key env var {}", d.api_key_env_var))?;
+            let key = key_of(d.id, d.api_key_env_var, d.base_url).ok_or_else(|| match d.id {
+                "chatgpt" => "Sign in with ChatGPT first".to_string(),
+                _ => format!("{} needs an API key", d.display_name),
+            })?;
             match d.id {
                 "anthropic" => Ok(Arc::new(
                     AnthropicClient::new(d.base_url, key).with_effort(effort),
@@ -197,7 +205,9 @@ pub fn build_llm(
             }
         }
         ResolvedProvider::Custom(c) => {
-            let key = vault.get_secret(&c.api_key_env).unwrap_or_default();
+            // Local servers often need no key at all.
+            let key = key_of(&c.id, &c.api_key_env, &c.base_url)
+                .unwrap_or_else(|| Arc::new(String::new()));
             // A native provider overridden with --base-url keeps its own wire
             // protocol: Anthropic speaks Anthropic even on a custom URL.
             if c.id == "anthropic" {
@@ -211,13 +221,90 @@ pub fn build_llm(
     }
 }
 
+/// How to sign in to a provider through the browser, for those that let other
+/// apps do so. Copilot has its own way.
+pub fn sign_in_service(id: &str, url: &str) -> Option<Service> {
+    match id {
+        "chatgpt" if url.starts_with("https://api.openai.com/") => Some(Service::ChatGpt),
+        "openrouter" => Some(Service::OpenRouter),
+        "litellm" => Some(Service::LiteLlm(url.to_string())),
+        _ => None,
+    }
+}
+
+pub fn provider_name(id: &str) -> String {
+    match ProviderRegistry::find(id) {
+        Some(provider) => provider.display_name.to_string(),
+        None if id == "litellm" => "LiteLLM".into(),
+        None => id.to_string(),
+    }
+}
+
+/// What a provider takes to connect, in a few words.
+pub fn connects_with(id: &str) -> &'static str {
+    match id {
+        "copilot" => "Sign in with GitHub",
+        "chatgpt" => "Sign in with ChatGPT",
+        "openrouter" => "Sign in, or an API key",
+        "litellm" => "Proxy address and key",
+        "anthropic" | "openai" | "gemini" => "API key",
+        _ => "Your own endpoint",
+    }
+}
+
+/// Save where a LiteLLM proxy is, keeping its model if one was chosen.
+pub fn save_litellm(address: &str) -> Result<(), String> {
+    let store = JsonConfigStore::new(default_config_dir());
+    let mut config = store.load();
+    let earlier = config.providers.get("litellm");
+    let provider = ProviderConfig {
+        id: "litellm".into(),
+        base_url: litellm_endpoint(address),
+        default_model: earlier.map_or(String::new(), |p| p.default_model.clone()),
+        api_key_env: LITELLM_KEY.into(),
+    };
+    config.providers.insert("litellm".into(), provider);
+    store.save(&config).map_err(|error| error.to_string())
+}
+
+pub const LITELLM_KEY: &str = "LITELLM_API_KEY";
+
+/// Where a provider's keys are made.
+pub fn key_page(id: &str) -> Option<&'static str> {
+    match id {
+        "anthropic" => Some("https://platform.claude.com/settings/keys"),
+        "openai" => Some("https://platform.openai.com/api-keys"),
+        "gemini" => Some("https://aistudio.google.com/apikey"),
+        "openrouter" => Some("https://openrouter.ai/settings/keys"),
+        _ => None,
+    }
+}
+
+/// The chat endpoint for a LiteLLM address however it was typed: with or
+/// without a scheme, `/v1` or the full path.
+pub fn litellm_endpoint(address: &str) -> String {
+    let address = address.trim().trim_end_matches('/');
+    let base = ["/chat/completions", "/v1"]
+        .iter()
+        .fold(address, |rest, end| rest.strip_suffix(end).unwrap_or(rest));
+    let local = ["localhost", "127.", "0.0.0.0", "192.168.", "10."];
+    let base = if base.contains("://") {
+        base.to_string()
+    } else if local.iter().any(|host| base.starts_with(host)) {
+        format!("http://{base}")
+    } else {
+        format!("https://{base}")
+    };
+    format!("{base}/v1/chat/completions")
+}
+
 /// Default provider id when none is given.
 pub fn default_provider_id() -> String {
     let store = JsonConfigStore::new(default_config_dir());
     // Before one is chosen: a provider whose key is set, else the one that
     // only needs signing in.
     store.load().active_provider.unwrap_or_else(|| {
-        let keyed = ["anthropic", "openai"].into_iter().find(|id| {
+        let keyed = ["anthropic", "openai", "gemini"].into_iter().find(|id| {
             ProviderRegistry::find(id)
                 .is_some_and(|p| EnvSecretsVault.get_secret(p.api_key_env_var).is_some())
         });
@@ -365,10 +452,17 @@ pub fn effective_model(rp: &ResolvedProvider, cli_model: Option<&str>) -> String
 
 /// Enumerate all provider ids available (native + custom from config).
 pub fn available_providers() -> Vec<String> {
-    load_custom_providers()
-        .into_iter()
-        .map(|r| r.id().to_string())
-        .collect()
+    let mut ids: Vec<String> = ProviderRegistry::all()
+        .iter()
+        .map(|provider| provider.id.to_string())
+        .chain(["litellm".to_string()])
+        .collect();
+    for provider in load_custom_providers() {
+        if !ids.iter().any(|id| id == provider.id()) {
+            ids.push(provider.id().to_string());
+        }
+    }
+    ids
 }
 
 /// How much the agent may do without asking.
@@ -678,6 +772,22 @@ impl harxes_core_domain::ports::PermissionDecider for GateDecider {
 mod tests {
     use super::*;
     use harxes_core_domain::ports::PermissionDecider;
+
+    #[test]
+    fn litellm_addresses_are_completed() {
+        for (typed, endpoint) in [
+            ("localhost:4000", "http://localhost:4000"),
+            ("http://10.0.0.2:4000/", "http://10.0.0.2:4000"),
+            ("https://ai.example.com/v1", "https://ai.example.com"),
+            (
+                "ai.example.com/v1/chat/completions",
+                "https://ai.example.com",
+            ),
+        ] {
+            let endpoint = format!("{endpoint}/v1/chat/completions");
+            assert_eq!(litellm_endpoint(typed), endpoint);
+        }
+    }
 
     #[test]
     fn compound_commands_never_match_the_allowlist() {

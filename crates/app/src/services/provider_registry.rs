@@ -36,12 +36,44 @@ pub const COPILOT: ProviderDescriptor = ProviderDescriptor {
     api_key_env_var: "HARXES_GITHUB_COPILOT_TOKEN",
 };
 
+/// OpenAI's models on a ChatGPT plan, used by signing in instead of a key.
+pub const CHATGPT: ProviderDescriptor = ProviderDescriptor {
+    id: "chatgpt",
+    display_name: "ChatGPT",
+    base_url: "https://api.openai.com/v1/responses",
+    default_model: "gpt-6.2-sol",
+    api_key_env_var: "",
+};
+
+pub const GEMINI: ProviderDescriptor = ProviderDescriptor {
+    id: "gemini",
+    display_name: "Google Gemini",
+    base_url: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+    default_model: "gemini-helium",
+    api_key_env_var: "GEMINI_API_KEY",
+};
+
+pub const OPENROUTER: ProviderDescriptor = ProviderDescriptor {
+    id: "openrouter",
+    display_name: "OpenRouter",
+    base_url: "https://openrouter.ai/api/v1/chat/completions",
+    default_model: "openrouter/auto",
+    api_key_env_var: "OPENROUTER_API_KEY",
+};
+
 /// Registry / simple factory over known providers.
 pub struct ProviderRegistry;
 
 impl ProviderRegistry {
     pub fn all() -> Vec<ProviderDescriptor> {
-        vec![ANTHROPIC.clone(), OPENAI.clone(), COPILOT.clone()]
+        vec![
+            COPILOT.clone(),
+            CHATGPT.clone(),
+            ANTHROPIC.clone(),
+            OPENAI.clone(),
+            GEMINI.clone(),
+            OPENROUTER.clone(),
+        ]
     }
 
     pub fn find(id: &str) -> Option<ProviderDescriptor> {

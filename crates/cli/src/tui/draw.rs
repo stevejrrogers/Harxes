@@ -222,6 +222,8 @@ impl App {
             self.push_approval(&mut panel, view, height);
         } else if let Some(menu) = &self.menu {
             push_menu(&mut panel, menu, view);
+        } else if let Some(prompt) = &self.prompt {
+            push_prompt(&mut panel, prompt, view);
         } else {
             self.push_input(&mut panel, view, height);
         }
@@ -424,7 +426,7 @@ impl App {
         }
         if let Some(cap) = self.budget {
             right.push(format!("${:.2} of ${cap:.2}", self.chat.cost_usd()));
-        } else if self.chat.provider_id != "copilot" && self.chat.cost_usd() >= 0.005 {
+        } else if !self.chat.on_plan() && self.chat.cost_usd() >= 0.005 {
             right.push(format!("${:.2}", self.chat.cost_usd()));
         }
         // Drop the least useful parts first when the window is narrow.
@@ -541,11 +543,32 @@ fn choice(label: String, detail: &str, selected: bool, palette: Palette) -> Line
     Line::from(spans)
 }
 
+fn push_prompt(panel: &mut Panel, prompt: &super::Prompt, view: View) {
+    let palette = view.palette;
+    let out = &mut panel.lines;
+    out.push(rule(view.width, palette.accent));
+    let bold = Style::new().add_modifier(Modifier::BOLD);
+    push_wrapped(out, &format!("  {}", prompt.title()), bold, view.width);
+    let hint = format!("  {}", prompt.hint());
+    push_wrapped(out, &hint, palette.dim(), view.width);
+    out.push(Line::default());
+    let shown = prompt.shown();
+    // The end is what is being typed.
+    let extra = shown.chars().count().saturating_sub(view.width - 4);
+    let shown: String = shown.chars().skip(extra).collect();
+    panel.cursor = Some((out.len(), shown.width() + 2));
+    out.push(Line::raw(format!("❯ {shown}")));
+    out.push(rule(view.width, palette.accent));
+    let keys = "  enter to continue · esc to cancel";
+    out.push(Line::styled(elide(keys, view.width), palette.dim()));
+}
+
 fn push_menu(panel: &mut Panel, menu: &Menu, view: View) {
     let palette = view.palette;
     let title = match menu.kind {
         MenuKind::Model => "Choose a model",
         MenuKind::Provider => "Choose a provider",
+        MenuKind::Login => "Connect to a provider",
         MenuKind::Session => "Open an earlier chat",
         MenuKind::Permissions => "What needs your approval",
     };

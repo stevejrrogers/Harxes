@@ -15,7 +15,7 @@ cargo build --release
 
 | | |
 |---|---|
-| Multi-provider | Anthropic, OpenAI, GitHub Copilot (official SDK), any OpenAI-compatible endpoint (LiteLLM, local). `/provider` swaps mid-session. |
+| Multi-provider | GitHub Copilot, ChatGPT and OpenRouter by signing in; Claude, OpenAI and Gemini by API key; LiteLLM and any OpenAI-compatible endpoint. `/provider` swaps mid-session. |
 | Hard budget | `--budget 2` / `/budget 2`: real per-model pricing, the loop stops mid-run at the cap, warns at 80%. Unknown models priced at the highest tier. |
 | Session replay & fork | `harxes --replay <id>` steps through a session; `f` forks at any step into a resumable session. |
 | Parallel tools & subagents | Tool calls in one turn run concurrently; the `Agent` tool spawns isolated subagents that inherit the remaining budget. |
@@ -55,8 +55,22 @@ The terminal and the desktop app share chats, settings and behaviour.
 `~/.harxes/config.json` — providers, `allowed_commands`, hooks, themes, and
 `fallback_models` (models of the same provider to try when the chosen one keeps
 failing; not used with Copilot).
-API keys come from env vars (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`) or the OS
-keychain; Copilot uses `gh auth login`.
+
+### Connecting to a provider
+
+Type `/login`, or open Settings in the desktop app.
+
+| Provider | How |
+|---|---|
+| GitHub Copilot | Sign in with GitHub: enter a code on github.com. No `gh` needed; an existing `gh` sign-in is used too |
+| ChatGPT | Continue with ChatGPT in the browser; uses your plan |
+| OpenRouter | Sign in in the browser, or a key |
+| Claude, OpenAI, Gemini | API key. Anthropic and Google do not let other apps use a Claude or Gemini CLI account |
+| LiteLLM | Proxy address and virtual key, or the proxy's single sign-on. Models come from the proxy |
+
+Keys and sign-ins are kept in the OS keychain. `ANTHROPIC_API_KEY`,
+`OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY` and `LITELLM_API_KEY`
+win over a saved key.
 
 MCP example (browser control via Playwright):
 

@@ -2,10 +2,11 @@ use async_trait::async_trait;
 use harxes_core_domain::domain::value_objects::{
     Message, ProviderId, Role, TokenUsage, ToolCall, ToolSpec,
 };
-use harxes_core_domain::ports::{AgentResponse, LlmError, LlmPort, TextDeltaSink};
+use harxes_core_domain::ports::{AgentResponse, ApiKeyPort, LlmError, LlmPort, TextDeltaSink};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 fn is_false(value: &bool) -> bool {
     !value
@@ -357,12 +358,12 @@ const HARD_THINKING_MAX_TOKENS: u32 = 64_000;
 pub struct AnthropicClient {
     http: reqwest::Client,
     base_url: String,
-    api_key: String,
+    api_key: Arc<dyn ApiKeyPort>,
     effort: super::Effort,
 }
 
 impl AnthropicClient {
-    pub fn new(base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
+    pub fn new(base_url: impl Into<String>, api_key: Arc<dyn ApiKeyPort>) -> Self {
         Self {
             // A stalled connection must not hang the agent forever.
             http: reqwest::Client::builder()
@@ -373,7 +374,7 @@ impl AnthropicClient {
             // `base_url` is a FULL endpoint URL (e.g. .../v1/messages).
             // Do NOT append any path here to avoid double-path bugs.
             base_url: base_url.into().trim_end_matches('/').to_string(),
-            api_key: api_key.into(),
+            api_key,
             effort: Default::default(),
         }
     }
@@ -401,7 +402,7 @@ impl AnthropicClient {
             let response = self
                 .http
                 .post(&self.base_url)
-                .header("x-api-key", &self.api_key)
+                .header("x-api-key", super::key(&self.api_key).await?)
                 .header("anthropic-version", "2023-06-01")
                 .json(&request)
                 .send()
@@ -448,6 +449,17 @@ fn thinking_json(blocks: Vec<Value>) -> Option<String> {
 
 #[async_trait]
 impl LlmPort for AnthropicClient {
+    async fn models(&self) -> Result<Vec<(String, String)>, LlmError> {
+        let request = self.http.get(super::models::url_for(&self.base_url));
+        super::models::fetch(
+            request
+                .query(&[("limit", "1000")])
+                .header("x-api-key", super::key(&self.api_key).await?)
+                .header("anthropic-version", "2023-06-01"),
+        )
+        .await
+    }
+
     async fn generate(
         &self,
         provider: &ProviderId,

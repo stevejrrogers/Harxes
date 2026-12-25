@@ -753,7 +753,7 @@ impl DesktopApp {
         if percent > 0 {
             parts.push(format!("{percent}% context"));
         }
-        if self.chat.provider_id != "copilot" && input + output > 0 {
+        if !self.chat.on_plan() && input + output > 0 {
             parts.push(format!("${cost:.2}"));
         }
         if parts.is_empty() {
@@ -869,7 +869,7 @@ impl DesktopApp {
             if self.needs_sign_in() {
                 ui.vertical_centered(|ui| {
                     ui.set_max_width(420.0);
-                    self.sign_in_panel(ui);
+                    self.connect_panel(ui);
                 });
                 return;
             }
