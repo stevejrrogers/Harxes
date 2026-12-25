@@ -183,6 +183,16 @@ struct RequestBody<'a> {
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_options: Option<StreamOptions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<Value>,
+}
+
+/// OpenRouter caches prompts for Claude only when asked to; a cached prompt
+/// costs a tenth. Other services may refuse the field.
+fn cache_control(base_url: &str, model: &str) -> Option<Value> {
+    let claude = model.trim_start_matches('~').starts_with("anthropic/");
+    (claude && base_url.starts_with("https://openrouter.ai/"))
+        .then(|| serde_json::json!({ "type": "ephemeral" }))
 }
 
 #[derive(Serialize)]
@@ -232,6 +242,17 @@ fn answer_from_reasoning(reasoning: &str) -> String {
     reasoning.chars().skip(skip).collect()
 }
 
+fn token_usage(reported: &Value) -> TokenUsage {
+    let count = |path: &str| reported.pointer(path).and_then(Value::as_u64).unwrap_or(0);
+    TokenUsage::new(count("/prompt_tokens"), count("/completion_tokens"))
+        .with_cache(
+            count("/prompt_tokens_details/cached_tokens"),
+            count("/prompt_tokens_details/cache_write_tokens"),
+        )
+        // OpenRouter says what it charged, in US dollars.
+        .with_billed_usd(reported.get("cost").and_then(Value::as_f64))
+}
+
 fn process_stream_event(
     data: &str,
     content: &mut String,
@@ -247,22 +268,7 @@ fn process_stream_event(
         .map_err(|error| LlmError::Request(format!("invalid OpenAI stream event: {error}")))?;
 
     if let Some(tokens) = value.get("usage") {
-        let input = tokens
-            .get("prompt_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let output = tokens
-            .get("completion_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let cached = tokens
-            .pointer("/prompt_tokens_details/cached_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        // OpenRouter says what it charged, in US dollars.
-        let billed = tokens.get("cost").and_then(Value::as_f64);
-        let counted = TokenUsage::new(input, output).with_cache(cached, 0);
-        *usage = Some(counted.with_billed_usd(billed));
+        *usage = Some(token_usage(tokens));
     }
 
     let Some(choice) = value
@@ -327,7 +333,7 @@ fn process_stream_event(
 struct ResponseBody {
     choices: Vec<Choice>,
     #[serde(default)]
-    usage: Usage,
+    usage: Value,
 }
 
 #[derive(serde::Deserialize)]
@@ -357,22 +363,6 @@ struct ResponseToolCall {
 struct ResponseFunction {
     name: String,
     arguments: String,
-}
-
-#[derive(serde::Deserialize, Default)]
-struct Usage {
-    #[serde(default)]
-    prompt_tokens: u64,
-    #[serde(default)]
-    completion_tokens: u64,
-    #[serde(default)]
-    prompt_tokens_details: PromptDetails,
-}
-
-#[derive(serde::Deserialize, Default)]
-struct PromptDetails {
-    #[serde(default)]
-    cached_tokens: u64,
 }
 
 /// OpenAI Chat Completions API driven adapter with native tool-calling.
@@ -467,6 +457,7 @@ impl LlmPort for OpenAiClient {
             tools: build_tools(tools),
             stream: false,
             stream_options: None,
+            cache_control: cache_control(&self.base_url, model_id),
         };
         let resp = self.send(provider, &body).await?;
         let rb: ResponseBody = resp
@@ -504,8 +495,7 @@ impl LlmPort for OpenAiClient {
                     .collect();
                 Ok(AgentResponse {
                     content,
-                    usage: TokenUsage::new(rb.usage.prompt_tokens, rb.usage.completion_tokens)
-                        .with_cache(rb.usage.prompt_tokens_details.cached_tokens, 0),
+                    usage: token_usage(&rb.usage),
                     reasoning: None,
                     tool_calls,
                 })
@@ -534,6 +524,7 @@ impl LlmPort for OpenAiClient {
             stream_options: Some(StreamOptions {
                 include_usage: true,
             }),
+            cache_control: cache_control(&self.base_url, model_id),
         };
         let response = self.send(provider, &body).await?;
 
@@ -732,5 +723,26 @@ mod tests {
             Some(TokenUsage::new(7, 3).with_billed_usd(Some(0.5)))
         );
         assert_eq!(*deltas.lock().unwrap(), ["Hello ", "world"]);
+    }
+
+    #[test]
+    fn only_claude_on_openrouter_is_asked_to_cache() {
+        let openrouter = "https://openrouter.ai/api/v1/chat/completions";
+        assert!(cache_control(openrouter, "anthropic/claude-haiku-4.5").is_some());
+        assert!(cache_control(openrouter, "openai/gpt-6.2-sol").is_none());
+        let local = "http://localhost:4000/v1/chat/completions";
+        assert!(cache_control(local, "anthropic/claude-haiku-4.5").is_none());
+    }
+
+    #[test]
+    fn usage_includes_caching_and_the_charge() {
+        let reported = json!({"prompt_tokens":100,"completion_tokens":5,"cost":0.002,
+            "prompt_tokens_details":{"cached_tokens":60,"cache_write_tokens":30}});
+        let expected = TokenUsage::new(100, 5).with_cache(60, 30);
+        assert_eq!(
+            token_usage(&reported),
+            expected.with_billed_usd(Some(0.002))
+        );
+        assert_eq!(token_usage(&Value::Null), TokenUsage::default());
     }
 }
