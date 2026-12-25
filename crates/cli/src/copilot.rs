@@ -1089,7 +1089,15 @@ impl CopilotAgent {
                 config.with_tools(|options| options.with_available_tools(Vec::<String>::new()));
         }
 
-        client.create_session(config).await.map_err(|error| {
+        let effort = config.inference.reasoning_effort.is_some();
+        let mut created = client.create_session(config.clone()).await;
+        // Some models have no effort setting; that must not stop the chat.
+        let refused = |error: &copilot_sdk::Error| error.to_string().contains("reasoning effort");
+        if effort && created.as_ref().is_err_and(refused) {
+            config.inference.reasoning_effort = None;
+            created = client.create_session(config).await;
+        }
+        created.map_err(|error| {
             copilot_request_error(format!("could not create Copilot session: {error}"))
         })
     }

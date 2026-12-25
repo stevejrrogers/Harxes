@@ -43,6 +43,8 @@ The terminal and the desktop app share chats, settings and behaviour.
 - Images: paste them (`⌘V` in the app, `Ctrl+V` in the terminal), drop files on
   the window, or name one as `@shot.png`. A copy is kept in `~/.harxes/images`,
   also after its chat is deleted.
+- Scripts: `git diff | harxes "review this" --json` prints one JSON object and
+  exits with 1 on failure. `--yes` approves every step.
 - Terminal: `Ctrl+O` shows full tool output, drag to copy, `/help` for keys.
 - Desktop: several chats run at once; `⌘D` reviews uncommitted changes.
 - Events log to `~/.harxes/sessions/<id>.events.jsonl` for audit and tooling

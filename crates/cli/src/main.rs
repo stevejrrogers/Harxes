@@ -24,7 +24,8 @@ use harxes_infra_session::{JsonConfigStore, JsonSessionStore};
 #[derive(Debug, Parser)]
 #[command(name = "harxes", version)]
 struct Cli {
-    /// One-shot prompt to run; omit for interactive REPL.
+    /// Run this prompt and exit; omit for the interactive app. Text piped in
+    /// is added to it, and `-` means only the piped text.
     #[arg(value_name = "PROMPT")]
     prompt: Option<String>,
 
@@ -61,6 +62,10 @@ struct Cli {
     #[arg(long)]
     yes: bool,
 
+    /// Print the result of a prompt as one JSON object.
+    #[arg(long, requires = "prompt")]
+    json: bool,
+
     /// Session cost cap in USD; the agent loop stops before exceeding it.
     #[arg(long, value_name = "USD")]
     budget: Option<f64>,
@@ -90,7 +95,9 @@ fn main() {
     compose::ensure_project_scaffold();
     if let Some(prompt) = &cli.prompt {
         match compose::assemble(cli.provider.as_deref(), cli.base_url.as_deref()) {
-            Ok(wiring) => run_one_shot(&wiring, &cli, prompt),
+            Ok(wiring) => {
+                exit_on_error(piped_prompt(prompt).and_then(|p| run_one_shot(&wiring, &cli, &p)))
+            }
             Err(error) => exit_on_error(Err(error)),
         }
         return;
@@ -192,48 +199,85 @@ fn spawn_one_shot_approver(
     done
 }
 
-fn run_one_shot(wiring: &compose::Wiring, cli: &Cli, prompt: &str) {
+/// The prompt, with what was piped in.
+fn piped_prompt(prompt: &str) -> Result<String, String> {
+    use std::io::{IsTerminal, Read};
+    let mut piped = String::new();
+    let mut input = std::io::stdin();
+    // Only a pipe or file: other kinds of input may never end.
+    if !input.is_terminal() && stdin_has_content() {
+        input
+            .read_to_string(&mut piped)
+            .map_err(|error| format!("could not read the piped text: {error}"))?;
+    }
+    match (prompt, piped.trim()) {
+        ("-", "") => Err("nothing was piped in".into()),
+        ("-", piped) => Ok(piped.to_string()),
+        (prompt, "") => Ok(prompt.to_string()),
+        (prompt, piped) => Ok(format!("{prompt}\n\n{piped}")),
+    }
+}
+
+#[cfg(unix)]
+fn stdin_has_content() -> bool {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::FileTypeExt;
+    let handle = std::io::stdin().as_fd().try_clone_to_owned();
+    let kind = handle.and_then(|handle| std::fs::File::from(handle).metadata());
+    kind.is_ok_and(|kind| kind.file_type().is_fifo() || kind.is_file())
+}
+
+#[cfg(not(unix))]
+fn stdin_has_content() -> bool {
+    true
+}
+
+fn run_one_shot(wiring: &compose::Wiring, cli: &Cli, prompt: &str) -> Result<(), String> {
     let pid = make_pid(wiring);
     let model = resolve_model(wiring, cli);
     let mut limits = wiring.limits.clone();
     limits.budget.max_cost_usd = cli.budget;
+    limits.context_window_tokens = ui::context_window(&model) * 85 / 100;
+    let started = std::time::Instant::now();
     let approver_done = spawn_one_shot_approver(wiring.approval_gate.clone(), cli.yes);
-    match tokio::runtime::Runtime::new() {
-        Ok(rt) => rt.block_on(async {
-            let root = std::env::current_dir().unwrap_or_default();
-            let context = ContextStore::new(root.join(".harxes")).build_context_block("one-shot");
-            let system = workflow::system_prompt(Some(&root), &context, "");
-            match wiring
-                .agent
-                .run(&pid, &model, &system, prompt, &limits)
-                .await
-            {
-                Ok(out) => {
-                    println!("{}", ui::render_assistant(&out.final_text));
-                    if out.truncated_by_guardrail {
-                        eprintln!(
-                            "{}",
-                            ui::C::yellow(&format!(
-                                "[stopped by guardrail after {} iterations]",
-                                out.iterations
-                            ))
-                        );
-                    }
-                    println!(
-                        "{} {}",
-                        ui::C::dim("[iterations=]"),
-                        ui::C::dim(&out.iterations.to_string())
-                    );
-                }
-                Err(e) => eprintln!("harxes:{e}"),
+    let runtime = tokio::runtime::Runtime::new()
+        .map_err(|error| format!("failed to start runtime: {error}"))?;
+    let root = std::env::current_dir().unwrap_or_default();
+    let context = ContextStore::new(root.join(".harxes")).build_context_block("one-shot");
+    let system = workflow::system_prompt(Some(&root), &context, "");
+    let result = runtime.block_on(wiring.agent.run(&pid, &model, &system, prompt, &limits));
+    approver_done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let stopped = result.as_ref().ok().and_then(|out| {
+        out.stopped_by_budget.clone().or(out
+            .truncated_by_guardrail
+            .then(|| format!("stopped after {} steps", out.iterations)))
+    });
+    if cli.json {
+        let mut report = serde_json::json!({
+            "ok": result.is_ok() && stopped.is_none(),
+            "model": model,
+            "seconds": started.elapsed().as_secs_f64(),
+        });
+        match &result {
+            Ok(out) => {
+                report["result"] = out.final_text.clone().into();
+                report["steps"] = out.iterations.into();
+                report["input_tokens"] = out.input_tokens.into();
+                report["output_tokens"] = out.output_tokens.into();
+                report["cost_usd"] = out.cost_usd.into();
+                report["stopped"] = stopped.clone().into();
             }
-        }),
-        Err(e) => {
-            eprintln!("harxes : failed to start runtime : {e}");
+            Err(error) => report["error"] = error.to_string().into(),
+        }
+        println!("{report}");
+        if report["ok"] != true {
             std::process::exit(1);
         }
+        return Ok(());
     }
-    approver_done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let out = result.map_err(|error| error.to_string())?;
+    println!("{}", ui::render_assistant(&out.final_text));
+    stopped.map_or(Ok(()), Err)
 }
 
 /// `harxes --replay <id>`: step through a saved session. `f` forks it at the
