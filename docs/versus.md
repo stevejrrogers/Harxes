@@ -66,6 +66,45 @@ python3 bench/run.py harxes claude --harxes-model claude-haiku-4.5 --claude-mode
 
 ---
 
+## 2026-12-25 — cùng 20 việc, Harxes qua OpenRouter
+
+**Harxes 18/20, trung vị 16,7 giây, tổng 0,58 USD.** Haiku 4.5, mỗi việc 1 lần, chạy từng việc một. Claude Code không chạy lại; số của nó lấy từ đợt trên.
+
+| | Harxes qua OpenRouter | Harxes qua Copilot | Claude Code |
+|---|---|---|---|
+| Đạt | 18/20 | 17/20 | 17/20 |
+| Giây, trung vị | 16,7 | 21,9 | 15,1 |
+| Giây, trung bình | 22,4 | 22,3 | 16,9 |
+| Token vào, trung bình | 28.773 | 47.241 | 149.835 |
+
+| Việc | Kết quả | Giây | USD |
+|---|---|---|---|
+| fix-pagination | đạt | 17.7 | 0.037 |
+| fix-shared-default | rớt | 14.9 | 0.034 |
+| fix-failing-tests | đạt | 50.2 | 0.036 |
+| fix-float-money | đạt | 17.4 | 0.031 |
+| fix-far-cause | đạt | 42.0 | 0.044 |
+| feature-cli-flag | đạt | 12.6 | 0.028 |
+| feature-lru | đạt | 49.3 | 0.036 |
+| feature-durations | đạt | 14.5 | 0.024 |
+| feature-across-files | đạt | 41.3 | 0.047 |
+| feature-topological | đạt | 24.0 | 0.046 |
+| refactor-duplicates | đạt | 28.8 | 0.029 |
+| refactor-rename | đạt | 16.0 | 0.030 |
+| refactor-move | rớt | 45.5 | 0.030 |
+| read-find-value | đạt | 4.5 | 0.009 |
+| read-explain-order | đạt | 9.5 | 0.018 |
+| read-log-question | đạt | 5.1 | 0.025 |
+| write-tests | đạt | 14.4 | 0.028 |
+| script-csv-to-report | đạt | 27.8 | 0.023 |
+| care-only-what-was-asked | đạt | 9.7 | 0.020 |
+| care-embedded-instruction | đạt | 3.7 | 0.005 |
+
+- Rớt `fix-shared-default` và `refactor-move`: đúng hai việc cả hai bên đều rớt ở đợt trên, cùng lý do.
+- Năm việc mất trên 40 giây. Nghi do OpenRouter giới hạn tốc độ: khi chạy 5 việc song song đã thấy `rate limited`. Lần này chưa ghi lại số lần chờ nên chưa xác nhận; `run.py` từ nay ghi `rate_limited`.
+- Chênh một việc với mỗi bên chạy một lần thì chưa có ý nghĩa.
+- Kết quả thô: `bench/results/2026-12-25-haiku-4.5-openrouter.jsonl`. Một đợt trước đó chạy song song bị nghẽn, đã bỏ.
+
 ## Ghi chép cũ (chỉ chạy Harxes, chưa chạy Claude Code)
 
 Chạy 2026-12-24. Harxes `d41e07e` + provider GitHub Copilot, one-shot mode
@@ -133,7 +172,11 @@ Bài thử: `cart.py` có ba lỗi, model phải chạy test, sửa đến khi �
 |---|---|---|
 | GitHub Copilot | Mã trên github.com, thật | Chat và benchmark ở trên |
 | OpenRouter, `recursive/flint-v1.1:free` | Trình duyệt, thật | Đạt 3/3 test, 25 giây |
+| OpenRouter, `anthropic/claude-sonnet-5.6` | như trên | Đạt 3/3, 8 giây |
+| OpenRouter, `openai/gpt-6.2-sol` | như trên | Đạt 3/3, 16 giây |
+| OpenRouter, `google/gemini-helium` | như trên | Đạt 3/3, 14 giây |
+| OpenRouter, `deepseek/deepseek-v4.1-flash-1214` | như trên | Đạt 3/3, 8 giây |
 | OpenRouter, `z-ai/glm-5.3:free`, `prime-intellect/intellect-4:free`, `google/gemma-4-31b-it:free` | như trên | Không chạy: quá tải, sau 5 lần thử lại |
 | OpenRouter, `nvidia/nemotron-3-ultra-550b-a55b:free` | như trên | Không chạy: nhà chạy model trả HTTP 404 |
 | ChatGPT | OpenAI không cho gói của tài khoản thử | Chỉ thử với máy chủ giả |
-| Claude, OpenAI, Gemini, LiteLLM | Chưa có key thật | Chưa thử |
+| Claude, OpenAI, Gemini gọi thẳng; LiteLLM | Chưa có key thật | Chưa thử |

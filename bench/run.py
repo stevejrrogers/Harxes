@@ -81,6 +81,8 @@ def run(agent, model, name, number, limit):
         try:
             done = subprocess.run(command(agent, model, task["prompt"]), cwd=folder, capture_output=True,
                                   text=True, timeout=limit, stdin=subprocess.DEVNULL)
+            # Waiting for the service says nothing about the agent.
+            record["rate_limited"] = done.stderr.count("rate limited, trying again")
             lines = done.stdout.strip().splitlines()
             report = json.loads(lines[-1]) if lines else {}
             error = report.get("error") or (done.stderr.strip()[-300:] if not report else None)
