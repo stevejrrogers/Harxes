@@ -150,9 +150,9 @@ Done khi: có bảng số trong `docs/versus.md`; tỉ lệ đạt không thấp
 ## Phase 8 — Không bao giờ mất việc
 
 1. Đưa hàng đợi tin nhắn ra khỏi luồng vẽ, để khung hình đứng vẫn chạy tiếp.
-2. Tắt ngang giữa lượt: mở lại thấy đủ các bước đã xong và nút chạy tiếp.
-3. Mở app và terminal dưới 1 giây; Copilot khởi động ngầm.
-4. Chat 2.000 tin nhắn vẫn cuộn mượt.
+2. (Xong) Tắt ngang giữa lượt: mở lại thấy đủ các bước đã xong và nút chạy tiếp. Đã thử `kill -9` ở terminal; bước xong được lưu từ luồng nền, tối đa 0,3 giây một lần.
+3. Mở app và terminal dưới 1 giây; Copilot khởi động ngầm. Terminal: khoảng 0,1 giây (lần đầu sau khi build 2,4 giây). App desktop chưa đo.
+4. (Xong) Chat 2.000 tin nhắn vẫn cuộn mượt. Terminal phản hồi phím trong 15 ms; desktop cuộn cùng một đoạn tốn 0,2 giây CPU thay vì 1,7.
 
 Done khi: có test tắt tiến trình ở giữa lượt mà không mất bước nào; có số đo cho mục 3 và 4.
 

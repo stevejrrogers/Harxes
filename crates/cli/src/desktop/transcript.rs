@@ -40,6 +40,7 @@ impl DesktopApp {
                                 summary_card(ui, summary);
                             }
                             let editable = !self.chat.busy();
+                            let mut heights = Heights::load(ui, &self.chat.id);
                             let drawn = |message: &Message| {
                                 !matches!(message.role, Role::Tool | Role::System)
                             };
@@ -48,15 +49,16 @@ impl DesktopApp {
                                     continue;
                                 }
                                 let later = &self.chat.transcript[index..];
-                                let clicked = ui
-                                    .push_id(index, |ui| {
+                                heights.draw(ui, index, message, |ui| {
+                                    let shown = ui.push_id(index, |ui| {
                                         show_message(ui, message, later, editable, false)
-                                    })
-                                    .inner;
-                                if clicked {
-                                    edit = Some(index);
-                                }
+                                    });
+                                    if shown.inner {
+                                        edit = Some(index);
+                                    }
+                                });
                             }
+                            heights.store(ui, &self.chat.id);
                             for (index, message) in steps.iter().enumerate() {
                                 if !drawn(message) {
                                     continue;
@@ -200,21 +202,86 @@ impl DesktopApp {
             return;
         };
         let p = pal();
+        let interrupted = error == crate::chat::INTERRUPTED;
+        let (title, action, fill) = match interrupted {
+            true => ("This reply was interrupted", "Continue", p.code_bg),
+            false => ("This reply failed", "Try again", p.diff_del_bg),
+        };
+        let error = match interrupted {
+            true => "Its finished steps are kept.".to_string(),
+            false => error,
+        };
         let mut retry = false;
         ui.add_space(8.0);
         egui::Frame::new()
-            .fill(p.diff_del_bg)
+            .fill(fill)
             .corner_radius(CornerRadius::same(12))
             .inner_margin(Margin::same(14))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("This reply failed").font(semibold(14.0)));
+                ui.label(RichText::new(title).font(semibold(14.0)));
                 ui.label(RichText::new(error).size(13.0).color(p.text_dim));
                 ui.add_space(4.0);
-                retry = widgets::button(ui, "Try again", Kind::Secondary, true).clicked();
+                retry = widgets::button(ui, action, Kind::Secondary, true).clicked();
             });
         if retry {
             self.try_again();
+        }
+    }
+}
+
+/// How tall each finished message was when last drawn, so that those far off
+/// the screen only take up their room: laying all out is slow in a long chat.
+#[derive(Clone, Default)]
+struct Heights {
+    width: f32,
+    /// By position, with the message's length to notice a replaced one.
+    known: std::sync::Arc<std::collections::HashMap<usize, (usize, f32)>>,
+}
+
+impl Heights {
+    fn id(chat: &str) -> egui::Id {
+        egui::Id::new(("heights", chat))
+    }
+
+    /// Takes them out, so that changing them does not copy them.
+    fn load(ui: &egui::Ui, chat: &str) -> Self {
+        let id = Self::id(chat);
+        let kept: Option<Self> = ui.data_mut(|data| data.remove_temp(id));
+        let width = ui.available_width();
+        kept.filter(|kept| kept.width == width).unwrap_or(Self {
+            width,
+            ..Self::default()
+        })
+    }
+
+    fn store(self, ui: &egui::Ui, chat: &str) {
+        ui.data_mut(|data| data.insert_temp(Self::id(chat), self));
+    }
+
+    fn draw(
+        &mut self,
+        ui: &mut egui::Ui,
+        index: usize,
+        message: &Message,
+        show: impl FnOnce(&mut egui::Ui),
+    ) {
+        let length = message.content.len();
+        let top = ui.cursor().top();
+        // A screen more on each side keeps selecting and scrolling smooth.
+        let near = ui.clip_rect().expand(ui.clip_rect().height());
+        if let Some((_, height)) = self.known.get(&index).filter(|(known, _)| *known == length) {
+            if top + height < near.top() || top > near.bottom() {
+                // Allocating adds the gap between items, which `height` has.
+                let gap = ui.spacing().item_spacing.y;
+                ui.allocate_space(egui::vec2(self.width, (height - gap).max(0.0)));
+                return;
+            }
+        }
+        show(ui);
+        let height = ui.cursor().top() - top;
+        if self.known.get(&index) != Some(&(length, height)) {
+            std::sync::Arc::make_mut(&mut self.known).insert(index, (length, height));
         }
     }
 }

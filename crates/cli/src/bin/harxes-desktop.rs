@@ -1015,12 +1015,6 @@ impl eframe::App for DesktopApp {
         self.poll_copilot_login();
         self.poll_background();
         self.poll_turns(ctx);
-        for index in 0..self.background.len() {
-            let saved = self.background[index].checkpoint(&self.session_store);
-            self.report(saved);
-        }
-        let saved = self.chat.checkpoint(&self.session_store);
-        self.report(saved);
         theme::set_dark(self.dark);
         theme::apply(ctx);
         self.receive_images(ctx);

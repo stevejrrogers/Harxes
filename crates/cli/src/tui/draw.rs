@@ -136,12 +136,17 @@ impl App {
         self.push_notes(&mut out, |after| after >= end, view);
         if let Some(error) = &self.chat.error {
             out.push(Line::default());
-            let text = format!("The reply failed: {}", render::clean(error));
-            push_wrapped(&mut out, &text, Style::new().fg(palette.err), view.width);
-            out.push(Line::styled(
-                "  /retry to try again · /model to switch model",
-                palette.dim(),
-            ));
+            if error == crate::chat::INTERRUPTED {
+                push_wrapped(&mut out, error, palette.dim(), view.width);
+                out.push(Line::styled("  /retry to continue", palette.dim()));
+            } else {
+                let text = format!("The reply failed: {}", render::clean(error));
+                push_wrapped(&mut out, &text, Style::new().fg(palette.err), view.width);
+                out.push(Line::styled(
+                    "  /retry to try again · /model to switch model",
+                    palette.dim(),
+                ));
+            }
         }
         out
     }

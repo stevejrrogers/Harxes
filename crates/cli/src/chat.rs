@@ -47,11 +47,55 @@ pub struct Engine {
     pub limits: LoopLimits,
 }
 
+/// Shown in place of an error for a chat whose last turn never ended.
+pub const INTERRUPTED: &str = "This reply was interrupted. Its finished steps are kept.";
+
 pub struct Turn {
     pub id: u64,
     pub started: Instant,
     pub compacting: bool,
     join: tokio::task::JoinHandle<()>,
+    /// Set once the worker may no longer write this chat to disk.
+    closed: Arc<Mutex<bool>>,
+}
+
+/// Saves a running turn's finished steps from its worker, so that a crash, or
+/// a window that has stopped drawing, loses at most the step in progress.
+struct StepSaver {
+    store: JsonSessionStore,
+    record: SessionRecord,
+    live: Arc<Mutex<LiveTurn>>,
+    closed: Arc<Mutex<bool>>,
+    saved: usize,
+}
+
+impl StepSaver {
+    const EVERY: std::time::Duration = std::time::Duration::from_millis(300);
+
+    fn save_new_steps(&mut self) {
+        let Ok(mut partial) = self.live.lock().map(|live| live.clone()) else {
+            return;
+        };
+        let steps = partial.messages.len();
+        if steps == self.saved {
+            return;
+        }
+        // Text still being written would make the turn look finished.
+        partial.text.clear();
+        let mut record = self.record.clone();
+        record.transcript.extend(partial.take_partial());
+        if self.write(&record) {
+            self.saved = steps;
+        }
+    }
+
+    /// Held while writing: a stopped turn must not overwrite what came after.
+    fn write(&self, record: &SessionRecord) -> bool {
+        match self.closed.lock() {
+            Ok(closed) if !*closed => self.store.save(record).is_ok(),
+            _ => false,
+        }
+    }
 }
 
 pub struct Chat {
@@ -73,8 +117,6 @@ pub struct Chat {
     /// How full the context is, from the last reply. Zero when unknown.
     pub context_tokens: u64,
     pub context_window: Option<u64>,
-    /// Steps of the running turn already on disk.
-    saved_steps: usize,
     /// Why the last turn failed, until the next one starts.
     pub error: Option<String>,
     /// Why the last turn stopped early, when it did.
@@ -125,7 +167,6 @@ impl Chat {
             mode: PermissionMode::default(),
             context_tokens: 0,
             context_window: None,
-            saved_steps: 0,
             error: None,
             notice: None,
             base_url: None,
@@ -157,7 +198,9 @@ impl Chat {
         self.images = attached_images(&self.transcript);
         self.context_tokens = 0;
         self.context_window = None;
-        self.error = None;
+        // Work that was cut off can be picked up again.
+        let last = self.transcript.last().map(|message| message.role);
+        self.error = matches!(last, Some(Role::User | Role::Tool)).then(|| INTERRUPTED.to_string());
         self.notice = None;
         self.set_mode(PermissionMode::default());
         self.reset_live();
@@ -373,6 +416,7 @@ impl Chat {
         // Estimates run low, so leave some room below the real window.
         limits.context_window_tokens = self.window() * 85 / 100;
         let live = engine.live.clone();
+        let engine_live = live.clone();
         let previous = std::mem::replace(&mut self.transcript, transcript);
         if let Err(error) = self.save(env.store) {
             self.transcript = previous;
@@ -388,15 +432,30 @@ impl Chat {
             }
         });
         let model = self.model.clone();
-        let (store, id, usage) = (env.store.clone(), self.id.clone(), self.usage.clone());
-        self.spawn(env, false, async move {
-            let result = agent
-                .continue_chat_stream(&provider, &model, &history, &message, &limits, on_delta)
-                .await;
+        let closed = Arc::new(Mutex::new(false));
+        let mut saver = StepSaver {
+            store: env.store.clone(),
+            record: self.record(self.transcript.clone(), None),
+            live: engine_live,
+            closed: closed.clone(),
+            saved: 0,
+        };
+        self.spawn(env, false, closed, async move {
+            let reply = agent
+                .continue_chat_stream(&provider, &model, &history, &message, &limits, on_delta);
+            tokio::pin!(reply);
+            let mut tick = tokio::time::interval(StepSaver::EVERY);
+            let result = loop {
+                tokio::select! {
+                    result = &mut reply => break result,
+                    _ = tick.tick() => saver.save_new_steps(),
+                }
+            };
             if let Ok(result) = &result {
                 // Saved here too: the window may be stalled or closed before
                 // it gets to handle the reply. It reports any error itself.
-                let _ = store.save(&finished_record(id, &model, usage, result));
+                let (id, usage) = (saver.record.id.clone(), saver.record.turn_usage.clone());
+                saver.write(&finished_record(id, &model, usage, result));
             }
             TurnOutcome::Reply(result.map(Box::new).map_err(|error| error.to_string()))
         });
@@ -411,7 +470,7 @@ impl Chat {
         let (agent, limits) = (engine.agent.clone(), engine.limits.clone());
         let (model, history) = (self.model.clone(), self.transcript.clone());
         self.reset_live();
-        self.spawn(env, true, async move {
+        self.spawn(env, true, Default::default(), async move {
             let prompt = Message::new(Role::User, workflow::COMPACT_PROMPT);
             TurnOutcome::Compacted(
                 agent
@@ -428,6 +487,7 @@ impl Chat {
         &mut self,
         env: &Env,
         compacting: bool,
+        closed: Arc<Mutex<bool>>,
         work: impl std::future::Future<Output = TurnOutcome> + Send + 'static,
     ) {
         let events = env.events.clone();
@@ -436,12 +496,12 @@ impl Chat {
             let outcome = work.await;
             let _ = events.send(TurnEvent { turn_id, outcome });
         });
-        self.saved_steps = 0;
         self.turn = Some(Turn {
             id: turn_id,
             started: Instant::now(),
             compacting,
             join,
+            closed,
         });
     }
 
@@ -507,6 +567,9 @@ impl Chat {
             return Ok(());
         };
         turn.join.abort();
+        if let Ok(mut closed) = turn.closed.lock() {
+            *closed = true;
+        }
         if let Some(engine) = &self.engine {
             engine.gate.cancel_all();
         }
@@ -531,27 +594,6 @@ impl Chat {
         self.save(store)
     }
 
-    /// Save the running turn's finished steps, so closing the window or a
-    /// crash loses at most the step in progress. Call this regularly.
-    pub fn checkpoint(&mut self, store: &JsonSessionStore) -> Result<(), String> {
-        let (Some(turn), Some(engine)) = (&self.turn, &self.engine) else {
-            return Ok(());
-        };
-        let Ok(live) = engine.live.lock() else {
-            return Ok(());
-        };
-        let steps = live.messages.len();
-        if turn.compacting || steps == self.saved_steps {
-            return Ok(());
-        }
-        let mut partial = live.clone();
-        drop(live);
-        self.saved_steps = steps;
-        let mut transcript = self.transcript.clone();
-        transcript.extend(partial.take_partial());
-        self.save_as(transcript, None, store)
-    }
-
     pub fn save(&self, store: &JsonSessionStore) -> Result<(), String> {
         self.save_as(self.transcript.clone(), None, store)
     }
@@ -564,14 +606,18 @@ impl Chat {
         store: &JsonSessionStore,
     ) -> Result<(), String> {
         store
-            .save(&SessionRecord {
-                id: self.id.clone(),
-                created_at: String::new(),
-                transcript,
-                turn_usage: self.usage.clone(),
-                title,
-            })
+            .save(&self.record(transcript, title))
             .map_err(|error| format!("Could not save this chat: {error}"))
+    }
+
+    fn record(&self, transcript: Vec<Message>, title: Option<String>) -> SessionRecord {
+        SessionRecord {
+            id: self.id.clone(),
+            created_at: String::new(),
+            transcript,
+            turn_usage: self.usage.clone(),
+            title,
+        }
     }
 }
 
@@ -674,6 +720,45 @@ mod tests {
         assert_eq!(text(&record), ["hi", "hello"]);
         assert_eq!(text(&stored), text(&record));
         assert_eq!(record.turn_usage, stored.turn_usage);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn finished_steps_are_saved_until_the_turn_is_closed() {
+        let dir = std::env::temp_dir().join(format!("hx-steps-{}", std::process::id()));
+        let store = JsonSessionStore::new(&dir);
+        let mut chat = Chat::new();
+        chat.transcript = vec![Message::new(Role::User, "go")];
+        let mut saver = StepSaver {
+            store: store.clone(),
+            record: chat.record(chat.transcript.clone(), None),
+            live: Default::default(),
+            closed: Default::default(),
+            saved: 0,
+        };
+        let call = ToolCall {
+            id: "a".into(),
+            name: "Bash".into(),
+            arguments: "{}".into(),
+        };
+        let step = Message::assistant_with_tools(vec![call]);
+        saver.live.lock().unwrap().push(&step);
+        saver.live.lock().unwrap().text.push_str("half a sen");
+        saver.save_new_steps();
+
+        let mut reopened = Chat::new();
+        reopened.load(chat.id.clone(), store.load(&chat.id));
+        assert_eq!(reopened.transcript.len(), 3);
+        assert!(reopened.error.is_some());
+        let go_on = reopened.retry_text().unwrap();
+        assert!(go_on.starts_with("Continue"));
+
+        *saver.closed.lock().unwrap() = true;
+        let answer = Message::tool_result("a", "late");
+        saver.live.lock().unwrap().push(&answer);
+        saver.save_new_steps();
+        let kept = store.load(&chat.id).unwrap().transcript;
+        assert_ne!(kept[2].content, "late");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

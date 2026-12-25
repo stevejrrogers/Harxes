@@ -370,8 +370,6 @@ impl App {
         while !self.quit {
             self.poll_background();
             self.poll_turn();
-            let saved = self.chat.checkpoint(&self.store);
-            self.report(saved);
             self.poll_approval();
             if shown_title != self.title {
                 shown_title = self.title.clone();
