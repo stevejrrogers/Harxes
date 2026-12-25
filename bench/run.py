@@ -4,6 +4,7 @@
     python3 bench/run.py --validate                  check the checks
     python3 bench/run.py harxes claude --runs 3      run both agents
     python3 bench/run.py harxes --only fix-,read-    some tasks
+    HARXES_PROVIDER=openrouter python3 bench/run.py harxes --harxes-model ...
     python3 bench/run.py --report FILE...            results as Markdown
 
 Each run works on its own copy in a temporary folder, and both agents approve
@@ -60,7 +61,8 @@ def unchanged(name=None):
 def command(agent, model, prompt):
     if agent == "harxes":
         binary = os.environ.get("HARXES_BIN", str(ROOT / "target/release/harxes-cli"))
-        return [binary, prompt, "--yes", "--json"] + (["--model", model] if model else [])
+        return [binary, prompt, "--yes", "--json"] + (["--model", model] if model else []) + \
+            (["--provider", os.environ["HARXES_PROVIDER"]] if "HARXES_PROVIDER" in os.environ else [])
     return ["claude", "-p", prompt, "--output-format", "json", "--dangerously-skip-permissions",
             # Without the plugins, hooks and instructions of whoever runs this.
             "--safe-mode", "--no-session-persistence"] + \
@@ -93,6 +95,7 @@ def run(agent, model, name, number, limit):
         record["input_tokens"] = sum(usage.get(key) or 0 for key in
                                      ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
         record["output_tokens"] = usage.get("output_tokens")
+        record["cost_usd"] = report.get("cost_usd", report.get("total_cost_usd"))
         record["steps"] = report.get("steps") or report.get("num_turns")
         # An agent that could not run is not the same as one that got it wrong.
         record["error"] = error

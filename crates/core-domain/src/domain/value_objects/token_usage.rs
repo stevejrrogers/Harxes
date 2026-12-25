@@ -12,6 +12,9 @@ pub struct TokenUsage {
     /// Part of the prompt written to the cache.
     #[serde(default)]
     pub cache_write_tokens: u64,
+    /// What the provider says it charged, in billionths of a US dollar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billed_nano_usd: Option<u64>,
 }
 
 impl TokenUsage {
@@ -27,6 +30,12 @@ impl TokenUsage {
     pub fn with_cache(mut self, read: u64, written: u64) -> Self {
         self.cached_tokens = read;
         self.cache_write_tokens = written;
+        self
+    }
+
+    pub fn with_billed_usd(mut self, usd: Option<f64>) -> Self {
+        let usd = usd.filter(|usd| usd.is_finite() && *usd >= 0.0);
+        self.billed_nano_usd = usd.map(|usd| (usd * 1e9).round() as u64);
         self
     }
 }

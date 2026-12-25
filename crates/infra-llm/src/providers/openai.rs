@@ -259,7 +259,10 @@ fn process_stream_event(
             .pointer("/prompt_tokens_details/cached_tokens")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        *usage = Some(TokenUsage::new(input, output).with_cache(cached, 0));
+        // OpenRouter says what it charged, in US dollars.
+        let billed = tokens.get("cost").and_then(Value::as_f64);
+        let counted = TokenUsage::new(input, output).with_cache(cached, 0);
+        *usage = Some(counted.with_billed_usd(billed));
     }
 
     let Some(choice) = value
@@ -709,7 +712,8 @@ mod tests {
         )
         .unwrap();
         process_stream_event(
-            &json!({"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3}}).to_string(),
+            &json!({"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3,"cost":0.5}})
+                .to_string(),
             &mut content,
             &mut String::new(),
             &mut tool_calls,
@@ -723,7 +727,10 @@ mod tests {
         assert_eq!(call.id, "call_1");
         assert_eq!(call.name, "workspace_read");
         assert_eq!(call.arguments, r#"{"path":"src/lib.rs"}"#);
-        assert_eq!(usage, Some(TokenUsage::new(7, 3)));
+        assert_eq!(
+            usage,
+            Some(TokenUsage::new(7, 3).with_billed_usd(Some(0.5)))
+        );
         assert_eq!(*deltas.lock().unwrap(), ["Hello ", "world"]);
     }
 }

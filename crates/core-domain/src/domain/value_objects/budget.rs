@@ -82,8 +82,12 @@ pub fn model_pricing(model: &str, input_tokens: u64) -> ModelPricing {
     }
 }
 
-/// Cost in USD of one request, at list prices.
+/// Cost in USD of one request: what the provider charged if it says so, or
+/// else at list prices.
 pub fn usage_cost(model: &str, usage: &TokenUsage) -> f64 {
+    if let Some(billed) = usage.billed_nano_usd {
+        return billed as f64 / 1e9;
+    }
     let price = model_pricing(model, usage.input_tokens);
     let handled = usage.cached_tokens + usage.cache_write_tokens;
     let plain = usage.input_tokens.saturating_sub(handled);
@@ -199,5 +203,14 @@ mod tests {
             check_budget(999.0, u64::MAX, &TokenBudget::default()),
             BudgetVerdict::Ok
         );
+    }
+
+    #[test]
+    fn what_the_provider_charged_wins_over_list_prices() {
+        let usage = TokenUsage::new(1_000_000, 0);
+        assert_eq!(usage_cost("some-new-model", &usage), 15.0);
+        let billed = usage.with_billed_usd(Some(0.0123));
+        assert!((usage_cost("some-new-model", &billed) - 0.0123).abs() < 1e-9);
+        assert_eq!(usage_cost("free", &usage.with_billed_usd(Some(0.0))), 0.0);
     }
 }
