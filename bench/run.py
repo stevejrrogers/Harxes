@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Compare Harxes with Claude Code on the tasks in tasks.py.
+"""Compare Harxes with Claude Code on the tasks in tasks.py and big_tasks.py.
 
     python3 bench/run.py --validate                  check the checks
     python3 bench/run.py harxes claude --runs 3      run both agents
     python3 bench/run.py harxes --only fix-,read-    some tasks
     HARXES_PROVIDER=openrouter python3 bench/run.py harxes --harxes-model ...
+    python3 bench/run.py harxes claude --only big-    the large project
     python3 bench/run.py --report FILE...            results as Markdown
 
 Each run works on its own copy in a temporary folder, and both agents approve
@@ -12,13 +13,16 @@ their own steps there. The folder is not a sandbox: an agent can still reach
 the rest of the computer. Results are added to a JSON Lines file; those worth
 keeping belong in bench/results/, with a summary in docs/versus.md.
 """
-import argparse, concurrent.futures, hashlib, json, os, pathlib, shutil, subprocess, sys, tempfile, time
+import argparse, concurrent.futures, hashlib, json, os, pathlib, shutil, signal, subprocess, sys, tempfile, time
 
-from tasks import TASKS
+from big_tasks import BIG, COMMIT
+from tasks import TASKS as SMALL
+
+TASKS = {**SMALL, **BIG}
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 # Files the agents themselves add to a project.
-OWN = (".harxes", ".claude", ".git", "__pycache__")
+OWN = (".harxes", ".claude", ".git", "__pycache__", "target")
 
 
 def digests(folder):
@@ -37,8 +41,78 @@ def put(folder, files):
         path.write_text(text)
 
 
+def alone(arguments, folder, limit):
+    """Run a program, and end all it started once it is done or out of time."""
+    program = subprocess.Popen(arguments, cwd=folder, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        out, err = program.communicate(timeout=limit)
+        return subprocess.CompletedProcess(arguments, program.returncode, out, err)
+    finally:
+        try:
+            os.killpg(program.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        program.wait()
+
+
+def cargo(folder, *arguments, limit=900):
+    done = alone(["cargo", *arguments], folder, limit)
+    lines = (done.stdout + done.stderr).splitlines()
+    wrong = [line for line in lines if "panicked at" in line or line.startswith("error")]
+    return None if done.returncode == 0 else " | ".join(wrong[:3])[:300] or "cargo failed"
+
+
+def built():
+    """The large project, built once per computer and commit."""
+    ready = pathlib.Path(tempfile.gettempdir(), f"big-project-{COMMIT}-checked")
+    if ready.exists():
+        return ready
+    making = tempfile.mkdtemp(prefix="big-project-making-")
+    archive = subprocess.run(["git", "archive", COMMIT, "--", ".", ":!bench"], cwd=ROOT, check=True, capture_output=True)
+    subprocess.run(["tar", "-x", "-C", making], input=archive.stdout, check=True)
+    # Cargo builds the libraries anew for checks, and for one crate at a time.
+    ways = [["--workspace"]] + [["-p", f"harxes-{name}"] for name in
+                                ("core-domain", "infra-session", "infra-llm", "app")]
+    for way in ways:
+        failure = cargo(making, "test", *way, "--no-run") or cargo(making, "clippy", *way, "--all-targets")
+        if failure:
+            raise SystemExit(f"the large project does not build: {failure}")
+    os.rename(making, ready)
+    return ready
+
+
+def replace(folder, changes):
+    for name, old, new in changes:
+        path = pathlib.Path(folder, name)
+        text = path.read_text()
+        if old not in text:
+            raise SystemExit(f"{name} does not hold: {old[:80]}")
+        path.write_text(text.replace(old, new))
+
+
+def prepare(folder, task):
+    if "files" in task:
+        return put(folder, task["files"])
+    # Cloned where the disk can, keeping times so that cargo sees no change.
+    clone = ["-c"] if sys.platform == "darwin" else ["--reflink=auto"]
+    subprocess.run(["cp", *clone, "-Rp", f"{built()}/.", folder], check=True)
+    replace(folder, task["broken"])
+
+
 def grade(folder, task, original, reply):
     """Why the task failed, or None."""
+    failure = check(folder, task, original, reply) if task["check"] else None
+    if failure or not task.get("cargo"):
+        return failure
+    put(folder, task["tests"])
+    try:
+        return cargo(folder, "test", *task["cargo"], limit=300)
+    except subprocess.TimeoutExpired:
+        return "the tests took too long"
+
+
+def check(folder, task, original, reply):
     code = f"""import sys; sys.path.insert(0, ".")
 ORIGINAL = {original!r}
 REPLY = {reply!r}
@@ -73,14 +147,17 @@ def run(agent, model, name, number, limit):
     task = TASKS[name]
     folder = tempfile.mkdtemp(prefix=f"bench-{agent}-{name}-")
     try:
-        put(folder, task["files"])
+        prepare(folder, task)
         subprocess.run(["git", "init", "-q"], cwd=folder, check=True)
+        if name in BIG:
+            who = ["-c", "user.name=bench", "-c", "user.email=bench@example.invalid"]
+            subprocess.run(["git", "add", "-A"], cwd=folder, check=True)
+            subprocess.run(["git", *who, "commit", "-qm", "Start", "--no-verify"], cwd=folder, check=True)
         original = digests(folder)
         record = dict(agent=agent, model=model, task=name, run=number)
         started = time.time()
         try:
-            done = subprocess.run(command(agent, model, task["prompt"]), cwd=folder, capture_output=True,
-                                  text=True, timeout=limit, stdin=subprocess.DEVNULL)
+            done = alone(command(agent, model, task["prompt"]), folder, limit)
             # Waiting for the service says nothing about the agent.
             record["rate_limited"] = done.stderr.count("rate limited, trying again")
             lines = done.stdout.strip().splitlines()
@@ -116,21 +193,27 @@ def run(agent, model, name, number, limit):
         shutil.rmtree(folder, ignore_errors=True)
 
 
-def validate():
+def validate(names):
     bad = 0
-    for name, task in TASKS.items():
+    for name in names:
+        task = TASKS[name]
         with tempfile.TemporaryDirectory() as folder:
-            put(folder, task["files"])
+            prepare(folder, task)
             original = digests(folder)
             if grade(folder, task, original, "") is None:
                 bad += 1
                 print(f"{name}: the check passes without any work")
-            put(folder, task["solution"])
+            for hidden in task.get("tests", ()):
+                pathlib.Path(folder, hidden).unlink(missing_ok=True)
+            if name in BIG:
+                replace(folder, task["solved"])
+            else:
+                put(folder, task["solution"])
             failure = grade(folder, task, original, task["reply"])
             if failure:
                 bad += 1
                 print(f"{name}: the solution fails: {failure}")
-    print(f"{len(TASKS)} tasks, {bad} problems")
+    print(f"{len(names)} tasks, {bad} problems")
     return bad
 
 
@@ -179,11 +262,15 @@ def main():
     parser.add_argument("--limit", type=int, default=300, help="seconds per run")
     parser.add_argument("--out", default="bench/results.jsonl")
     args = parser.parse_args()
-    if args.validate:
-        sys.exit(bool(validate()))
     if args.report:
         return report(args.report)
     names = [n for n in TASKS if any(n.startswith(start) for start in args.only.split(","))]
+    if args.validate:
+        sys.exit(bool(validate(names)))
+    if any(name in BIG for name in names):
+        built()
+        # What the agents compile is there already; nothing is downloaded.
+        os.environ["CARGO_NET_OFFLINE"] = "true"
     models = {"harxes": args.harxes_model, "claude": args.claude_model}
     # Alternate the agents, so that a slow hour hits both alike.
     jobs = [(agent, models[agent], name, number, args.limit)

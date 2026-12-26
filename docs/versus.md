@@ -30,6 +30,31 @@ Phía Harxes là những gì có test.
 
 ---
 
+## 2026-12-26 — dự án lớn: mã nguồn Harxes (33.000 dòng Rust), gói ChatGPT và gói Claude, mỗi việc 2 lần
+
+**Chưa kết luận được: 7 trong 20 lượt hỏng, 6 là hết giờ 400 giây, và bộ đo có lỗi.**
+
+| Việc | Harxes đúng | Giây | Claude Code đúng | Giây |
+|---|---|---|---|---|
+| `big-fix-chat-date` | 2/2 | 111,7 | 1/2 | 339,4 |
+| `big-fix-outside-write` | 2/2 | 195,3 | 2/2 | 194,8 |
+| `big-read-shortening` | 2/2 | 12,0 | 2/2 | 56,3 |
+| `big-feature-question-mark` | 1/2 | 135,2 | 1/2 | 335,6 |
+| `big-refactor-rename` | 0/2 | 400,0 | 0/2 | 400,6 |
+| **Tất cả** | **7/10** | 170,8 | **6/10** | 265,3 |
+
+Vì sao số này không dùng để so được:
+
+- Bộ đo chỉ build sẵn cho `cargo test`. Agent nào gọi `cargo check` hay `clippy` thì phải biên dịch lại thư viện từ đầu.
+- Hết giờ thì chỉ agent bị dừng, `cargo` nó gọi vẫn chạy và làm chậm lượt sau.
+- Máy đang tải 28-37 vì việc khác.
+- Ở `big-refactor-rename`, cả 4 lượt đã sửa đúng 4 file cần sửa trước khi hết giờ, nhưng chưa được chấm.
+- Lượt sai của Harxes ở `big-feature-question-mark`: test ẩn đòi `v?` khớp cả `v1/x.rs`, điều đề bài không nói. Chấm lại bằng test đã sửa thì đạt. Bảng trên giữ kết quả chấm gốc.
+
+Đã sửa trong `bench/`: build sẵn cả `clippy` và từng crate, dừng hết tiến trình con, bỏ đòi hỏi không có trong đề. **Chưa đo lại.** Đề bài ở `bench/big_tasks.py`. Kết quả thô: `2026-12-26-big-first-harxes.jsonl`, `2026-12-26-big-first-claude.jsonl`.
+
+---
+
 ## 2026-12-26, lần 4 — cùng 5 việc, gói ChatGPT và gói Claude, mỗi việc 3 lần
 
 **Ngang nhau: cả hai đúng 15/15, trung vị Harxes 10,5 giây, Claude Code 11,7.**
