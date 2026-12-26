@@ -705,8 +705,29 @@ impl Server {
 
     // ---- Turns ----
 
+    /// Where only the server knows its models, a quick first message can come
+    /// before they do.
+    fn find_model(&mut self, id: &str) -> Result<(), Refusal> {
+        let session = self.session(id)?;
+        let agent = match &session.chat.engine {
+            Some(engine) if session.chat.model.is_empty() => engine.agent.clone(),
+            _ => return Ok(()),
+        };
+        let patience = std::time::Duration::from_secs(10);
+        let models = self
+            .runtime
+            .block_on(async { tokio::time::timeout(patience, agent.models()).await })
+            .unwrap_or_else(|_| Err("the models could not be listed in time".into()))
+            .map_err(|error| (INTERNAL, error))?;
+        if let Some((first, _)) = models.first() {
+            self.session(id)?.chat.model.clone_from(first);
+        }
+        Ok(())
+    }
+
     fn prompt(&mut self, id: &Value, params: &Value) -> Result<(), Refusal> {
         let name = text(params, "sessionId")?.to_string();
+        self.find_model(&name)?;
         let session = self.session(&name)?;
         if session.prompt.is_some() {
             return Err((INVALID_REQUEST, "This chat is still replying".into()));

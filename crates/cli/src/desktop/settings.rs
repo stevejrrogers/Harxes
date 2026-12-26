@@ -96,11 +96,12 @@ impl DesktopApp {
             return;
         }
         // LiteLLM: the first one its proxy offers.
-        if model.is_empty() && !litellm {
+        let local = compose::is_local(&id);
+        if model.is_empty() && !litellm && !local {
             self.settings_error = Some("Model cannot be empty.".to_string());
             return;
         }
-        if !valid_env_name(&api_key_env) {
+        if !local && !valid_env_name(&api_key_env) {
             self.settings_error = Some("Enter a valid API-key environment variable name.".into());
             return;
         }
@@ -322,6 +323,13 @@ impl DesktopApp {
                             field_label(ui, "ChatGPT account");
                             self.browser_panel(ui, &id, Service::ChatGpt);
                             hint(ui, "Uses your ChatGPT plan. No API key needed.");
+                        } else if compose::is_local(&id) {
+                            ui.add_space(6.0);
+                            hint(
+                                ui,
+                                "Runs on this computer: no key and no internet. Your code stays here, \
+                                 so web search and image making are off.",
+                            );
                         } else {
                             if let Some(service) = service.clone().filter(|_| !litellm) {
                                 field_label(ui, "Account");

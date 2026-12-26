@@ -1194,7 +1194,7 @@ impl App {
             // Not connected yet, so do that first.
             if compose::available_providers()
                 .iter()
-                .any(|known| known == id)
+                .any(|known| known == id && !compose::is_local(id))
             {
                 return self.connect_provider(id);
             }

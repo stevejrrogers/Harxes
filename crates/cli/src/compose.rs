@@ -215,8 +215,10 @@ fn openai_client(url: &str, key: Arc<dyn ApiKeyPort>, effort: Option<String>) ->
 
 /// A saved key, or a sign-in, for a provider.
 fn key_for(id: &str, env: &str, url: &str) -> Option<Arc<dyn ApiKeyPort>> {
-    if let Some(key) = EnvSecretsVault.get_secret(env).filter(|_| !env.is_empty()) {
-        return Some(Arc::new(key));
+    if !env.is_empty() {
+        if let Some(key) = EnvSecretsVault.get_secret(env) {
+            return Some(Arc::new(key));
+        }
     }
     let login = LoginKey::new(&sign_in_service(id, url)?, default_config_dir())?;
     Some(Arc::new(login))
@@ -250,10 +252,48 @@ fn image_tool(
     })
 }
 
+/// The server a provider's models run on, when that is this computer.
+fn local_server(id: &str) -> Option<harxes_infra_llm::providers::local::Server> {
+    use harxes_infra_llm::providers::local::Server;
+    match id {
+        "ollama" => Some(Server::Ollama),
+        "lmstudio" => Some(Server::LmStudio),
+        _ => None,
+    }
+}
+
+/// Whether a provider needs no key, account or network.
+pub fn is_local(id: &str) -> bool {
+    local_server(id).is_some()
+}
+
+/// The first local server that is running now.
+#[allow(dead_code)] // For the desktop app's first page.
+pub fn running_local() -> Option<&'static str> {
+    use harxes_app::services::provider_registry::{LM_STUDIO, OLLAMA};
+    [(OLLAMA, 11434), (LM_STUDIO, 1234)]
+        .into_iter()
+        .find(|(_, port)| {
+            let address = std::net::SocketAddr::from(([127, 0, 0, 1], *port));
+            let patience = std::time::Duration::from_millis(150);
+            std::net::TcpStream::connect_timeout(&address, patience).is_ok()
+        })
+        .map(|(provider, _)| provider.id)
+}
+
 pub fn build_llm(
     rp: &ResolvedProvider,
     effort: Option<String>,
 ) -> Result<Arc<dyn LlmPort>, String> {
+    if let Some(server) = local_server(rp.id()) {
+        let url = match rp {
+            ResolvedProvider::Native(found) => found.base_url,
+            ResolvedProvider::Custom(found) => &found.base_url,
+        };
+        return Ok(Arc::new(
+            harxes_infra_llm::providers::local::LocalClient::new(server, url),
+        ));
+    }
     match rp {
         ResolvedProvider::Native(d) => {
             if d.id == "copilot" {
@@ -313,6 +353,7 @@ pub fn connects_with(id: &str) -> &'static str {
         "chatgpt" => "Sign in with ChatGPT",
         "openrouter" => "Sign in, or an API key",
         "litellm" => "Proxy address and key",
+        "ollama" | "lmstudio" => "Works offline, no key",
         "anthropic" | "openai" | "gemini" => "API key",
         _ => "Your own endpoint",
     }
@@ -485,7 +526,10 @@ pub fn assemble_with_workspace(
         Some(path) => Arc::new(WorkspaceFileSystem::new(path).map_err(|error| error.to_string())?),
         None => Arc::new(HostFileSystem),
     };
-    let images = match tools_enabled {
+    // With a model on this computer nothing leaves it: no web search, and no
+    // images made elsewhere.
+    let online = !is_local(rp.id());
+    let images = match tools_enabled && online {
         true => image_tool(&config, fsys.clone()),
         false => None,
     };
@@ -513,7 +557,10 @@ pub fn assemble_with_workspace(
             workspace.or(current.as_deref()),
         ))
         .with_tool_hooks(all_hooks(&config));
-    agent_loop = agent_loop.with_tool_backend(Arc::new(harxes_infra_web::WebBackend::default()));
+    if online {
+        agent_loop =
+            agent_loop.with_tool_backend(Arc::new(harxes_infra_web::WebBackend::default()));
+    }
     for backend in extras.backends.iter().chain(&images) {
         agent_loop = agent_loop.with_tool_backend(backend.clone());
     }

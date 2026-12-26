@@ -16,6 +16,7 @@ cargo build --release
 | | |
 |---|---|
 | Multi-provider | GitHub Copilot, ChatGPT and OpenRouter by signing in; Claude, OpenAI and Gemini by API key; LiteLLM and any OpenAI-compatible endpoint. `/provider` swaps mid-session. |
+| Offline | With [Ollama](https://ollama.com) or LM Studio running, `/provider ollama` or `/provider lmstudio` uses a model on this computer: no key, no account, no internet. Harxes asks the server how much context the model really has, so long chats are not cut unnoticed. Web search and image making are off then. Small models handle small jobs; expect much less than from a cloud model. |
 | Hard budget | `--budget 2` / `/budget 2`: real per-model pricing, the loop stops mid-run at the cap, warns at 80%. Unknown models priced at the highest tier. |
 | Session replay & fork | `harxes --replay <id>` steps through a session; `f` forks at any step into a resumable session. |
 | Parallel tools & subagents | Tool calls in one turn run concurrently; the `Agent` tool spawns isolated subagents that inherit the remaining budget. |
@@ -30,7 +31,7 @@ cargo build --release
 | Skills & commands | `.harxes/skills/<name>/SKILL.md` (progressive disclosure) and `.harxes/commands/<name>.md` → `/name args`. |
 | Safety | Permission modes (ask, accept edits, plan, skip) and per-command allow lists, colored diffs, fail-closed approvals, workspace-confined writes, `/revert` file checkpoints, `/undo` transcript rollback. |
 
-Reads `AGENTS.md` (falls back to `CLAUDE.md`) for project conventions.
+Reads `AGENTS.md` and `CLAUDE.md` for project conventions.
 
 ## Everyday use
 
@@ -110,6 +111,7 @@ Type `/login`, or open Settings in the desktop app.
 | ChatGPT | Continue with ChatGPT in the browser; uses your plan. OpenAI does not allow this on every plan, and its page says so |
 | OpenRouter | Sign in in the browser, or a key |
 | Claude, OpenAI, Gemini | API key. Anthropic and Google do not let other apps use a Claude or Gemini CLI account |
+| Ollama, LM Studio | Nothing. The server has to be running and have a model that can use tools |
 | LiteLLM | Proxy address and virtual key, or the proxy's single sign-on. Models come from the proxy |
 
 Keys and sign-ins are kept in the OS keychain. `ANTHROPIC_API_KEY`,

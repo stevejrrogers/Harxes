@@ -88,6 +88,7 @@ impl App {
             "copilot" => self.github_login(),
             "chatgpt" => self.browser_login(oauth::Service::ChatGpt, id),
             "openrouter" => self.browser_login(oauth::Service::OpenRouter, id),
+            _ if compose::is_local(id) => self.set_provider(id),
             _ => {
                 self.prompt = Some(Prompt {
                     provider: id.to_string(),

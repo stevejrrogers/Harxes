@@ -20,13 +20,24 @@ Phía Harxes là những gì có test.
 | Plugin | có, đọc plugin của Claude Code; chưa có các hook hiếm hơn, language server; agent chưa chạy với Copilot | có |
 | Notebook | đọc và sửa từng ô; **chưa** chạy ô | có |
 | Đọc chính tả, phiên trên cloud | **chưa** | có |
-| Provider | Copilot, ChatGPT, Claude, Gemini, OpenRouter, LiteLLM, tự khai báo | Claude, qua Anthropic hoặc cloud khác |
+| Provider | Copilot, ChatGPT, Claude, Gemini, OpenRouter, LiteLLM, Ollama và LM Studio trên máy, tự khai báo | Claude, qua Anthropic hoặc cloud khác |
 | Chuẩn mở để editor khác dùng chung | có (ACP) | không thấy nêu |
 | Sandbox lệnh | bật sẵn | tắt cho tới khi bật |
 | Sandbox: thư mục cá nhân | ẩn hết, trừ công cụ build | đọc được phần lớn, trừ một số nơi chứa khoá |
 | Sandbox: biến môi trường chứa token | bỏ ra | giữ nguyên trừ khi cấu hình |
 | Sandbox: cho phép từng tên miền | có trên macOS | có |
 | Sandbox trên Linux | đã viết, **chưa chạy thử** | có |
+
+---
+
+## 2026-12-26 — chạy offline, 5 việc trên, model 4B trên máy, mỗi việc 1 lần
+
+**Đúng 2/5, không khoá và không mạng.** LM Studio, `qwen3.5-4b-claude-4.6-opus-reasoning-distilled`, Apple M5 32 GB, giới hạn 110 giây mỗi việc.
+
+- Đạt: `fix-pagination` 40,7 giây, `refactor-move` 26,9 giây.
+- Hỏng: `fix-far-cause` và `feature-durations` quá giờ; `care-only-what-was-asked` sửa đúng lỗi nhưng xoá mất một ghi chú. Chạy lại riêng `fix-far-cause` không có bộ đo thì ra đúng 57,5 sau 93 giây.
+- `llama3.2` 3B qua Ollama gọi được tool, nhưng quá yếu: được bảo trả lời đúng một chữ thì nó đòi sửa `AGENTS.md`. Chưa đo 5 việc với nó.
+- Kết quả thô: `bench/results/2026-12-26-offline-lmstudio.jsonl`.
 
 ---
 

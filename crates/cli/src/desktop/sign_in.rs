@@ -309,6 +309,15 @@ impl DesktopApp {
         if widgets::button(ui, "Continue with ChatGPT", Kind::Secondary, true).clicked() {
             self.start_browser_sign_in("chatgpt", oauth::Service::ChatGpt);
         }
+        ui.add_space(6.0);
+        if widgets::button(ui, "Work offline on this computer", Kind::Secondary, true).clicked() {
+            match compose::running_local() {
+                Some(id) => self.use_provider(id),
+                None => self.say(
+                    "No local model server is running. Start Ollama or LM Studio, then try again.",
+                ),
+            }
+        }
         ui.add_space(2.0);
         let more = "Claude, Gemini, OpenRouter, LiteLLM and others";
         if widgets::button(ui, more, Kind::Ghost, true).clicked() {

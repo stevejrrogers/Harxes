@@ -787,6 +787,13 @@ impl AgentLoop {
             .map(String::as_str)
             .filter(|other| *other != model_id);
         let mut cost = 0f64;
+        // A server that gets more than it holds drops the start unnoticed, so
+        // room is left for the tools and the reply as well.
+        let own_window = self.llm.context_window(model_id).await;
+        let room = own_window.map(|window| window.saturating_sub(window / 5 + 3_500).max(1_000));
+        let room = room.map_or(limits.context_window_tokens, |room| {
+            room.min(limits.context_window_tokens)
+        });
 
         loop {
             if iterations >= limits.max_iterations {
@@ -799,7 +806,7 @@ impl AgentLoop {
             use harxes_core_domain::domain::value_objects::{shorten_old_results, trim_to_budget};
             let mut window = transcript.clone();
             shorten_old_results(&mut window);
-            let mut window = trim_to_budget(window, limits.context_window_tokens);
+            let mut window = trim_to_budget(window, room);
             if let Some(note) = steps_left_note(iterations, limits.max_iterations) {
                 window.push(Message::new(Role::User, note));
             }
@@ -915,7 +922,7 @@ impl AgentLoop {
                         output_tokens: total_output,
                         cost_usd: Some(cost),
                         context_tokens,
-                        context_window: None,
+                        context_window: own_window,
                         truncated_by_guardrail: stopped_by_budget.is_none(),
                         stopped_by_budget,
                         notice,
@@ -943,7 +950,7 @@ impl AgentLoop {
                     output_tokens: total_output,
                     cost_usd: Some(cost),
                     context_tokens,
-                    context_window: None,
+                    context_window: own_window,
                     truncated_by_guardrail: truncated,
                     stopped_by_budget: stopped_by_budget.clone(),
                     notice: notice.clone(),
@@ -1033,7 +1040,7 @@ impl AgentLoop {
                 output_tokens: total_output,
                 cost_usd: Some(cost),
                 context_tokens,
-                context_window: None,
+                context_window: own_window,
                 truncated_by_guardrail: truncated,
                 stopped_by_budget,
                 notice,

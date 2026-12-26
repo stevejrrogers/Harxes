@@ -105,4 +105,10 @@ pub trait LlmPort: Send + Sync {
     async fn models(&self) -> Result<Vec<(String, String)>, LlmError> {
         Ok(Vec::new())
     }
+
+    /// How many tokens the model takes, where only the server can tell, as
+    /// with one that runs on this computer. May load the model.
+    async fn context_window(&self, _model_id: &str) -> Option<u64> {
+        None
+    }
 }

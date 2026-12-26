@@ -31,7 +31,7 @@ struct Cli {
     #[arg(value_name = "PROMPT")]
     prompt: Option<String>,
 
-    /// Provider id to use (e.g. anthropic|openai|litellm|copilot).
+    /// Provider id to use (e.g. anthropic|openai|litellm|copilot, or ollama|lmstudio to work offline).
     #[arg(long)]
     provider: Option<String>,
 
@@ -277,14 +277,20 @@ fn stdin_has_content() -> bool {
 
 fn run_one_shot(wiring: &compose::Wiring, cli: &Cli, prompt: &str) -> Result<(), String> {
     let pid = make_pid(wiring);
-    let model = resolve_model(wiring, cli);
+    let mut model = resolve_model(wiring, cli);
     let mut limits = wiring.limits.clone();
     limits.budget.max_cost_usd = cli.budget;
-    limits.context_window_tokens = ui::context_window(&model) * 85 / 100;
     let started = std::time::Instant::now();
     let approver_done = spawn_one_shot_approver(wiring.approval_gate.clone(), cli.yes);
     let runtime = tokio::runtime::Runtime::new()
         .map_err(|error| format!("failed to start runtime: {error}"))?;
+    if model.is_empty() {
+        // Only the server knows its models; the first one will do.
+        let known = runtime.block_on(wiring.agent.models())?;
+        let first = known.into_iter().next();
+        model = first.ok_or("no model was found; name one with --model")?.0;
+    }
+    limits.context_window_tokens = ui::context_window(&model) * 85 / 100;
     let root = std::env::current_dir().unwrap_or_default();
     let context = ContextStore::new(root.join(".harxes")).build_context_block("one-shot");
     let system = workflow::system_prompt(Some(&root), &context, "");
