@@ -234,44 +234,101 @@ fn plain_name(name: &str) -> Option<String> {
 }
 
 /// Fetch to `to`, which appears only once the whole file is there and is what
-/// its publisher says it is. `progress` gets the bytes so far.
+/// its publisher says it is. `progress` gets the bytes so far. What arrived
+/// before the connection was lost is kept, and the next try goes on from it.
 async fn fetch(what: &Download, to: &Path, progress: impl Fn(u64)) -> Result<(), String> {
+    const TRIES: u32 = 5;
     let io = |error: std::io::Error| error.to_string();
-    let net = |error: reqwest::Error| format!("the download failed: {error}");
-    let part = to.with_extension("part");
+    // Named after the content, so that parts of two files never mix.
+    let mark: String = what.sha256.chars().take(12).collect();
+    let part = to.with_file_name(format!("{}.{mark}.part", what.name));
     if let Some(folder) = to.parent() {
         std::fs::create_dir_all(folder).map_err(io)?;
     }
+    let mut tries = 0;
+    loop {
+        let before = std::fs::metadata(&part).map_or(0, |part| part.len());
+        let Err(error) = more(what, &part, &progress).await else {
+            break;
+        };
+        let after = std::fs::metadata(&part).map_or(0, |part| part.len());
+        // Only tries in a row that bring nothing count.
+        tries = if after > before { 0 } else { tries + 1 };
+        if tries >= TRIES {
+            return Err(format!("{error}. Try again to go on from here"));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300 << tries)).await;
+    }
+    let (file, wanted) = (part.clone(), what.sha256.to_lowercase());
+    let same = tokio::task::spawn_blocking(move || Ok(hash(&file)? == wanted))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(io)?;
+    if !same {
+        let _ = std::fs::remove_file(&part);
+        return Err("the download is damaged or not the announced file".into());
+    }
+    std::fs::rename(&part, to).map_err(io)
+}
+
+/// Add to `part` until it is as long as announced.
+async fn more(what: &Download, part: &Path, progress: impl Fn(u64)) -> Result<(), String> {
+    let io = |error: std::io::Error| error.to_string();
+    let net = |error: reqwest::Error| format!("the download was cut off: {}", error.without_url());
+    let mut got = std::fs::metadata(part).map_or(0, |part| part.len());
+    if got == what.size {
+        return Ok(());
+    }
+    let mut request = http().get(&what.url);
+    if got > 0 {
+        request = request.header("range", format!("bytes={got}-"));
+    }
+    let reply = request.send().await.map_err(net)?;
+    let mut reply = reply.error_for_status().map_err(net)?;
+    let goes_on = reply.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+    if !goes_on {
+        got = 0;
+    }
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(goes_on)
+        .truncate(!goes_on)
+        .open(part)
+        .await
+        .map_err(io)?;
     let done = async {
-        let mut file = tokio::fs::File::create(&part).await.map_err(io)?;
-        let reply = http().get(&what.url).send().await.map_err(net)?;
-        let mut reply = reply.error_for_status().map_err(net)?;
-        let (mut hash, mut got) = (Sha256::new(), 0u64);
         while let Some(bytes) = reply.chunk().await.map_err(net)? {
             got += bytes.len() as u64;
             if got > what.size {
-                return Err("the download is longer than announced".to_string());
+                // Not the file that was announced; the hash will say so.
+                break;
             }
-            hash.update(&bytes);
             file.write_all(&bytes).await.map_err(io)?;
             progress(got);
         }
-        file.flush().await.map_err(io)?;
-        let found: String = hash
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        if found != what.sha256.to_lowercase() {
-            return Err("the download is damaged or not the announced file".into());
-        }
-        std::fs::rename(&part, to).map_err(io)
+        Ok(())
     }
     .await;
-    if done.is_err() {
-        let _ = std::fs::remove_file(&part);
+    file.flush().await.map_err(io)?;
+    match done {
+        Ok(()) if got < what.size => Err("the download was cut off".into()),
+        done => done,
     }
-    done
+}
+
+fn hash(file: &Path) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(file)?;
+    let mut hash = Sha256::new();
+    let mut bytes = vec![0; 1 << 20];
+    loop {
+        match std::io::Read::read(&mut file, &mut bytes)? {
+            0 => break,
+            read => hash.update(&bytes[..read]),
+        }
+    }
+    let hash = hash.finalize();
+    Ok(hash.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 pub async fn fetch_model(
@@ -418,6 +475,40 @@ mod tests {
         what.size = 3;
         assert!(fetch_model(&home, &what, |_| {}).await.is_err());
         assert_eq!(std::fs::read_dir(models_folder(&home)).unwrap().count(), 0);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_cut_download_goes_on_where_it_stopped() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/m", listener.local_addr().unwrap());
+        let asked = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            for mut stream in listener.incoming().flatten().take(2) {
+                let mut bytes = [0; 2048];
+                let length = std::io::Read::read(&mut stream, &mut bytes).unwrap();
+                asked.push(String::from_utf8_lossy(&bytes[..length]).to_lowercase());
+                // The first promises five bytes and hangs up after two.
+                let reply = match asked.len() {
+                    1 => "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhe",
+                    _ => "HTTP/1.1 206 Partial Content\r\ncontent-length: 3\r\n\r\nllo",
+                };
+                std::io::Write::write_all(&mut stream, reply.as_bytes()).unwrap();
+            }
+            asked
+        });
+        let home = home("resume");
+        let what = Download {
+            name: "m.gguf".into(),
+            url,
+            size: 5,
+            sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824".into(),
+        };
+        fetch_model(&home, &what, |_| {}).await.unwrap();
+        let asked = asked.join().unwrap();
+        assert!(!asked[0].contains("range:"), "{}", asked[0]);
+        assert!(asked[1].contains("range: bytes=2-"), "{}", asked[1]);
+        assert_eq!(std::fs::read(&models(&home)[0].1).unwrap(), b"hello");
         std::fs::remove_dir_all(home).unwrap();
     }
 
