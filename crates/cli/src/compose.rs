@@ -295,7 +295,7 @@ pub fn build_llm(
     if rp.id() == "local" {
         let home = default_config_dir();
         return Ok(Arc::new(
-            harxes_infra_llm::providers::builtin::BuiltInClient::new(home),
+            harxes_infra_llm::providers::builtin::BuiltInClient::new(home).with_effort(effort),
         ));
     }
     if let Some(server) = local_server(rp.id()) {

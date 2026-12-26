@@ -265,6 +265,37 @@ pub fn workspace_files(root: &Path) -> Vec<String> {
     }
 }
 
+/// All files with their text, when that is less than it takes to ask for them.
+/// None as soon as one is not plainly text that may be shown.
+fn whole_project(root: &Path, files: &[&String]) -> Option<String> {
+    const MOST_FILES: usize = 12;
+    const MOST_BYTES: u64 = 8_000;
+    if files.len() > MOST_FILES {
+        return None;
+    }
+    let mut all = String::from("These are all of them, as they are now:\n");
+    let mut size = 0;
+    for file in files {
+        const PRIVATE: [&str; 5] = ["secret", "credential", "password", "token", "key"];
+        let name = file.to_lowercase();
+        let hidden = name.split('/').any(|part| part.starts_with('.'));
+        if hidden || PRIVATE.iter().any(|word| name.contains(word)) {
+            all.push_str(&format!("\n== {file} (not shown)\n"));
+            continue;
+        }
+        let path = root.join(file);
+        // A link could lead out of the project.
+        let about = std::fs::symlink_metadata(&path).ok()?;
+        size += about.len();
+        if !about.is_file() || size > MOST_BYTES {
+            return None;
+        }
+        let text = std::fs::read_to_string(&path).ok()?;
+        all.push_str(&format!("\n== {file}\n{text}"));
+    }
+    Some(all)
+}
+
 /// What the project holds, for the first message, so that the model need not
 /// start by looking around: its files, or its folders when there are many.
 pub fn project_outline(root: &Path) -> Option<String> {
@@ -274,6 +305,9 @@ pub fn project_outline(root: &Path) -> Option<String> {
     let files: Vec<&String> = files.iter().filter(own).collect();
     if files.is_empty() {
         return None;
+    }
+    if let Some(all) = whole_project(root, &files) {
+        return Some(all);
     }
     if files.len() <= MOST {
         let names: Vec<&str> = files.iter().map(|file| file.as_str()).collect();
@@ -713,6 +747,21 @@ mod tests {
             shown.contains("a.py") && shown.contains("src/b.py"),
             "{shown}"
         );
+        // A small project is given whole, but for what looks private.
+        std::fs::write(root.join("a.py"), "print(1)").unwrap();
+        std::fs::write(root.join("api_key.txt"), "hush").unwrap();
+        let shown = project_outline(&root).unwrap();
+        assert!(
+            shown.contains("print(1)") && !shown.contains("hush"),
+            "{shown}"
+        );
+        assert!(shown.contains("api_key.txt (not shown)"), "{shown}");
+        std::fs::write(root.join("src/long.py"), "x".repeat(9_000)).unwrap();
+        let shown = project_outline(&root).unwrap();
+        assert!(!shown.contains("print(1)"), "{shown}");
+        assert!(shown.contains("src/long.py"), "{shown}");
+        std::fs::remove_file(root.join("src/long.py")).unwrap();
+        std::fs::remove_file(root.join("api_key.txt")).unwrap();
         for number in 0..200 {
             std::fs::write(root.join(format!("src/{number}.py")), "").unwrap();
         }

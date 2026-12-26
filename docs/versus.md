@@ -30,6 +30,23 @@ Phía Harxes là những gì có test.
 
 ---
 
+## 2026-12-26 — tìm cách tăng tốc bản offline, `gpt-oss-20b`
+
+**Chưa nhanh hơn mà vẫn đúng.** 60-85% thời gian là model viết ra chữ, khoảng 35-41 token mỗi giây.
+
+| Cách | Đúng | Giây trung bình | Token viết ra | Bước |
+|---|---|---|---|---|
+| Trước đó | 5/5 | 38,1 | 1.230 | 7,6 |
+| Đưa sẵn nội dung file của dự án bé | 4/5 | 42,3 | 1.193 | 3,6 |
+| Như trên, mức suy nghĩ thấp, 2 lượt | 6/10 | 25,9 | 598 | 3,2 |
+
+- Đưa sẵn nội dung file: giữ lại, vì bớt nửa số bước, có lợi với model qua mạng (**chưa đo**). Bộ đo toàn dự án bé nên được lợi hơn dự án thật. Lượt này máy đang tải 24, nên số giây không so được.
+- Mức suy nghĩ thấp: nhanh nhưng sai nhiều, nên không làm mặc định.
+- Đoán trước đoạn lặp (`--spec-type ngram-*`): lúc nhanh hơn, lúc chậm hơn, không dùng.
+- Kết quả thô: `2026-12-26-offline-gpt-oss-20b-whole-project.jsonl`, `2026-12-26-offline-gpt-oss-20b-low-effort.jsonl`.
+
+---
+
 ## 2026-12-26 — offline với `gpt-oss-20b` (12,1 GB), Harxes tự chạy model, mỗi việc 1 lần
 
 **Đúng 5/5, trung bình 38,1 giây, trung vị 41,5.** Apple M5 32 GB, không mạng cho model, không khoá. Cùng 5 việc này Claude Code đúng 5/5 với trung vị 9,6 giây, nên offline đúng ngang nhưng chậm hơn khoảng 4 lần.

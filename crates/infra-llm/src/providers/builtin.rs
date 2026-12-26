@@ -29,7 +29,8 @@ pub const NO_MODEL: &str = "there is no model on this computer yet; get one with
 struct Running {
     file: PathBuf,
     process: Child,
-    chat: Arc<OpenAiClient>,
+    /// Its chat address, and the key it asks for.
+    chat: (String, String),
     context: u64,
 }
 
@@ -53,14 +54,29 @@ static RUNNING: Mutex<Option<Running>> = Mutex::const_new(None);
 
 pub struct BuiltInClient {
     home: PathBuf,
+    effort: Option<String>,
 }
 
 impl BuiltInClient {
     pub fn new(home: impl Into<PathBuf>) -> Self {
-        Self { home: home.into() }
+        Self {
+            home: home.into(),
+            effort: None,
+        }
     }
 
-    async fn ready(&self, model: &str) -> Result<(Arc<OpenAiClient>, u64), LlmError> {
+    pub fn with_effort(mut self, level: Option<String>) -> Self {
+        self.effort = level;
+        self
+    }
+
+    fn chat(&self, (address, key): &(String, String)) -> OpenAiClient {
+        OpenAiClient::new(address, Arc::new(key.clone()))
+            .with_effort(self.effort.clone())
+            .with_thought_returned()
+    }
+
+    async fn ready(&self, model: &str) -> Result<(OpenAiClient, u64), LlmError> {
         let models = store::models(&self.home);
         if models.is_empty() {
             return Err(LlmError::Request(NO_MODEL.into()));
@@ -74,7 +90,7 @@ impl BuiltInClient {
         let mut running = RUNNING.lock().await;
         if let Some(now) = running.as_mut().filter(|now| now.file == file) {
             if matches!(now.process.try_wait(), Ok(None)) {
-                return Ok((now.chat.clone(), now.context));
+                return Ok((self.chat(&now.chat), now.context));
             }
         }
         // The one before makes room first.
@@ -83,7 +99,7 @@ impl BuiltInClient {
         let now = start(&engine, file, &log)
             .await
             .map_err(LlmError::Request)?;
-        let ready = (now.chat.clone(), now.context);
+        let ready = (self.chat(&now.chat), now.context);
         *running = Some(now);
         Ok(ready)
     }
@@ -138,15 +154,10 @@ async fn start(engine: &Path, file: PathBuf, log: &Path) -> Result<Running, Stri
         .spawn()
         .map_err(failed)?;
     let address = format!("http://127.0.0.1:{port}");
-    let chat = OpenAiClient::new(
-        format!("{address}/v1/chat/completions"),
-        Arc::new(key.clone()),
-    )
-    .with_thought_returned();
     let mut running = Running {
         file,
         process,
-        chat: Arc::new(chat),
+        chat: (format!("{address}/v1/chat/completions"), key.clone()),
         context: 0,
     };
     let http = reqwest::Client::builder()
