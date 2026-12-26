@@ -47,9 +47,15 @@ const MODES: [(&str, PermissionMode); 4] = [
 /// Work done outside the main loop.
 enum Background {
     Models(String, String, Result<Vec<(String, String)>, String>),
-    LoginCode { code: String, url: String },
+    LoginCode {
+        code: String,
+        url: String,
+    },
     LoginPage(String),
     LoginDone(Result<String, String>),
+    /// The request to answer, and what came of it.
+    Local(Value, Result<crate::local::Done, String>),
+    LocalProgress(u64),
 }
 
 /// An approval the editor is showing.
@@ -216,6 +222,17 @@ impl Server {
                 if let Err(refusal) = self.prompt(id, params) {
                     respond(id, Err(refusal));
                 }
+            }
+            "_harxes/local" => {
+                let argument = params["argument"].as_str().unwrap_or_default().to_string();
+                let (id, results) = (id.clone(), self.background.0.clone());
+                self.runtime.spawn(async move {
+                    let tell = |percent| {
+                        let _ = results.send(Background::LocalProgress(percent));
+                    };
+                    let done = crate::local::command(&argument, tell).await;
+                    let _ = results.send(Background::Local(id, done));
+                });
             }
             "authenticate" | "_harxes/login" => {
                 if let Err(refusal) = self.start_login(id, params) {
@@ -1151,6 +1168,15 @@ impl Server {
             Background::LoginPage(page) => crate::tui::open_in_browser(&page),
             Background::LoginCode { code, url } => {
                 notify("_harxes/login_code", json!({ "code": code, "url": url }));
+            }
+            Background::LocalProgress(percent) => {
+                notify("_harxes/local_progress", json!({ "percent": percent }));
+            }
+            Background::Local(id, done) => {
+                let done = done.map(
+                    |done| json!({ "text": done.text, "waits": done.waits, "model": done.model }),
+                );
+                respond(&id, done.map_err(|error| (BAD_PARAMS, error)));
             }
             Background::LoginDone(result) => {
                 let Some(login) = self.login.take() else {

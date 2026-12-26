@@ -926,10 +926,12 @@ impl DesktopApp {
     /// Startup errors and notices, floating under the header.
     pub(crate) fn render_notice(&mut self, ctx: &egui::Context) {
         let startup = self.startup_error.is_some();
-        let undo = self
-            .notice
-            .as_ref()
-            .is_some_and(|notice| notice.action.is_some());
+        let offered = self.notice.as_ref().and_then(|notice| {
+            Some(match notice.action.as_ref()? {
+                crate::NoticeAction::Restore(_) => "Undo",
+                crate::NoticeAction::Download => "Download",
+            })
+        });
         let text = self
             .startup_error
             .clone()
@@ -962,9 +964,9 @@ impl DesktopApp {
                                         .clicked();
                                 return;
                             }
-                            if undo {
+                            if let Some(offered) = offered {
                                 action =
-                                    widgets::button(ui, "Undo", Kind::Secondary, true).clicked();
+                                    widgets::button(ui, offered, Kind::Secondary, true).clicked();
                             }
                             dismiss = icon_button(ui, Icon::Close, 26.0, "Dismiss").clicked();
                         });

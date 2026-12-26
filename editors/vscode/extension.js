@@ -301,6 +301,8 @@ class Harxes {
       if (question) this.forget(question);
     } else if (method === '_harxes/mcp_waiting') {
       this.askAboutServers(params.sessionId);
+    } else if (method === '_harxes/local_progress') {
+      this.downloading?.(params.percent);
     } else if (method === '_harxes/login_page') {
       vscode.env.openExternal(vscode.Uri.parse(params.url));
     } else if (method === '_harxes/login_code') {
@@ -776,6 +778,61 @@ class Harxes {
       detail: `${detail}\n\nIts hooks and servers run on your computer outside the sandbox. Only install it if you trust it.`,
     }, 'Install');
     if (choice === 'Install') this.record(chat, { type: 'note', text: (await ask('allow')).text });
+  }
+
+  // ---- Models on this computer ----
+
+  async localModels() {
+    const chat = this.chat;
+    const agent = await this.open(chat);
+    const ask = (argument) => agent.request('_harxes/local', { argument });
+    const get = { label: '$(cloud-download) Get a model from Hugging Face' };
+    const add = { label: '$(file-add) Use a .gguf file you have' };
+    const { text } = await ask('list');
+    const have = [...text.matchAll(/^- \*\*(.+?)\*\*, (.+)$/gm)];
+    const items = [...have.map(([, name, size]) => ({ label: `$(device-desktop) ${name}`, description: size, name })), get, add];
+    const item = await vscode.window.showQuickPick(items, {
+      title: 'Models on this computer', placeHolder: 'They work offline, without a key or another program',
+    });
+    if (!item) return;
+    if (item.name) return this.useLocal(chat, item.name);
+    if (item === add) {
+      const files = await vscode.window.showOpenDialog({ filters: { Models: ['gguf'] }, openLabel: 'Use this model' });
+      if (!files?.length) return;
+      const done = await ask(`add ${files[0].fsPath}`);
+      if (done.model) return this.useLocal(chat, done.model);
+      return this.offerDownload(chat, ask, await ask('setup'));
+    }
+    const name = await vscode.window.showInputBox({
+      title: 'Which model?', value: 'ggml-org/gpt-oss-20b-GGUF', ignoreFocusOut: true,
+      prompt: 'OWNER/NAME on huggingface.co. You see its size before anything is downloaded.',
+    });
+    if (name?.trim()) await this.offerDownload(chat, ask, await ask(`get ${name.trim()}`));
+  }
+
+  async offerDownload(chat, ask, offer) {
+    const detail = offer.text.replace(/\*\*|`/g, '');
+    const choice = await vscode.window.showInformationMessage('Download this?', { modal: true, detail }, 'Download');
+    if (choice !== 'Download') return;
+    const how = { location: vscode.ProgressLocation.Notification, title: 'Downloading' };
+    const done = await vscode.window.withProgress(how, (progress) => {
+      let last = 0;
+      this.downloading = (percent) => {
+        progress.report({ message: `${percent}%`, increment: percent - last });
+        last = percent;
+      };
+      return ask('yes').finally(() => { this.downloading = undefined; });
+    });
+    if (done.model) return this.useLocal(chat, done.model);
+    this.record(chat, { type: 'note', text: done.text });
+  }
+
+  async useLocal(chat, model) {
+    if (!(await this.useProvider(chat, 'local'))) return;
+    const agent = await this.open(chat);
+    const params = { sessionId: chat.id, configId: 'model', value: model };
+    chat.options = (await agent.request('session/set_config_option', params)).configOptions;
+    this.connected(model);
   }
 
   // ---- Plans ----
@@ -1313,6 +1370,7 @@ function activate(context) {
     command('harxes.connect', () => harxes.connect()),
     command('harxes.mcp', () => harxes.servers()),
     command('harxes.plugins', () => harxes.plugins()),
+    command('harxes.localModels', () => harxes.localModels()),
     command('harxes.plan.comment', (reply) => harxes.comment(reply)),
     command('harxes.plan.send', () => harxes.answerPlan(harxes.chat, false)),
     command('harxes.plan.go', () => harxes.answerPlan(harxes.chat, true)),

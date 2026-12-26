@@ -36,6 +36,7 @@
       { "command": "harxes.model", "title": "Choose Model", "category": "Harxes" },
       { "command": "harxes.mcp", "title": "MCP Servers", "category": "Harxes", "icon": "$(server-process)" },
       { "command": "harxes.plugins", "title": "Plugins", "category": "Harxes", "icon": "$(extensions)" },
+      { "command": "harxes.localModels", "title": "Models on This Computer", "category": "Harxes", "icon": "$(device-desktop)" },
       { "command": "harxes.plan.comment", "title": "Add Comment", "category": "Harxes", "enablement": "!commentIsEmpty" },
       { "command": "harxes.plan.send", "title": "Send Comments", "category": "Harxes", "icon": "$(comment-discussion)" },
       { "command": "harxes.plan.go", "title": "Build This Plan", "category": "Harxes", "icon": "$(play)" },
@@ -59,6 +60,7 @@
         { "command": "harxes.changes", "when": "view == harxes.chat", "group": "navigation@3" },
         { "command": "harxes.tab", "when": "view == harxes.chat", "group": "navigation@5" },
         { "command": "harxes.mcp", "when": "view == harxes.chat", "group": "settings" },
+        { "command": "harxes.localModels", "when": "view == harxes.chat", "group": "settings" },
         { "command": "harxes.plugins", "when": "view == harxes.chat", "group": "settings" }
       ],
       "editor/title": [

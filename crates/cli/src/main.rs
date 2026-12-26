@@ -9,6 +9,7 @@ mod chat;
 mod compose;
 #[allow(dead_code)]
 mod copilot;
+mod local;
 mod mcp;
 mod md;
 mod steps;
@@ -149,75 +150,26 @@ fn main() {
     }));
 }
 
-/// Show what would be downloaded, and fetch it once the user agrees.
-fn agreed(what: &harxes_infra_llm::store::Download, yes: bool) -> Result<(), String> {
-    println!("{}", what.describe());
-    if yes {
-        return Ok(());
-    }
-    eprint!("Download it? [y/N] ");
-    let mut line = String::new();
-    let _ = std::io::stdin().read_line(&mut line);
-    match line.trim() {
-        "y" | "Y" | "yes" => Ok(()),
-        _ => Err("nothing was downloaded".into()),
-    }
-}
-
 /// Manage the engine and the models of the provider `local`.
 fn run_local(words: &[String], yes: bool) -> Result<(), String> {
-    use harxes_infra_llm::store;
-    let home = compose::default_config_dir();
-    let home = std::path::Path::new(&home);
     let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
-    let progress = |total: u64| {
-        let shown = std::cell::Cell::new(0);
-        move |got: u64| {
-            let percent = got * 100 / total.max(1);
-            if percent > shown.get() {
-                shown.set(percent);
-                eprint!("\r{percent}% of {}", store::size(total));
-            }
-        }
+    let run = |argument: &str| {
+        let shown = |percent: u64| eprint!("\r{percent}% ");
+        runtime.block_on(local::command(argument, shown))
     };
-    let words: Vec<&str> = words.iter().map(String::as_str).collect();
-    match words[..] {
-        ["setup"] => {
-            let what = runtime.block_on(store::engine_download())?;
-            agreed(&what, yes)?;
-            runtime.block_on(store::fetch_engine(home, &what, progress(what.size)))?;
-            println!("\nThe engine is ready.");
-        }
-        ["get", repository, ref file @ ..] if file.len() < 2 => {
-            let file = file.first().copied();
-            let what = runtime.block_on(store::model_download(repository, file))?;
-            agreed(&what, yes)?;
-            let name = runtime.block_on(store::fetch_model(home, &what, progress(what.size)))?;
-            println!("\nUse it with: harxes-cli --provider local --model {name}");
-        }
-        ["add", file] => {
-            let name = store::add(home, std::path::Path::new(file))?;
-            println!("Use it with: harxes-cli --provider local --model {name}");
-        }
-        ["remove", name] => {
-            store::remove(home, name)?;
-            println!("Removed {name}.");
-        }
-        ["list"] => {
-            match store::engine(home) {
-                Some(engine) => println!("Engine: {}", engine.display()),
-                None => println!("Engine: missing, get it with `harxes-cli --local setup`"),
-            }
-            let models = store::models(home);
-            if models.is_empty() {
-                println!("No models yet.");
-            }
-            for (name, file) in models {
-                let bytes = std::fs::metadata(file).map_or(0, |file| file.len());
-                println!("{name}  {}", store::size(bytes));
+    let mut done = run(&words.join(" "))?;
+    println!("{}", done.text.replace("**", "").replace('`', ""));
+    if done.waits {
+        if !yes {
+            eprint!("Download? [y/N] ");
+            let mut line = String::new();
+            let _ = std::io::stdin().read_line(&mut line);
+            if !matches!(line.trim(), "y" | "Y" | "yes") {
+                return Err("nothing was downloaded".into());
             }
         }
-        _ => return Err("use setup, get OWNER/NAME [FILE], add FILE, list or remove NAME".into()),
+        done = run("yes")?;
+        println!("\n{}", done.text.replace('`', ""));
     }
     Ok(())
 }

@@ -457,6 +457,17 @@ fn a_plugin_is_shown_then_allowed_and_its_parts_work() {
     );
     let shown = editor.said();
     assert!(shown.contains("hello-from-start"), "{shown}");
+    let local = editor.call("_harxes/local", json!({ "argument": "list" }));
+    assert!(
+        local["result"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("No models"),
+        "{local}"
+    );
+    assert_eq!(local["result"]["waits"], false);
+    let refused = editor.call("_harxes/local", json!({ "argument": "yes" }));
+    assert!(refused["error"].is_object(), "{refused}");
     let turn = editor.prompt(&session, "finish-me");
     editor.reply(turn);
     let shown = editor.said();

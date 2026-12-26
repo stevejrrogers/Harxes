@@ -30,7 +30,7 @@ use login::{BrowserLogin, Prompt};
 use render::{Palette, View};
 
 /// Slash commands: name, what it does, whether it takes text.
-const COMMANDS: [(&str, &str, bool); 27] = [
+const COMMANDS: [(&str, &str, bool); 28] = [
     ("new", "Start a new chat", false),
     ("resume", "Open an earlier chat", false),
     ("rename", "Name this chat", true),
@@ -44,6 +44,11 @@ const COMMANDS: [(&str, &str, bool); 27] = [
     ("compact", "Summarize this chat to free up context", false),
     ("diff", "Show uncommitted changes", false),
     ("plugin", "Plugins; /plugin add owner/repo adds one", true),
+    (
+        "local",
+        "Models on this computer; /local get OWNER/NAME",
+        true,
+    ),
     ("mcp", "MCP servers; /mcp allow starts the project's", true),
     (
         "rewind",
@@ -95,6 +100,8 @@ enum Background {
     Changes(Option<Vec<FileChange>>),
     Login(LoginUpdate),
     Browser(BrowserLogin),
+    Local(Result<crate::local::Done, String>),
+    LocalProgress(u64),
 }
 
 /// A command's output, drawn after the message it followed.
@@ -507,6 +514,10 @@ impl App {
                 Background::Changes(changes) => self.show_changes(changes),
                 Background::Login(update) => self.login_update(update),
                 Background::Browser(update) => self.browser_update(update),
+                Background::LocalProgress(percent) => {
+                    self.toast(format!("Downloading: {percent}%"));
+                }
+                Background::Local(done) => self.local_done(done),
             }
         }
     }
@@ -655,6 +666,33 @@ impl App {
     fn save_config(&mut self, config: harxes_core_domain::ports::HarxesConfig) {
         if let Err(error) = self.config_store.save(&config) {
             self.report(Err(format!("Could not save settings: {error}")));
+        }
+    }
+
+    fn local_command(&mut self, argument: &str) {
+        let (argument, results) = (argument.to_string(), self.background_tx.clone());
+        self.runtime.spawn(async move {
+            let tell = |percent| {
+                let _ = results.send(Background::LocalProgress(percent));
+            };
+            let done = crate::local::command(&argument, tell).await;
+            let _ = results.send(Background::Local(done));
+        });
+    }
+
+    fn local_done(&mut self, done: Result<crate::local::Done, String>) {
+        let done = match done {
+            Ok(done) => done,
+            Err(error) => return self.report(Err(error)),
+        };
+        let mut text = done.text;
+        if done.waits {
+            text.push_str("\n\nType `/local yes` to download.");
+        }
+        self.note(NoteLine::Markdown(text));
+        if let Some(model) = done.model.filter(|_| !self.chat.busy()) {
+            self.set_provider("local");
+            self.set_model(&model);
         }
     }
 
@@ -832,6 +870,7 @@ impl App {
                 );
                 self.note(NoteLine::Markdown(text));
             }
+            "local" => self.local_command(argument),
             "mcp" => {
                 let text = self.chat.mcp_command(argument);
                 self.note(NoteLine::Markdown(text));

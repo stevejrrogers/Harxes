@@ -22,8 +22,8 @@ const CONTEXT: &str = "32768";
 const PATIENCE: Duration = Duration::from_secs(300);
 
 pub const NO_ENGINE: &str =
-    "the engine for models on this computer is missing; get it with `harxes-cli --local setup`";
-pub const NO_MODEL: &str = "there is no model on this computer yet; get one with `harxes-cli --local get OWNER/NAME`, or take in a file with `harxes-cli --local add FILE`";
+    "the engine for models on this computer is missing; get it with /local setup, or `harxes-cli --local setup`";
+pub const NO_MODEL: &str = "there is no model on this computer yet; get one with /local get OWNER/NAME, such as ggml-org/gpt-oss-20b-GGUF (12 GB), or take in a file with /local add FILE. On the command line it is `harxes-cli --local`";
 
 struct Running {
     file: PathBuf,

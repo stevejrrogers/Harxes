@@ -313,10 +313,8 @@ impl DesktopApp {
         if widgets::button(ui, "Work offline on this computer", Kind::Secondary, true).clicked() {
             match compose::running_local() {
                 Some(id) => self.use_provider(id),
-                None => self.say(
-                    "There is no model on this computer yet. In a terminal, run `harxes-cli --local setup`, \
-                     then `harxes-cli --local get OWNER/NAME`.",
-                ),
+                // What it is and how large is shown before anything is fetched.
+                None => self.local_command("get ggml-org/gpt-oss-20b-GGUF"),
             }
         }
         ui.add_space(2.0);

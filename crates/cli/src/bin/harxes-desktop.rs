@@ -8,6 +8,8 @@ mod compose;
 #[allow(dead_code)]
 #[path = "../copilot.rs"]
 mod copilot;
+#[path = "../local.rs"]
+mod local;
 #[path = "../desktop/markdown.rs"]
 mod markdown;
 #[path = "../mcp.rs"]
@@ -63,6 +65,8 @@ enum Background {
     Models(String, Result<Vec<(String, String)>, String>),
     Changes(PathBuf, Option<Vec<FileChange>>),
     Files(PathBuf, Vec<String>),
+    Local(Result<local::Done, String>),
+    LocalProgress(u64),
 }
 
 enum Models {
@@ -73,6 +77,8 @@ enum Models {
 
 enum NoticeAction {
     Restore(String),
+    /// Fetch what `/local` has offered.
+    Download,
 }
 
 struct Notice {
@@ -81,12 +87,17 @@ struct Notice {
 }
 
 /// Built-in slash commands: name, what it does, whether it takes text.
-const COMMANDS: [(&str, &str, bool); 14] = [
+const COMMANDS: [(&str, &str, bool); 15] = [
     ("new", "Start a new chat", false),
     ("plan", "Plan first: explore without editing", true),
     ("compact", "Summarize this chat to free up context", false),
     ("undo", "Take back your last message", false),
     ("plugin", "Plugins; /plugin add owner/repo adds one", true),
+    (
+        "local",
+        "Models on this computer; /local get OWNER/NAME",
+        true,
+    ),
     ("mcp", "MCP servers; /mcp allow starts the project's", true),
     (
         "rewind",
@@ -347,6 +358,32 @@ impl DesktopApp {
         });
     }
 
+    fn local_command(&mut self, argument: &str) {
+        let (argument, results) = (argument.to_string(), self.background_tx.clone());
+        self.runtime.spawn(async move {
+            let tell = |percent| {
+                let _ = results.send(Background::LocalProgress(percent));
+            };
+            let done = local::command(&argument, tell).await;
+            let _ = results.send(Background::Local(done));
+        });
+    }
+
+    fn local_done(&mut self, done: Result<local::Done, String>) {
+        let done = match done {
+            Ok(done) => done,
+            Err(error) => return self.say(error),
+        };
+        self.notice = Some(Notice {
+            text: done.text.replace("**", "").replace('`', ""),
+            action: done.waits.then_some(NoticeAction::Download),
+        });
+        if let Some(model) = done.model.filter(|_| !self.chat.busy()) {
+            self.use_provider("local");
+            self.set_model(&model);
+        }
+    }
+
     fn set_model(&mut self, model: &str) {
         self.chat.model = model.to_string();
         let (provider, model) = (self.chat.provider_id.clone(), model.to_string());
@@ -376,6 +413,10 @@ impl DesktopApp {
                     };
                     self.models.insert(provider, models);
                 }
+                Background::LocalProgress(percent) => {
+                    self.say(format!("Downloading: {percent}%"));
+                }
+                Background::Local(done) => self.local_done(done),
                 Background::Changes(root, changes) if current(&root) => self.changes = changes,
                 Background::Files(root, files) if current(&root) => {
                     self.files = Some((root, files));
@@ -515,15 +556,15 @@ impl DesktopApp {
     }
 
     fn run_notice_action(&mut self) {
-        if let Some(Notice {
-            action: Some(NoticeAction::Restore(id)),
-            ..
-        }) = self.notice.take()
-        {
-            if let Err(error) = self.session_store.restore(&id) {
-                self.say(format!("Could not restore the chat: {error}"));
+        match self.notice.take().and_then(|notice| notice.action) {
+            Some(NoticeAction::Restore(id)) => {
+                if let Err(error) = self.session_store.restore(&id) {
+                    self.say(format!("Could not restore the chat: {error}"));
+                }
+                self.refresh_sessions();
             }
-            self.refresh_sessions();
+            Some(NoticeAction::Download) => self.local_command("yes"),
+            None => {}
         }
     }
 
@@ -783,6 +824,7 @@ impl DesktopApp {
                 );
                 self.say(text.replace("**", "").replace('`', ""));
             }
+            "local" => self.local_command(argument),
             "mcp" => {
                 let text = self.chat.mcp_command(argument);
                 self.say(text.replace("**", "").replace('`', ""));

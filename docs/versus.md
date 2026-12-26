@@ -35,7 +35,7 @@ Phía Harxes là những gì có test.
 **Đúng 2/5, trung bình 54,8 giây**, ngang khi qua LM Studio (2/5, 59,6 giây) với cùng file model 4B.
 
 - Đạt: `fix-pagination` 27,6 giây, `fix-far-cause` 83,2 giây. Hỏng: `feature-durations` quá 110 giây, `refactor-move` quên import lại, `care-only-what-was-asked` xoá mất một ghi chú.
-- Bộ chạy khi đo là `llama-server` có sẵn trong Ollama, chỉ định qua `HARXES_LLAMA_SERVER`. Bản mà `--local setup` tải về **chưa thử**.
+- Bộ chạy khi đo là `llama-server` có sẵn trong Ollama, chỉ định qua `HARXES_LLAMA_SERVER`. Bản mà `--local setup` tải về (b13718) đã thử sau đó: chạy được, đúng 2/2 việc (`fix-pagination` 41,4 giây, `care-only-what-was-asked` 13,6 giây).
 - Harxes thoát hay bị `kill -9` thì bộ chạy đều tắt theo.
 - Kết quả thô: `bench/results/2026-12-26-offline-own-engine.jsonl`.
 

@@ -194,7 +194,8 @@ fn pick_model(list: &Value, repository: &str, file: Option<&str>) -> Result<Down
             let path = one["path"].as_str()?;
             let name = plain_name(path.rsplit('/').next()?)?;
             // Not a model of its own, or only a part of one.
-            let part = name.contains("mmproj") || name.contains("-of-0");
+            const HELPERS: [&str; 5] = ["mmproj", "-of-0", "eagle", "dflash", "mtp-"];
+            let part = HELPERS.iter().any(|kind| name.contains(kind));
             (name.ends_with(".gguf") && !part).then_some(())?;
             Some(Download {
                 url: format!("{MODELS}/{repository}/resolve/main/{path}"),
@@ -213,14 +214,17 @@ fn pick_model(list: &Value, repository: &str, file: Option<&str>) -> Result<Down
     if files.is_empty() {
         return Err(format!("{repository} has no GGUF model file"));
     }
-    let wanted = file.unwrap_or("Q4_K_M").to_lowercase();
-    let matching = |one: &&Download| one.name.to_lowercase().contains(&wanted);
-    let mut matching = files.iter().filter(matching);
-    match (matching.next(), matching.next()) {
-        (Some(one), None) => Ok(one.clone()),
-        (None, _) if files.len() == 1 && file.is_none() => Ok(files[0].clone()),
-        _ => Err(format!("choose one of its files:\n{}", names())),
-    }
+    // The usual balance of size and quality comes first.
+    let usual = ["q4_k_m", "q4_k_s", "q4_k_xl", ".gguf"].map(String::from);
+    let wanted = file.map_or(usual.to_vec(), |file| vec![file.to_lowercase()]);
+    let only = wanted.iter().find_map(|wanted| {
+        let matching = |one: &&Download| one.name.to_lowercase().contains(wanted.as_str());
+        let mut matching = files.iter().filter(matching);
+        let first = matching.next()?;
+        matching.next().is_none().then_some(first)
+    });
+    let ask = || format!("add which of its files you want:\n{}", names());
+    only.cloned().ok_or_else(ask)
 }
 
 /// A file name that cannot lead to another folder.
