@@ -52,6 +52,8 @@ struct ApiMessage<'a> {
     tool_calls: Vec<RequestToolCall<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_call_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_content: Option<String>,
 }
 
 /// Build the OpenAI wire representation of a domain message.
@@ -62,6 +64,7 @@ fn to_api_message(m: &Message) -> ApiMessage<'_> {
             content: Some(m.content.as_str().into()),
             tool_calls: vec![],
             tool_call_id: None,
+            reasoning_content: None,
         },
         Role::User => ApiMessage {
             role: "user",
@@ -72,12 +75,14 @@ fn to_api_message(m: &Message) -> ApiMessage<'_> {
             }),
             tool_calls: vec![],
             tool_call_id: None,
+            reasoning_content: None,
         },
         Role::Tool => ApiMessage {
             role: "tool",
             content: Some(m.content.as_str().into()),
             tool_calls: vec![],
             tool_call_id: m.tool_call_id.as_deref(),
+            reasoning_content: None,
         },
         Role::Assistant if !m.tool_calls.is_empty() => {
             let calls = m
@@ -103,6 +108,7 @@ fn to_api_message(m: &Message) -> ApiMessage<'_> {
                 content,
                 tool_calls: calls,
                 tool_call_id: None,
+                reasoning_content: m.reasoning.as_deref().and_then(kept_thought),
             }
         }
         Role::Assistant => ApiMessage {
@@ -110,8 +116,20 @@ fn to_api_message(m: &Message) -> ApiMessage<'_> {
             content: Some(m.content.as_str().into()),
             tool_calls: vec![],
             tool_call_id: None,
+            reasoning_content: None,
         },
     }
+}
+
+/// The thinking behind a step, for servers that want it back.
+fn keep_thought(thought: &str) -> Option<String> {
+    let thought = thought.trim();
+    (!thought.is_empty()).then(|| serde_json::json!({ "chat_thought": thought }).to_string())
+}
+
+fn kept_thought(kept: &str) -> Option<String> {
+    let kept: Value = serde_json::from_str(kept).ok()?;
+    kept.get("chat_thought")?.as_str().map(str::to_string)
 }
 
 /// Text and images as one message body.
@@ -150,6 +168,7 @@ fn to_api_messages(messages: &[Message]) -> Vec<ApiMessage<'_>> {
                 )),
                 tool_calls: vec![],
                 tool_call_id: None,
+                reasoning_content: None,
             });
             images.clear();
         }
@@ -267,6 +286,10 @@ fn process_stream_event(
     let value: Value = serde_json::from_str(data)
         .map_err(|error| LlmError::Request(format!("invalid OpenAI stream event: {error}")))?;
 
+    if let Some(reason) = value.pointer("/error/message").and_then(Value::as_str) {
+        return Err(LlmError::Request(format!("the reply failed: {reason}")));
+    }
+
     if let Some(tokens) = value.get("usage") {
         *usage = Some(token_usage(tokens));
     }
@@ -371,6 +394,8 @@ pub struct OpenAiClient {
     base_url: String,
     api_key: Arc<dyn ApiKeyPort>,
     effort: super::Effort,
+    /// Whether the model gets its own thinking back between tool calls.
+    returns_thought: bool,
 }
 
 impl OpenAiClient {
@@ -386,8 +411,30 @@ impl OpenAiClient {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             api_key,
             effort: Default::default(),
+            returns_thought: false,
         }
     }
+
+    /// For our own engine; other services may refuse the field.
+    pub fn with_thought_returned(mut self) -> Self {
+        self.returns_thought = true;
+        self
+    }
+
+    fn api_messages<'a>(&self, messages: &'a [Message]) -> Vec<ApiMessage<'a>> {
+        let mut messages = to_api_messages(messages);
+        if !self.returns_thought {
+            for message in &mut messages {
+                message.reasoning_content = None;
+            }
+        }
+        messages
+    }
+
+    fn thought(&self, thought: &str) -> Option<String> {
+        keep_thought(thought).filter(|_| self.returns_thought)
+    }
+
     pub fn with_effort(mut self, level: Option<String>) -> Self {
         // Chat Completions has no level above `xhigh`.
         let level = level.map(|level| match level.as_str() {
@@ -449,7 +496,7 @@ impl LlmPort for OpenAiClient {
         tools: &[harxes_core_domain::domain::value_objects::ToolSpec],
         temperature: Option<f64>,
     ) -> Result<AgentResponse, LlmError> {
-        let api_messages = to_api_messages(messages);
+        let api_messages = self.api_messages(messages);
         let body = RequestBody {
             model: model_id,
             messages: api_messages,
@@ -477,11 +524,10 @@ impl LlmPort for OpenAiClient {
                     ));
                 }
                 let mut content = choice.message.content.unwrap_or_default();
+                let reasoning = choice.message.reasoning_content;
+                let reasoning = reasoning.or(choice.message.reasoning).unwrap_or_default();
                 if content.trim().is_empty() && choice.message.tool_calls.is_empty() {
-                    let reasoning = choice.message.reasoning_content;
-                    if let Some(text) = reasoning.or(choice.message.reasoning) {
-                        content = answer_from_reasoning(&text);
-                    }
+                    content = answer_from_reasoning(&reasoning);
                 }
                 let tool_calls = choice
                     .message
@@ -496,7 +542,7 @@ impl LlmPort for OpenAiClient {
                 Ok(AgentResponse {
                     content,
                     usage: token_usage(&rb.usage),
-                    reasoning: None,
+                    reasoning: self.thought(&reasoning),
                     tool_calls,
                 })
             }
@@ -517,7 +563,7 @@ impl LlmPort for OpenAiClient {
     ) -> Result<AgentResponse, LlmError> {
         let body = RequestBody {
             model: model_id,
-            messages: to_api_messages(messages),
+            messages: self.api_messages(messages),
             temperature,
             tools: build_tools(tools),
             stream: true,
@@ -583,7 +629,7 @@ impl LlmPort for OpenAiClient {
             content,
             usage,
             tool_calls,
-            reasoning: None,
+            reasoning: self.thought(&reasoning),
         })
     }
 }
@@ -593,6 +639,42 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn thinking_goes_back_only_where_it_is_wanted() {
+        let call = ToolCall {
+            id: "c".into(),
+            name: "Read".into(),
+            arguments: "{}".into(),
+        };
+        let client = || OpenAiClient::new("http://x/v1/chat/completions", Arc::new(String::new()));
+        let ours = client().with_thought_returned();
+        assert_eq!(client().thought("look first"), None);
+        let step = [
+            Message::assistant_with_tools(vec![call]).with_reasoning(ours.thought("look first"))
+        ];
+        let sent =
+            |client: &OpenAiClient| serde_json::to_value(client.api_messages(&step)).unwrap();
+        assert_eq!(sent(&ours)[0]["reasoning_content"], "look first");
+        assert!(sent(&client())[0].get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn an_error_within_the_stream_is_told() {
+        let ignore: TextDeltaSink = Arc::new(|_| {});
+        let event = r#"{"error":{"code":500,"message":"out of memory"}}"#;
+        let (mut text, mut thought) = (String::new(), String::new());
+        let (mut calls, mut usage) = (BTreeMap::new(), None);
+        let read = process_stream_event(
+            event,
+            &mut text,
+            &mut thought,
+            &mut calls,
+            &mut usage,
+            &ignore,
+        );
+        assert!(read.unwrap_err().to_string().contains("out of memory"));
+    }
 
     #[tokio::test]
     async fn an_answer_given_only_as_reasoning_is_kept() {

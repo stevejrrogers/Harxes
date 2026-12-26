@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -140,7 +141,8 @@ async fn start(engine: &Path, file: PathBuf, log: &Path) -> Result<Running, Stri
     let chat = OpenAiClient::new(
         format!("{address}/v1/chat/completions"),
         Arc::new(key.clone()),
-    );
+    )
+    .with_thought_returned();
     let mut running = Running {
         file,
         process,
@@ -193,6 +195,15 @@ fn reason(log: &Path) -> String {
     line.chars().take(300).collect()
 }
 
+/// How often to ask in all when a reply cannot be read.
+const TRIES: u32 = 4;
+
+/// Small models now and then break their own format, and the engine then
+/// refuses the whole reply. Asked again they word it anew.
+fn garbled(error: &LlmError) -> bool {
+    error.to_string().contains("does not match the expected")
+}
+
 fn free(mut reply: AgentResponse) -> AgentResponse {
     reply.usage.billed_nano_usd = Some(0);
     reply
@@ -222,9 +233,14 @@ impl LlmPort for BuiltInClient {
         temperature: Option<f64>,
     ) -> Result<AgentResponse, LlmError> {
         let (chat, _) = self.ready(model_id).await?;
-        chat.generate(provider, model_id, messages, tools, temperature)
-            .await
-            .map(free)
+        let mut tries = 1;
+        loop {
+            let reply = chat.generate(provider, model_id, messages, tools, temperature);
+            match reply.await {
+                Err(error) if garbled(&error) && tries < TRIES => tries += 1,
+                reply => return reply.map(free),
+            }
+        }
     }
 
     async fn generate_stream(
@@ -237,9 +253,27 @@ impl LlmPort for BuiltInClient {
         on_delta: TextDeltaSink,
     ) -> Result<AgentResponse, LlmError> {
         let (chat, _) = self.ready(model_id).await?;
-        chat.generate_stream(provider, model_id, messages, tools, temperature, on_delta)
-            .await
-            .map(free)
+        let shown = Arc::new(AtomicBool::new(false));
+        let mark = shown.clone();
+        let on_delta: TextDeltaSink = Arc::new(move |text| {
+            mark.store(true, Ordering::Relaxed);
+            on_delta(text);
+        });
+        let mut tries = 1;
+        loop {
+            let on_delta = on_delta.clone();
+            let reply =
+                chat.generate_stream(provider, model_id, messages, tools, temperature, on_delta);
+            match reply.await {
+                // Text the user has seen would come twice.
+                Err(error)
+                    if garbled(&error) && tries < TRIES && !shown.load(Ordering::Relaxed) =>
+                {
+                    tries += 1;
+                }
+                reply => return reply.map(free),
+            }
+        }
     }
 }
 

@@ -34,7 +34,9 @@ pub(crate) async fn checked(
     }
     let limited = rate_limited(&response);
     let status = status.as_u16();
-    let body = if matches!(status, 500..) {
+    // Our own engine tells what went wrong.
+    let own = provider.as_str() == "local" && status == 500;
+    let body = if matches!(status, 500..) && !own {
         String::new()
     } else {
         response.text().await.unwrap_or_default()
@@ -50,6 +52,7 @@ pub(crate) async fn checked(
         401 | 403 => Err(LlmError::Auth {
             provider: provider.clone(),
         }),
+        500 if own => Err(LlmError::Request(refusal(status, &body))),
         status @ 500.. => Err(LlmError::Http { status }),
         status => Err(LlmError::Request(refusal(status, &body))),
     }

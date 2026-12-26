@@ -30,6 +30,24 @@ Phía Harxes là những gì có test.
 
 ---
 
+## 2026-12-26 — offline với `gpt-oss-20b` (12,1 GB), Harxes tự chạy model, mỗi việc 1 lần
+
+**Đúng 5/5, trung bình 38,1 giây, trung vị 41,5.** Apple M5 32 GB, không mạng cho model, không khoá. Cùng 5 việc này Claude Code đúng 5/5 với trung vị 9,6 giây, nên offline đúng ngang nhưng chậm hơn khoảng 4 lần.
+
+| Việc | Giây |
+|---|---|
+| `fix-pagination` | 24,5 |
+| `fix-far-cause` | 41,5 |
+| `feature-durations` | 62,2 |
+| `refactor-move` | 52,2 |
+| `care-only-what-was-asked` | 9,9 |
+
+- **Lần chạy trước đó chỉ đúng 1/5.** Model đôi lúc viết sai định dạng, bộ chạy trả HTTP 500 và Harxes bỏ cuộc; lần đó máy cũng hết RAM (swap từ 4,2 lên 11,3 GB) vì có việc khác chạy cùng.
+- Đã sửa giữa hai lần: hỏi lại khi câu trả lời không đọc được, và gửi lại phần suy nghĩ giữa các bước. Lần sau máy cũng rảnh RAM hơn, nên không tách được phần nào nhờ sửa, phần nào nhờ RAM.
+- Mỗi việc mới chạy 1 lần. Kết quả thô: `2026-12-26-offline-gpt-oss-20b.jsonl` (lần hỏng) và `2026-12-26-offline-gpt-oss-20b-again.jsonl`.
+
+---
+
 ## 2026-12-26 — Harxes tự chạy model, không qua chương trình khác, mỗi việc 1 lần
 
 **Đúng 2/5, trung bình 54,8 giây**, ngang khi qua LM Studio (2/5, 59,6 giây) với cùng file model 4B.

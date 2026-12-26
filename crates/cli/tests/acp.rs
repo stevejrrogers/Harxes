@@ -149,8 +149,17 @@ impl Editor {
 
     fn until(&mut self, wanted: impl Fn(&Value) -> bool) -> Value {
         loop {
-            let next = self.output.recv_timeout(Duration::from_secs(20));
-            let message = next.unwrap_or_else(|_| panic!("no answer; seen: {:#?}", self.seen));
+            // The system checks a new build when it first starts, one after the
+            // other, which takes long when a whole test run was just built.
+            let patience = if self.next == 1 { 120 } else { 20 };
+            let started = std::time::Instant::now();
+            let next = self.output.recv_timeout(Duration::from_secs(patience));
+            let message = next.unwrap_or_else(|_| {
+                panic!("no answer to request {}; seen: {:#?}", self.next, self.seen)
+            });
+            if started.elapsed().as_secs() >= 5 {
+                eprintln!("request {} took {:?}", self.next, started.elapsed());
+            }
             if wanted(&message) {
                 return message;
             }
