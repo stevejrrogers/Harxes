@@ -18,7 +18,7 @@ from tasks import TASKS
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 # Files the agents themselves add to a project.
-OWN = (".harxes", ".claude", ".git", "__pycache__", "AGENTS.md", "CLAUDE.md")
+OWN = (".harxes", ".claude", ".git", "__pycache__")
 
 
 def digests(folder):

@@ -967,7 +967,9 @@ impl AgentLoop {
             // Feed tool calls + results back into the transcript. Calls that
             // only look run together; one that may change something waits for
             // those before it, so an edit and its test can come in one step.
-            let mut step = Message::assistant_with_tools(resp.tool_calls.clone());
+            use harxes_core_domain::domain::services::tool_protocol::{with_follow_ups, FOLLOW_UP};
+            let tool_calls = with_follow_ups(resp.tool_calls);
+            let mut step = Message::assistant_with_tools(tool_calls.clone());
             step.content = resp.content.clone();
             step.reasoning = resp.reasoning.clone();
             self.publish(&step);
@@ -981,10 +983,16 @@ impl AgentLoop {
                     None => matches!(call.name.as_str(), "Fetch" | "WebSearch"),
                 }
             };
-            for calls in resp
-                .tool_calls
-                .chunk_by(|one, next| looks(one) && looks(next))
-            {
+            for calls in tool_calls.chunk_by(|one, next| looks(one) && looks(next)) {
+                // A check of a change that was not made would mislead.
+                let edited = |message: &Message| message.content.contains(" applied to ");
+                if calls[0].id.ends_with(FOLLOW_UP) && !transcript.last().is_some_and(edited) {
+                    let text = "not run: the change before it was not made";
+                    let message = Message::tool_result(calls[0].id.clone(), text);
+                    self.publish(&message);
+                    transcript.push(message);
+                    continue;
+                }
                 let outputs = futures_util::future::join_all(calls.iter().map(|call| async move {
                     let output = self.execute_call(provider_id, model, call).await;
                     let text = harxes_core_domain::domain::services::tool_protocol::clip_output(
@@ -1563,6 +1571,46 @@ mod tests {
             .unwrap();
         let log = shell.0.lock().unwrap().clone();
         assert_eq!(log, ["start one", "end one", "start two", "end two"]);
+    }
+
+    #[tokio::test]
+    async fn an_edit_runs_its_check_only_when_it_was_made() {
+        let edit = |id: &str, old: &str| ToolCall {
+            id: id.into(),
+            name: "Edit".into(),
+            arguments: serde_json::json!({
+                "path": "a.txt", "old_string": old, "new_string": "x", "then": "make test"
+            })
+            .to_string(),
+        };
+        let script = vec![
+            AgentResponse {
+                content: String::new(),
+                usage: Default::default(),
+                reasoning: None,
+                tool_calls: vec![edit("good", "read"), edit("bad", "missing")],
+            },
+            AgentResponse::text("done", Default::default()),
+        ];
+        let mut a = agent(script);
+        a.require_write_approval = false;
+        a.require_bash_approval = false;
+        use crate::ports::AgentPort;
+        let pid = ProviderId::new("x").unwrap();
+        let go = Message::new(Role::User, "go");
+        let done = AgentPort::continue_chat(&a, &pid, "m", &[], &go, &LoopLimits::default())
+            .await
+            .unwrap();
+        let calls = &done.transcript[1].tool_calls;
+        let names: Vec<_> = calls.iter().map(|call| call.name.as_str()).collect();
+        assert_eq!(names, ["Edit", "Bash", "Edit", "Bash"]);
+        assert!(!calls[0].arguments.contains("then"));
+        assert!(calls[1].arguments.contains("make test"));
+        let said: Vec<_> = done.transcript[2..6].iter().map(|m| &m.content).collect();
+        assert!(said[0].contains("applied"), "{said:?}");
+        assert!(!said[1].contains("not run"), "{said:?}");
+        assert!(said[2].contains("edit error"), "{said:?}");
+        assert!(said[3].contains("not run"), "{said:?}");
     }
 
     #[tokio::test]

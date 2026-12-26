@@ -185,14 +185,18 @@ fn input_items(messages: &[Message], replay: bool, grouped: bool) -> Vec<Value> 
                 "output": content(&message.content, &message.images),
             })),
             Role::Assistant => {
-                if let Some(own) = replay_items(message).filter(|_| replay) {
-                    items.extend(own);
-                    continue;
-                }
-                if !message.content.is_empty() {
+                let own = replay_items(message).filter(|_| replay);
+                let replayed = own.is_some();
+                let own = own.unwrap_or_default();
+                // Calls the app added have to be told as well.
+                let known = |id: &str| own.iter().any(|item| item["call_id"] == id);
+                let calls = message.tool_calls.iter();
+                let calls: Vec<_> = calls.filter(|call| !known(&call.id)).collect();
+                items.extend(own);
+                if !replayed && !message.content.is_empty() {
                     items.push(json!({ "role": "assistant", "content": message.content }));
                 }
-                items.extend(message.tool_calls.iter().map(|call| {
+                items.extend(calls.into_iter().map(|call| {
                     let mut item = json!({
                         "type": "function_call",
                         "call_id": call.id,
@@ -400,6 +404,17 @@ mod tests {
         let sent = input_items(&history, true, false);
         assert_eq!(sent[..3], items.as_array().unwrap()[..]);
         assert_eq!(sent[3]["type"], "function_call_output");
+        // A call the app added is told along with the reply's own.
+        let mut more = history.clone();
+        more[0].tool_calls.push(ToolCall {
+            id: "call_1-then".into(),
+            name: "Bash".into(),
+            arguments: "{}".into(),
+        });
+        let sent = input_items(&more, true, true);
+        assert_eq!(sent[3]["call_id"], "call_1-then");
+        assert_eq!(sent[3]["namespace"], "harxes_workspace");
+        assert_eq!(sent.len(), 5);
         // Without the reasoning, the same step is built from its parts.
         let plain = input_items(&history, false, false);
         assert_eq!(plain[0], json!({"role":"assistant","content":"Looking."}));

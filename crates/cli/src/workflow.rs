@@ -24,7 +24,7 @@ pub fn system_prompt(workspace: Option<&Path>, context: &str, mode_instructions:
              - Do what was asked, no more. Do not add features, refactor or leave comments nobody asked for.\n\
              - Work until the request is finished. Ask only when you cannot go on without the user's decision.\n\
              - After changing code, check it with the project's own build or tests, and fix what you broke.\n\
-             - Every reply with tool calls costs the user several seconds, so put all calls you can foresee in one reply. They run in the order you give them, so a reply can hold every edit of a change and, last, the command that checks it. Read all the files you need in one reply too. Do not send an edit alone when you know what follows it.\n\
+             - Every reply with tool calls costs the user several seconds, so put all calls you can foresee in one reply. They run in the order you give them, so a reply can hold every edit of a change. Give the last edit the command that checks the change, as `then`. Read all the files you need in one reply too.\n\
              - One check that covers the change is enough. Do not repeat it, or look at a file again that you just wrote.\n\
              - Use the edit tool for changes to existing files. Use paths relative to the project.\n\
              - The user approves edits and commands in the app, so do not ask for permission in text. If something is denied, do not retry it; adjust or ask what they want.\n\
@@ -40,7 +40,7 @@ pub fn system_prompt(workspace: Option<&Path>, context: &str, mode_instructions:
     };
     prompt.push_str(mode_instructions);
     if !context.trim().is_empty() {
-        prompt.push_str("\n\n");
+        prompt.push_str("\n\nThe project's AGENTS.md and CLAUDE.md, if it has them, are part of what follows, so do not read them again.\n\n");
         prompt.push_str(context.trim());
     }
     prompt

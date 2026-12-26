@@ -3,7 +3,7 @@
 //! result back into the transcript. Keeps model-facing conventions out of the
 //! application usecase layer.
 
-use crate::domain::value_objects::ToolSpec;
+use crate::domain::value_objects::{ToolCall, ToolSpec};
 
 /// Identifiers of the tools the agent may invoke.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,7 +108,7 @@ pub enum TodoStatus {
     Completed,
 }
 
-pub const TODO_DESCRIPTION: &str = "Show the user a checklist of the steps for the current task. Use it for work with three or more steps: send the full list each time, keep exactly one item in_progress, and mark items completed as soon as they are done. Skip it for simple requests.";
+pub const TODO_DESCRIPTION: &str = "Show the user a checklist of the steps for the current task. Only for long work: several separate parts that take many minutes. Never for one fix, one feature or one refactoring. Send the full list each time, keep exactly one item in_progress, and always send it in the same reply as the calls that do the next part, never alone.";
 
 pub fn todo_parameters() -> serde_json::Value {
     serde_json::json!({
@@ -202,6 +202,40 @@ pub fn bash_parameters() -> serde_json::Value {
     })
 }
 
+/// Ends the id of a command that an edit asked for with `then`.
+pub const FOLLOW_UP: &str = "-then";
+
+/// The calls with each edit's `then` as a command of its own, so that it is
+/// shown, approved and confined like any other.
+pub fn with_follow_ups(calls: Vec<ToolCall>) -> Vec<ToolCall> {
+    let mut all = Vec::with_capacity(calls.len());
+    for mut call in calls {
+        let edits = matches!(
+            ToolId::parse(&call.name),
+            Some(ToolId::Edit | ToolId::Write)
+        );
+        let args = serde_json::from_str::<serde_json::Value>(&call.arguments).ok();
+        let mut args = args.filter(|args| edits && args.get("then").is_some());
+        let then = args
+            .as_mut()
+            .and_then(|args| args.as_object_mut()?.remove("then"));
+        if let Some(args) = args {
+            call.arguments = args.to_string();
+        }
+        let id = format!("{}{FOLLOW_UP}", call.id);
+        all.push(call);
+        let command = then.as_ref().and_then(|then| then.as_str());
+        if let Some(command) = command.filter(|command| !command.trim().is_empty()) {
+            all.push(ToolCall {
+                id,
+                name: ToolId::Bash.as_str().into(),
+                arguments: serde_json::json!({ "command": command }).to_string(),
+            });
+        }
+    }
+    all
+}
+
 /// The full set of tool specifications offered to the model.
 pub fn all_tool_specs() -> Vec<ToolSpec> {
     vec![
@@ -222,7 +256,8 @@ pub fn all_tool_specs() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
-                    "content": { "type": "string" }
+                    "content": { "type": "string" },
+                    "then": { "type": "string", "description": "Command to run once this change is made, such as its test. Give it with the last edit of a change: it saves the user a wait." }
                 },
                 "required": ["path", "content"],
                 "additionalProperties": false
@@ -251,7 +286,8 @@ pub fn all_tool_specs() -> Vec<ToolSpec> {
             "properties": {
                 "path": { "type": "string", "description": "Workspace-relative file path." },
                 "old_string": { "type": "string", "description": "Exact existing text to replace; must match once." },
-                "new_string": { "type": "string", "description": "Replacement text." }
+                "new_string": { "type": "string", "description": "Replacement text." },
+                "then": { "type": "string", "description": "Command to run once this change is made, such as its test. Give it with the last edit of a change: it saves the user a wait." }
             },
             "required": ["path", "old_string", "new_string"],
             "additionalProperties": false

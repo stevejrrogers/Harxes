@@ -115,8 +115,6 @@ fn main() {
     if cli.acp {
         return exit_on_error(acp::serve());
     }
-    // Create the standard agent-scoped project structure (AGENTS.md + .harxes/)
-    // that is shared with other AI agents, before any work begins.
     compose::ensure_project_scaffold();
     if let Some(prompt) = &cli.prompt {
         match compose::assemble(cli.provider.as_deref(), cli.base_url.as_deref()) {

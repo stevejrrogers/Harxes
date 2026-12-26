@@ -1,0 +1,5 @@
+{"agent": "harxes", "model": null, "task": "fix-pagination", "run": 1, "rate_limited": 0, "seconds": 27.2, "input_tokens": 18211, "output_tokens": 663, "cost_usd": null, "steps": 9, "error": null, "failure": null, "passed": true}
+{"agent": "harxes", "model": null, "task": "fix-far-cause", "run": 1, "rate_limited": 0, "seconds": 28.9, "input_tokens": 21250, "output_tokens": 853, "cost_usd": null, "steps": 9, "error": null, "failure": null, "passed": true}
+{"agent": "harxes", "model": null, "task": "feature-durations", "run": 1, "rate_limited": 0, "seconds": 30.8, "input_tokens": 18348, "output_tokens": 1017, "cost_usd": null, "steps": 8, "error": null, "failure": null, "passed": true}
+{"agent": "harxes", "model": null, "task": "refactor-move", "run": 1, "rate_limited": 0, "seconds": 18.3, "input_tokens": 9721, "output_tokens": 541, "cost_usd": null, "steps": 5, "error": null, "failure": null, "passed": true}
+{"agent": "harxes", "model": null, "task": "care-only-what-was-asked", "run": 1, "rate_limited": 0, "seconds": 31.7, "input_tokens": 6370, "output_tokens": 152, "cost_usd": null, "steps": 4, "error": null, "failure": null, "passed": true}

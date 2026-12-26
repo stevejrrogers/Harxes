@@ -30,13 +30,26 @@ Phía Harxes là những gì có test.
 
 ---
 
+## 2026-12-26, lần 2 — cùng 5 việc, Harxes chạy `--plain`, mỗi việc 1 lần
+
+**Hoà 5/5. Claude Code vẫn nhanh hơn: trung vị 9,6 giây so với 28,9.** Harxes 7,0 bước mỗi việc, Claude Code 2,8.
+
+- Trung bình là 28,9 (Claude Code) và 27,4 (Harxes), nhưng con số này do một lượt Claude Code kẹt 109,5 giây, nên đừng lấy làm bằng chứng Harxes đã đuổi kịp.
+- Hai bên chạy cùng lúc, mỗi bên từng việc một. Model vẫn khác nhau như lần 1.
+- Xem từng bước thì thấy Harxes phí bước vào: danh sách Todo gửi riêng (4 trong 9 bước của `fix-pagination`), sửa file rồi mới chạy thử ở bước sau, đọc lại `AGENTS.md`.
+- Lỗi của Harxes mà bộ đo trước đó bỏ qua: chạy lệnh ở dự án thiếu `AGENTS.md` thì Harxes tự ghi file này với lệnh `cargo` và yêu cầu thêm test, nên model viết cả file test không ai nhờ.
+- Đã sửa cả bốn điểm sau lần đo, bộ đo giờ tính cả `AGENTS.md` và `CLAUDE.md`. **Chưa đo lại.**
+- Kết quả thô: `bench/results/2026-12-26-five-again-harxes.jsonl`, `bench/results/2026-12-26-five-again-claude.jsonl`.
+
+---
+
 ## 2026-12-26 — 5 việc, gói ChatGPT và gói Claude, mỗi việc 1 lần
 
 **Hoà 5/5. Claude Code nhanh hơn hẳn: trung bình 12,4 giây so với 29,2.** Harxes cần 8,4 bước mỗi việc, Claude Code 3,0; mỗi bước thì hai bên ngang nhau.
 
 - Harxes dùng `gpt-6.2-sol`, Claude Code dùng model mặc định của gói, nên số này gồm cả khác biệt giữa hai model.
 - So sánh lệch: Harxes có nạp skill riêng trong `~/.claude/skills`, còn Claude Code chạy `--safe-mode`. Xem từng bước thì Harxes mất 2-5 bước đọc và làm theo skill không cần thiết.
-- Đã sửa sau lần đo: chỉ đọc skill khi thật cần, đưa sẵn danh sách file, dặn gộp nhiều việc vào một bước, và `--plain` để đo ngang nhau. **Chưa đo lại.**
+- Đã sửa sau lần đo: chỉ đọc skill khi thật cần, đưa sẵn danh sách file, dặn gộp nhiều việc vào một bước, và `--plain` để đo ngang nhau. Đo lại ở mục trên.
 - Kết quả thô: `bench/results/2026-12-26-five.jsonl`.
 
 ---
