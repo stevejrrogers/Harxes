@@ -49,6 +49,10 @@ pub trait FileSystemPort: Send + Sync {
         Err(FsError::Io("this filesystem reads only text files".into()))
     }
     async fn write(&self, path: &str, content: &str) -> Result<(), FsError>;
+    /// Write a new file that is not text. Never replaces one.
+    async fn create(&self, _path: &str, _bytes: &[u8]) -> Result<(), FsError> {
+        Err(FsError::Io("this filesystem writes only text files".into()))
+    }
 
     async fn search_text(
         &self,

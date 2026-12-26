@@ -1,9 +1,9 @@
 //! Driven-port adapter (hexagonal infrastructure ring): reads and writes files
 //! on the host filesystem for the [`FileSystemPort`].
 
+pub mod checkpoints;
 pub mod context;
 mod glob;
-pub mod checkpoints;
 pub mod images;
 pub mod plugins;
 
@@ -25,6 +25,18 @@ fn map_io_error(path: &Path, error: std::io::Error) -> FsError {
     } else {
         FsError::Io(error.to_string())
     }
+}
+
+async fn create_new(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
+    use tokio::io::AsyncWriteExt;
+    let mut options = tokio::fs::OpenOptions::new();
+    let file = options.write(true).create_new(true).open(path).await;
+    let mut file = file.map_err(|error| map_io_error(path, error))?;
+    let written = file.write_all(bytes).await;
+    written.map_err(|error| map_io_error(path, error))?;
+    file.flush()
+        .await
+        .map_err(|error| map_io_error(path, error))
 }
 
 fn ignored_directory(name: &std::ffi::OsStr) -> bool {
@@ -243,6 +255,10 @@ impl FileSystemPort for HostFileSystem {
         tokio::fs::read(path)
             .await
             .map_err(|error| map_io_error(Path::new(path), error))
+    }
+
+    async fn create(&self, path: &str, bytes: &[u8]) -> Result<(), FsError> {
+        create_new(Path::new(path), bytes).await
     }
 
     async fn write(&self, path: &str, content: &str) -> Result<(), FsError> {
@@ -482,6 +498,10 @@ impl FileSystemPort for WorkspaceFileSystem {
             .map_err(|error| FsError::Io(error.to_string()))
     }
 
+    async fn create(&self, path: &str, bytes: &[u8]) -> Result<(), FsError> {
+        create_new(&self.resolve_write(path).await?, bytes).await
+    }
+
     async fn write(&self, path: &str, content: &str) -> Result<(), FsError> {
         let resolved = self.resolve_write(path).await?;
         // Checkpoint prior state for /undo (skip our own metadata dir). An
@@ -557,6 +577,17 @@ mod workspace_tests {
         assert!(msg.contains("a.txt"), "{msg}");
         assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "old");
         assert!(undo_last(&std::fs::canonicalize(&root).unwrap()).is_none());
+    }
+
+    #[tokio::test]
+    async fn creates_new_files_inside_the_workspace_only() {
+        let root = temp_dir("create");
+        let fs = WorkspaceFileSystem::new(&root).unwrap();
+        fs.create("a.png", b"one").await.unwrap();
+        assert!(fs.create("a.png", b"two").await.is_err());
+        assert_eq!(fs.read_bytes("a.png").await.unwrap(), b"one");
+        assert!(fs.create("../harxes-out.png", b"x").await.is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

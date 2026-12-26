@@ -234,23 +234,53 @@ fn openai_client(url: &str, key: Arc<dyn ApiKeyPort>, effort: Option<String>) ->
     }
 }
 
+/// A saved key, or a sign-in, for a provider.
+fn key_for(id: &str, env: &str, url: &str) -> Option<Arc<dyn ApiKeyPort>> {
+    if let Some(key) = EnvSecretsVault.get_secret(env).filter(|_| !env.is_empty()) {
+        return Some(Arc::new(key));
+    }
+    let login = LoginKey::new(&sign_in_service(id, url)?, default_config_dir())?;
+    Some(Arc::new(login))
+}
+
+/// Reads the key when it is needed, as the system may ask the user then.
+struct OpenRouterKey;
+
+#[async_trait::async_trait]
+impl ApiKeyPort for OpenRouterKey {
+    async fn api_key(&self) -> Result<String, String> {
+        let read = || EnvSecretsVault.get_secret(harxes_infra_auth::oauth::OPENROUTER_KEY);
+        let key = tokio::task::spawn_blocking(read).await.ok().flatten();
+        key.ok_or("OpenRouter is not connected; it makes the images".into())
+    }
+}
+
+/// The tool that makes images, with every provider once OpenRouter is
+/// connected.
+fn image_tool(
+    config: &harxes_core_domain::ports::HarxesConfig,
+    files: Arc<dyn harxes_core_domain::ports::FileSystemPort>,
+) -> Option<Arc<dyn ToolBackendPort>> {
+    use harxes_infra_llm::images::{ImageBackend, DEFAULT_MODEL, OPENROUTER_IMAGES};
+    let connected = EnvSecretsVault.knows(harxes_infra_auth::oauth::OPENROUTER_KEY);
+    let model = config.image_model.clone();
+    connected.then(|| -> Arc<dyn ToolBackendPort> {
+        let model = model.unwrap_or_else(|| DEFAULT_MODEL.into());
+        let key = Arc::new(OpenRouterKey);
+        Arc::new(ImageBackend::new(OPENROUTER_IMAGES, model, key, files))
+    })
+}
+
 pub fn build_llm(
     rp: &ResolvedProvider,
     effort: Option<String>,
 ) -> Result<Arc<dyn LlmPort>, String> {
-    let key_of = |id: &str, env: &str, url: &str| -> Option<Arc<dyn ApiKeyPort>> {
-        if let Some(key) = EnvSecretsVault.get_secret(env).filter(|_| !env.is_empty()) {
-            return Some(Arc::new(key));
-        }
-        let login = LoginKey::new(&sign_in_service(id, url)?, default_config_dir())?;
-        Some(Arc::new(login))
-    };
     match rp {
         ResolvedProvider::Native(d) => {
             if d.id == "copilot" {
                 return Err("GitHub Copilot uses the official Copilot SDK agent.".into());
             }
-            let key = key_of(d.id, d.api_key_env_var, d.base_url).ok_or_else(|| match d.id {
+            let key = key_for(d.id, d.api_key_env_var, d.base_url).ok_or_else(|| match d.id {
                 "chatgpt" => "Sign in with ChatGPT first".to_string(),
                 _ => format!("{} needs an API key", d.display_name),
             })?;
@@ -263,7 +293,7 @@ pub fn build_llm(
         }
         ResolvedProvider::Custom(c) => {
             // Local servers often need no key at all.
-            let key = key_of(&c.id, &c.api_key_env, &c.base_url)
+            let key = key_for(&c.id, &c.api_key_env, &c.base_url)
                 .unwrap_or_else(|| Arc::new(String::new()));
             // A native provider overridden with --base-url keeps its own wire
             // protocol: Anthropic speaks Anthropic even on a custom URL.
@@ -441,13 +471,19 @@ pub fn assemble_with_workspace(
             active: active_tools.clone(),
             live: live.clone(),
         });
+        let mut backends = extras.backends.clone();
+        if let Some(root) = &workspace {
+            let config = JsonConfigStore::new(default_config_dir()).load();
+            let files = WorkspaceFileSystem::new(root).map_err(|error| error.to_string())?;
+            backends.extend(image_tool(&config, Arc::new(files)));
+        }
         let agent: Arc<dyn AgentPort> = Arc::new(crate::copilot::CopilotAgent::new(
             token,
             workspace,
             approval_gate.clone(),
             decider.clone(),
             observer,
-            extras.backends.clone(),
+            backends,
             mcp::allowed(&mcp),
         ));
         return Ok(Wiring {
@@ -469,6 +505,10 @@ pub fn assemble_with_workspace(
     let fsys: Arc<dyn harxes_core_domain::ports::FileSystemPort> = match workspace {
         Some(path) => Arc::new(WorkspaceFileSystem::new(path).map_err(|error| error.to_string())?),
         None => Arc::new(HostFileSystem),
+    };
+    let images = match tools_enabled {
+        true => image_tool(&config, fsys.clone()),
+        false => None,
     };
     let active_tools: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -495,7 +535,7 @@ pub fn assemble_with_workspace(
         ))
         .with_tool_hooks(all_hooks(&config));
     agent_loop = agent_loop.with_tool_backend(Arc::new(harxes_infra_web::WebBackend::default()));
-    for backend in &extras.backends {
+    for backend in extras.backends.iter().chain(&images) {
         agent_loop = agent_loop.with_tool_backend(backend.clone());
     }
     let servers = mcp::allowed(&mcp);

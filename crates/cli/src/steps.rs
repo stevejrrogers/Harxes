@@ -57,6 +57,9 @@ pub fn describe_approval(description: &str) -> (String, String) {
         let what = "The latest commands in VS Code's terminal and what they printed.";
         return ("Let the agent read your terminal?".into(), what.into());
     }
+    if let Some(wish) = description.strip_prefix("make an image: ") {
+        return ("Make this image?".into(), wish.into());
+    }
     if let Some(host) = description.strip_prefix("connect to ") {
         return ("Let this command connect?".into(), host.into());
     }
@@ -80,6 +83,7 @@ pub fn allow_subject(key: &str) -> String {
     }
     match key.strip_prefix("web:") {
         Some(site) => format!("pages on {site}"),
+        None if key == "GenerateImage" => "making images".into(),
         None if key == "Terminal" => "reading the terminal".into(),
         None if key == "WebSearch" => "web searches".into(),
         None => key.into(),

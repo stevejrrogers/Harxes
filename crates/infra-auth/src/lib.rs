@@ -49,6 +49,22 @@ impl EnvSecretsVault {
         }
     }
 
+    /// Whether a key is set, without reading it: for that the system may ask
+    /// the user.
+    pub fn knows(&self, key: &str) -> bool {
+        let set = std::env::var(key).is_ok_and(|value| !value.is_empty());
+        if set || Self::from_shell_rc(key).is_some() {
+            return true;
+        }
+        if !cfg!(target_os = "macos") {
+            return self.has_stored_secret(key);
+        }
+        // Without -g or -w it only looks for the entry.
+        let mut look = std::process::Command::new("/usr/bin/security");
+        look.args(["find-generic-password", "-s", KEYRING_SERVICE, "-a", key]);
+        look.output().is_ok_and(|output| output.status.success())
+    }
+
     pub fn has_stored_secret(&self, key: &str) -> bool {
         Self::from_keyring(key).is_some()
     }

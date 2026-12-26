@@ -159,6 +159,7 @@ fn describe(call: &ToolCall, root: Option<&Path>) -> Value {
         "Fetch" => ("fetch", arg("url")),
         "WebSearch" => ("fetch", arg("query")),
         "Agent" => ("think", arg("description")),
+        "GenerateImage" => ("other", arg("path")),
         "Problems" => ("read", ""),
         "Terminal" => ("read", ""),
         _ => ("other", ""),
@@ -226,6 +227,13 @@ pub fn approval_call(question: &str, steps: &[Message], root: Option<&Path>) -> 
             shown["content"] = json!([change]);
             // The new text is the entire file, so it can be written as it is.
             shown["_meta"] = json!({ "harxes": { "whole": true } });
+        } else if shown["content"].is_null() && !body.is_empty() {
+            // All of what the user agrees to, such as the cost.
+            shown["content"] =
+                json!([{ "type": "content", "content": { "type": "text", "text": body } }]);
+        }
+        if shown["kind"] == "other" {
+            shown["title"] = title.into();
         }
         return (shown, false);
     }
@@ -458,5 +466,24 @@ mod tests {
         assert_eq!(decoded("100%"), "100%");
         let time = UNIX_EPOCH + Duration::from_secs(1_709_210_096);
         assert_eq!(iso_time(time), "2024-02-29T12:34:56Z");
+    }
+
+    #[test]
+    fn a_question_shows_all_that_is_agreed_to() {
+        let mut step = Message::new(
+            harxes_core_domain::domain::value_objects::Role::Assistant,
+            "",
+        );
+        step.tool_calls.push(ToolCall {
+            id: "c1".into(),
+            name: "GenerateImage".into(),
+            arguments: r#"{"path":"a.png","prompt":"a cat"}"#.into(),
+        });
+        let question = "make an image: Paid.\nSaves to a.png\n\na cat";
+        let (shown, alone) = approval_call(question, &[step], None);
+        assert!(!alone);
+        assert_eq!(shown["title"], "Make this image?");
+        let text = &shown["content"][0]["content"]["text"];
+        assert_eq!(text, "Paid.\nSaves to a.png\n\na cat");
     }
 }

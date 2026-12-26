@@ -384,7 +384,11 @@ impl WorkspaceTools {
                 }
             }
             let reply = backend.call_tool(&name, &arguments).await;
-            return Ok(ToolResult::Text(reply.text));
+            // One image at most, as each tool that makes them returns.
+            return Ok(match reply.images.first() {
+                Some(bytes) => self.with_image(&reply.text, bytes),
+                None => ToolResult::Text(reply.text),
+            });
         }
         match invocation.tool_name.as_str() {
             "workspace_bash" => {
@@ -571,14 +575,18 @@ impl WorkspaceTools {
             Ok(bytes) => bytes,
             Err(error) => return ToolResult::Text(format!("read error: {error}")),
         };
-        let image = match self.images.store(&bytes) {
+        self.with_image("[image attached]", &bytes)
+    }
+
+    fn with_image(&self, text: &str, bytes: &[u8]) -> ToolResult {
+        let image = match self.images.store(bytes) {
             Ok(image) => image,
-            Err(error) => return ToolResult::Text(format!("read error: {error}")),
+            Err(error) => return ToolResult::Text(format!("{text}\n[image left out: {error}]")),
         };
         let Ok(bytes) = std::fs::read(&image.path) else {
             return ToolResult::Text("read error: the image could not be loaded".into());
         };
-        let mut result = ToolResultExpanded::new("[image attached]", "success");
+        let mut result = ToolResultExpanded::new(text, "success");
         result.binary_results_for_llm = Some(vec![ToolBinaryResult {
             data: BASE64_STANDARD.encode(bytes),
             mime_type: image.media_type,
@@ -848,6 +856,7 @@ fn tool_label(name: &str) -> String {
         "workspace_glob" => "Glob",
         "workspace_fetch" => "Fetch",
         "workspace_websearch" => "WebSearch",
+        "workspace_generateimage" => "GenerateImage",
         "workspace_problems" => "Problems",
         "workspace_terminal" => "Terminal",
         other => other,

@@ -458,6 +458,7 @@ fn describe_tool(name: &str, arguments: &str) -> (Icon, String, String) {
         "Glob" => (Icon::Search, "Found files".into(), arg(&["pattern"])),
         "Fetch" => (Icon::File, "Fetched".into(), arg(&["url"])),
         "WebSearch" => (Icon::Search, "Searched the web".into(), arg(&["query"])),
+        "GenerateImage" => (Icon::Pencil, "Made an image".into(), arg(&["path"])),
         "Todo" => {
             let items = parse_todo(arguments).unwrap_or_default();
             (Icon::Check, "Checklist".into(), progress(&items))
@@ -484,6 +485,7 @@ fn tool_card(ui: &mut egui::Ui, call: &ToolCall, output: Option<&str>, live: boo
         "Glob" => "Find files".into(),
         "WebSearch" => "Search the web".into(),
         "Fetch" => "Fetch".into(),
+        "GenerateImage" => "Make an image".into(),
         "Edit" | "Write" => call.name.clone(),
         _ => done,
     };

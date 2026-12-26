@@ -86,6 +86,9 @@ pub struct HarxesConfig {
     /// model's own default when missing.
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    /// OpenRouter model that makes images. A cheap one when missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_model: Option<String>,
     /// Commands run before and after tool calls, chosen by tool name.
     #[serde(default)]
     pub hooks: HooksConfig,

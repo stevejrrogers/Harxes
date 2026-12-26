@@ -9,7 +9,7 @@ use std::sync::Arc;
 use harxes_core_domain::domain::value_objects::ProviderId;
 use harxes_core_domain::ports::{ApiKeyPort, LlmError};
 
-async fn key(source: &Arc<dyn ApiKeyPort>) -> Result<String, LlmError> {
+pub(crate) async fn key(source: &Arc<dyn ApiKeyPort>) -> Result<String, LlmError> {
     source.api_key().await.map_err(LlmError::Request)
 }
 
@@ -22,7 +22,7 @@ fn rate_limited(response: &reqwest::Response) -> LlmError {
 }
 
 /// Turn a refusal into an error that says why.
-async fn checked(
+pub(crate) async fn checked(
     provider: &ProviderId,
     response: reqwest::Response,
 ) -> Result<reqwest::Response, LlmError> {
