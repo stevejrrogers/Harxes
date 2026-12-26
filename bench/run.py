@@ -61,7 +61,7 @@ def unchanged(name=None):
 def command(agent, model, prompt):
     if agent == "harxes":
         binary = os.environ.get("HARXES_BIN", str(ROOT / "target/release/harxes-cli"))
-        return [binary, prompt, "--yes", "--json"] + (["--model", model] if model else []) + \
+        return [binary, prompt, "--yes", "--json", "--plain"] + (["--model", model] if model else []) + \
             (["--provider", os.environ["HARXES_PROVIDER"]] if "HARXES_PROVIDER" in os.environ else [])
     return ["claude", "-p", prompt, "--output-format", "json", "--dangerously-skip-permissions",
             # Without the plugins, hooks and instructions of whoever runs this.

@@ -35,6 +35,9 @@ pub struct HooksConfig {
     /// When the user sends a message; these can refuse it.
     #[serde(default)]
     pub message: Vec<HookRule>,
+    /// When a reply is done; these can ask for more work.
+    #[serde(default)]
+    pub stop: Vec<HookRule>,
 }
 
 /// A kind of subagent the model can choose.

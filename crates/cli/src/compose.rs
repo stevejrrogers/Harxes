@@ -162,6 +162,9 @@ fn override_url(rp: ResolvedProvider, url: &str) -> ResolvedProvider {
 pub fn all_hooks(
     config: &harxes_core_domain::ports::HarxesConfig,
 ) -> harxes_core_domain::ports::HooksConfig {
+    if harxes_infra_fs::plugins::plain() {
+        return Default::default();
+    }
     let mut hooks = config.all_hooks();
     for plugin in harxes_infra_fs::plugins::installed(std::path::Path::new(&default_config_dir())) {
         let (more, _) = plugin.hooks();
@@ -169,6 +172,7 @@ pub fn all_hooks(
         hooks.post_tool.extend(more.post_tool);
         hooks.chat_start.extend(more.chat_start);
         hooks.message.extend(more.message);
+        hooks.stop.extend(more.stop);
     }
     hooks
 }
@@ -444,7 +448,7 @@ pub fn assemble_with_workspace(
     };
     let mut rp = resolve_provider(&pid)?;
     let current = std::env::current_dir().ok();
-    let mut mcp = if tools_enabled {
+    let mut mcp = if tools_enabled && !harxes_infra_fs::plugins::plain() {
         mcp::entries(workspace.or(current.as_deref()), &extras.servers)
     } else {
         BTreeMap::new()

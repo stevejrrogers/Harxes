@@ -72,6 +72,11 @@ struct Cli {
     #[arg(long, conflicts_with = "prompt")]
     acp: bool,
 
+    /// Leave out your own skills, commands, agents, plugins, hooks and MCP
+    /// servers.
+    #[arg(long)]
+    plain: bool,
+
     /// Plugins: `list`, `add SOURCE [NAME]` or `remove NAME`.
     #[arg(long, num_args = 0..=3, value_name = "ACTION", conflicts_with = "prompt")]
     plugin: Option<Vec<String>>,
@@ -87,6 +92,10 @@ struct Cli {
 
 fn main() {
     let cli = Cli::parse();
+    if cli.plain {
+        // Before any thread starts.
+        std::env::set_var(harxes_infra_fs::plugins::PLAIN, "1");
+    }
     if cli.providers {
         for provider in compose::available_providers() {
             println!("{provider}");
@@ -285,6 +294,12 @@ fn run_one_shot(wiring: &compose::Wiring, cli: &Cli, prompt: &str) -> Result<(),
     let said = runtime.block_on(hooks.on_message("one-shot", prompt, Some("startup")));
     let said = said.map_err(|reason| format!("a hook refused this message: {reason}"))?;
     let mut prompt = prompt.to_string();
+    if let Some(outline) = workflow::project_outline(&root) {
+        prompt.push_str(&workflow::attachment(
+            "list of the project's files",
+            &outline,
+        ));
+    }
     if !said.is_empty() {
         prompt.push_str(&workflow::attachment("from hooks", &said));
     }

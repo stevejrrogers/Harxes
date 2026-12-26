@@ -20,7 +20,7 @@ cargo build --release
 | Session replay & fork | `harxes --replay <id>` steps through a session; `f` forks at any step into a resumable session. |
 | Parallel tools & subagents | Tool calls in one turn run concurrently; the `Agent` tool spawns isolated subagents that inherit the remaining budget. |
 | Web | `Fetch` reads a page as text and `WebSearch` searches without a key. Both ask first; allow a site once or always. |
-| Plugins | `harxes-cli --plugin add owner/repo` (or `/plugin add`) installs commands, skills, agents, hooks and MCP servers from a plugin made for Claude Code, after showing what it runs. Hooks run around tools, when a chat starts and with each message; others, and language servers, are left out, and it says so. Agents do not work with Copilot yet. |
+| Plugins | `harxes-cli --plugin add owner/repo` (or `/plugin add`) installs commands, skills, agents, hooks and MCP servers from a plugin made for Claude Code, after showing what it runs. Hooks run around tools, when a chat starts, with each message and after each reply; others, and language servers, are left out, and it says so. Agents do not work with Copilot yet. |
 | Coming from Claude Code | `CLAUDE.md`, `.claude/skills`, `.claude/commands` and `.claude/agents` are read as they are. |
 | Images | Once OpenRouter is connected, the agent can make images and change existing ones with any provider, saved in the project. It asks before each, says what it cost, and never replaces a file. Choose the model with `image_model` in `~/.harxes/config.json`. (OpenAI does not let other apps make images on a ChatGPT plan.) |
 | Notebooks | `.ipynb` files are read and edited cell by cell; outputs of other cells are kept. |

@@ -7,7 +7,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
 
 use harxes_app::ports::{AgentPort, ConversationResult};
-use harxes_app::usecases::agent_loop::LoopLimits;
+use harxes_app::usecases::agent_loop::{LoopLimits, LoopOutcome};
 use harxes_core_domain::domain::value_objects::{ImageRef, Message, ProviderId, Role};
 use harxes_core_domain::ports::{SessionRecord, SessionStorePort, TextDeltaSink, TurnUsage};
 use harxes_infra_fs::context::ContextStore;
@@ -153,6 +153,20 @@ pub fn new_session_id() -> String {
         .unwrap_or_default()
         .as_nanos();
     format!("sess-{timestamp}")
+}
+
+/// How often in a row hooks may ask for more after a reply.
+const MOST_ROUNDS: usize = 5;
+
+/// Count what the rounds before this one used.
+fn add_usage(outcome: &mut LoopOutcome, earlier: &LoopOutcome) {
+    outcome.iterations += earlier.iterations;
+    outcome.usage_total_tokens += earlier.usage_total_tokens;
+    outcome.input_tokens += earlier.input_tokens;
+    outcome.output_tokens += earlier.output_tokens;
+    if let (Some(cost), Some(before)) = (&mut outcome.cost_usd, earlier.cost_usd) {
+        *cost += before;
+    }
 }
 
 impl Chat {
@@ -498,15 +512,23 @@ impl Chat {
         };
         let points = self.checkpoints();
         let hooks = compose::message_hooks(self.project());
+        let first = !history.iter().any(|one| one.role != Role::System);
+        let outline = self.project().filter(|_| first);
+        let outline = outline.and_then(workflow::project_outline);
         let opening = match &history[..] {
             messages if messages.iter().any(|one| one.role != Role::System) => None,
             [_] | [] => Some("startup"),
             _ => Some("compact"),
         };
         let (chat, typed) = (self.id.clone(), prompt.to_string());
+        let chat_id = chat.clone();
         self.spawn(env, false, closed, async move {
             // Before anything can change a file. A chat without one goes on:
             // Git may be missing, or the project too large.
+            if let Some(outline) = outline {
+                let part = workflow::attachment("list of the project's files", &outline);
+                message.content.push_str(&part);
+            }
             let said = hooks.on_message(&chat, &typed, opening).await;
             match said {
                 Ok(said) if said.is_empty() => {}
@@ -522,15 +544,47 @@ impl Chat {
                 let take = move || points.take(&chat, Some(&typed));
                 let _ = tokio::task::spawn_blocking(take).await;
             }
-            let reply = agent
-                .continue_chat_stream(&provider, &model, &history, &message, &limits, on_delta);
-            tokio::pin!(reply);
-            let mut tick = tokio::time::interval(StepSaver::EVERY);
+            let mut history = history;
+            let mut earlier: Option<LoopOutcome> = None;
+            let mut rounds = 0;
             let result = loop {
-                tokio::select! {
-                    result = &mut reply => break result,
-                    _ = tick.tick() => saver.save_new_steps(),
+                let mut result = {
+                    let reply = agent.continue_chat_stream(
+                        &provider,
+                        &model,
+                        &history,
+                        &message,
+                        &limits,
+                        on_delta.clone(),
+                    );
+                    tokio::pin!(reply);
+                    let mut tick = tokio::time::interval(StepSaver::EVERY);
+                    let result = loop {
+                        tokio::select! {
+                            result = &mut reply => break result,
+                            _ = tick.tick() => saver.save_new_steps(),
+                        }
+                    };
+                    result
+                };
+                let Ok(done) = &mut result else { break result };
+                if let Some(earlier) = &earlier {
+                    add_usage(&mut done.outcome, earlier);
                 }
+                let cut =
+                    done.outcome.truncated_by_guardrail || done.outcome.stopped_by_budget.is_some();
+                // A hook that is never content must not keep it going.
+                if cut || rounds == MOST_ROUNDS {
+                    break result;
+                }
+                let text = &done.outcome.final_text;
+                let Some(more) = hooks.on_stop(&chat_id, text, rounds > 0).await else {
+                    break result;
+                };
+                rounds += 1;
+                earlier = Some(done.outcome.clone());
+                history = done.transcript.clone();
+                message = Message::new(Role::User, format!("A hook asks for more: {more}"));
             };
             if let Ok(result) = &result {
                 // Saved here too: the window may be stalled or closed before

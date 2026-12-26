@@ -17,7 +17,7 @@ Phía Harxes là những gì có test.
 | Nhiều chat bằng tab | có | có |
 | Mở plan thành tài liệu, ghi chú lên plan | có | có |
 | Quản lý MCP bằng giao diện | có, chưa đăng nhập OAuth được | có |
-| Plugin | có, đọc plugin của Claude Code; chưa có hook `Stop` và các hook hiếm hơn, language server; agent chưa chạy với Copilot | có |
+| Plugin | có, đọc plugin của Claude Code; chưa có các hook hiếm hơn, language server; agent chưa chạy với Copilot | có |
 | Notebook | đọc và sửa từng ô; **chưa** chạy ô | có |
 | Đọc chính tả, phiên trên cloud | **chưa** | có |
 | Provider | Copilot, ChatGPT, Claude, Gemini, OpenRouter, LiteLLM, tự khai báo | Claude, qua Anthropic hoặc cloud khác |
@@ -27,6 +27,17 @@ Phía Harxes là những gì có test.
 | Sandbox: biến môi trường chứa token | bỏ ra | giữ nguyên trừ khi cấu hình |
 | Sandbox: cho phép từng tên miền | có trên macOS | có |
 | Sandbox trên Linux | đã viết, **chưa chạy thử** | có |
+
+---
+
+## 2026-12-26 — 5 việc, gói ChatGPT và gói Claude, mỗi việc 1 lần
+
+**Hoà 5/5. Claude Code nhanh hơn hẳn: trung bình 12,4 giây so với 29,2.** Harxes cần 8,4 bước mỗi việc, Claude Code 3,0; mỗi bước thì hai bên ngang nhau.
+
+- Harxes dùng `gpt-6.2-sol`, Claude Code dùng model mặc định của gói, nên số này gồm cả khác biệt giữa hai model.
+- So sánh lệch: Harxes có nạp skill riêng trong `~/.claude/skills`, còn Claude Code chạy `--safe-mode`. Xem từng bước thì Harxes mất 2-5 bước đọc và làm theo skill không cần thiết.
+- Đã sửa sau lần đo: chỉ đọc skill khi thật cần, đưa sẵn danh sách file, dặn gộp nhiều việc vào một bước, và `--plain` để đo ngang nhau. **Chưa đo lại.**
+- Kết quả thô: `bench/results/2026-12-26-five.jsonl`.
 
 ---
 

@@ -25,6 +25,21 @@ pub struct Text {
     pub file: PathBuf,
 }
 
+/// Set to leave out the user's own skills, commands, agents, plugins, hooks
+/// and MCP servers, such as to compare or to find out what causes a problem.
+pub const PLAIN: &str = "HARXES_PLAIN";
+
+pub fn plain() -> bool {
+    std::env::var_os(PLAIN).is_some()
+}
+
+/// Folders outside the project that hold skills, which may be read.
+pub fn skill_folders() -> Vec<PathBuf> {
+    let user = std::env::var_os("HOME").map(|user| Path::new(&user).join(".claude/skills"));
+    let own = [home().join("skills"), home().join("plugins")];
+    own.into_iter().chain(user).collect()
+}
+
 pub fn home() -> PathBuf {
     match std::env::var_os("HARXES_HOME") {
         Some(home) => home.into(),
@@ -63,6 +78,14 @@ pub fn installed(home: &Path) -> Vec<Plugin> {
         .collect();
     all.sort_by(|a, b| a.name.cmp(&b.name));
     all
+}
+
+/// The installed ones, unless they are to be left out.
+pub fn active(home: &Path) -> Vec<Plugin> {
+    match plain() {
+        true => Vec::new(),
+        false => installed(home),
+    }
 }
 
 /// A path below `root`; None when it leads out of it.
@@ -183,6 +206,7 @@ impl Plugin {
                     "PostToolUse" => &mut hooks.post_tool,
                     "SessionStart" => &mut hooks.chat_start,
                     "UserPromptSubmit" => &mut hooks.message,
+                    "Stop" => &mut hooks.stop,
                     "description" => continue,
                     _ => {
                         left_out.push(format!("{event} hook"));
@@ -284,6 +308,7 @@ impl Plugin {
         for (when, rules) in [
             ("when a chat starts", hooks.chat_start),
             ("with every message", hooks.message),
+            ("after every reply", hooks.stop),
         ] {
             lines.extend(
                 rules
@@ -335,14 +360,16 @@ impl Plugin {
 
 /// Every kind of subagent: the project's, the user's, then those of plugins.
 pub fn agents(home: &Path, project: Option<&Path>) -> Vec<AgentKind> {
-    let user = std::env::var_os("HOME").map(PathBuf::from);
+    let user = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|_| !plain());
     let mut all: Vec<AgentKind> = Vec::new();
     for place in project.map(Path::to_path_buf).into_iter().chain(user) {
         let mut files = below(&place.join(".claude/agents"));
         files.sort();
         all.extend(files.iter().filter_map(|file| agent(file)));
     }
-    all.extend(installed(home).iter().flat_map(Plugin::agents));
+    all.extend(active(home).iter().flat_map(Plugin::agents));
     let mut seen = std::collections::HashSet::new();
     all.retain(|one| seen.insert(one.name.clone()));
     all
@@ -621,7 +648,7 @@ mod tests {
         write(
             root.join("hooks/hooks.json"),
             r#"{"hooks":{"PreToolUse":[{"matcher":"Edit|Grep","hooks":[{"type":"command","command":"${CLAUDE_PLUGIN_ROOT}/a.sh"}]}],
-                "Stop":[]}}"#,
+                "Stop":[{"hooks":[{"type":"command","command":"true"}]}],"PreCompact":[]}}"#,
         );
         write(
             root.join(".mcp.json"),
@@ -642,7 +669,8 @@ mod tests {
             "tidy:lint",
             "before Edit|Search",
             "plugin_tidy_db",
-            "Stop hook",
+            "after every reply",
+            "PreCompact hook",
         ] {
             assert!(about.contains(part), "{part}: {about}");
         }

@@ -96,6 +96,27 @@ impl ToolHooks {
         Ok(said.join("\n\n"))
     }
 
+    /// Run what comes after a reply. Returns what is still to be done, when a
+    /// hook says so. `again` tells it that this already happened.
+    pub async fn on_stop(&self, chat: &str, reply: &str, again: bool) -> Option<String> {
+        let input = json!({
+            "hook_event_name": "Stop", "session_id": chat, "cwd": self.directory,
+            "stop_hook_active": again, "last_assistant_message": reply,
+        });
+        for rule in &self.config.stop {
+            let Ok(output) = self.run_with_input(rule, &input, Vec::new()).await else {
+                continue;
+            };
+            let stopped = output.exit_status == ShellExitStatus::Failure(2);
+            let more = refusal(&output.stdout);
+            let more = more.or(stopped.then(|| output.stderr.trim().to_string()));
+            if let Some(more) = more.filter(|more| !more.is_empty()) {
+                return Some(clipped(&more));
+            }
+        }
+        None
+    }
+
     /// Run a rule, which reads `input` as Claude Code's hooks do.
     async fn run_with_input(
         &self,

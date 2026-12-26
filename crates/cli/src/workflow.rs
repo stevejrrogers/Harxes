@@ -24,7 +24,8 @@ pub fn system_prompt(workspace: Option<&Path>, context: &str, mode_instructions:
              - Do what was asked, no more. Do not add features, refactor or leave comments nobody asked for.\n\
              - Work until the request is finished. Ask only when you cannot go on without the user's decision.\n\
              - After changing code, check it with the project's own build or tests, and fix what you broke.\n\
-             - Every step costs time, so do several things in one: read all the files you need at once, and send edits together with the command that checks them. Calls in a step run in the order you give them.\n\
+             - Every reply with tool calls costs the user several seconds, so put all calls you can foresee in one reply. They run in the order you give them, so a reply can hold every edit of a change and, last, the command that checks it. Read all the files you need in one reply too. Do not send an edit alone when you know what follows it.\n\
+             - One check that covers the change is enough. Do not repeat it, or look at a file again that you just wrote.\n\
              - Use the edit tool for changes to existing files. Use paths relative to the project.\n\
              - The user approves edits and commands in the app, so do not ask for permission in text. If something is denied, do not retry it; adjust or ask what they want.\n\
              - Never commit, push or delete work unless the user asked for it.\n\n\
@@ -264,6 +265,40 @@ pub fn workspace_files(root: &Path) -> Vec<String> {
     }
 }
 
+/// What the project holds, for the first message, so that the model need not
+/// start by looking around: its files, or its folders when there are many.
+pub fn project_outline(root: &Path) -> Option<String> {
+    const MOST: usize = 150;
+    let files = workspace_files(root);
+    let own = |file: &&String| !file.starts_with(".harxes/");
+    let files: Vec<&String> = files.iter().filter(own).collect();
+    if files.is_empty() {
+        return None;
+    }
+    if files.len() <= MOST {
+        let names: Vec<&str> = files.iter().map(|file| file.as_str()).collect();
+        return Some(names.join("\n"));
+    }
+    let mut folders = std::collections::BTreeMap::<&str, usize>::new();
+    for file in &files {
+        *folders
+            .entry(file.split_inclusive('/').next().unwrap_or(file))
+            .or_default() += 1;
+    }
+    let line = |(name, count): (&str, usize)| match name.ends_with('/') {
+        true => format!("{name} ({count} files)"),
+        false => name.to_string(),
+    };
+    Some(
+        folders
+            .into_iter()
+            .take(MOST)
+            .map(line)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
 /// Best matches for `needle`: file name, then path, then the letters in order in the name.
 pub fn match_files(files: &[String], needle: &str, limit: usize) -> Vec<String> {
     let needle = needle.to_lowercase();
@@ -310,12 +345,17 @@ pub fn mention_token(input: &str) -> Option<&str> {
 /// first wins on a name clash.
 pub fn custom_commands(root: Option<&Path>, config_dir: &Path) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
+    let plain = harxes_infra_fs::plugins::plain();
     let users = std::env::var_os("HOME").map(|home| Path::new(&home).join(".claude"));
     let dirs = root
         .into_iter()
         .flat_map(|root| [root.join(".harxes"), root.join(".claude")])
-        .chain([config_dir.to_path_buf()])
-        .chain(users);
+        .chain(
+            [config_dir.to_path_buf()]
+                .into_iter()
+                .chain(users)
+                .filter(|_| !plain),
+        );
     for dir in dirs {
         let mut paths: Vec<_> = std::fs::read_dir(dir.join("commands"))
             .into_iter()
@@ -337,7 +377,7 @@ pub fn custom_commands(root: Option<&Path>, config_dir: &Path) -> Vec<(String, S
             }
         }
     }
-    for plugin in harxes_infra_fs::plugins::installed(config_dir) {
+    for plugin in harxes_infra_fs::plugins::active(config_dir) {
         for text in plugin.commands().into_iter().chain(plugin.skills()) {
             // A plugin may offer one thing as a command and as a skill.
             if out.iter().any(|(seen, _)| *seen == text.name) {
@@ -659,6 +699,25 @@ mod tests {
             expand_command("/a:b now", &plain).as_deref(),
             Some("Do it\n\nArguments: now")
         );
+    }
+
+    #[test]
+    fn an_outline_lists_files_or_folders() {
+        let root = std::env::temp_dir().join(format!("hx-outline-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        assert_eq!(project_outline(&root), None);
+        std::fs::write(root.join("a.py"), "").unwrap();
+        std::fs::write(root.join("src/b.py"), "").unwrap();
+        let shown = project_outline(&root).unwrap();
+        assert!(
+            shown.contains("a.py") && shown.contains("src/b.py"),
+            "{shown}"
+        );
+        for number in 0..200 {
+            std::fs::write(root.join(format!("src/{number}.py")), "").unwrap();
+        }
+        assert_eq!(project_outline(&root).unwrap(), "a.py\nsrc/ (201 files)");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

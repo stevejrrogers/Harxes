@@ -419,7 +419,16 @@ impl WorkspaceFileSystem {
                 FsError::Io(error.to_string())
             }
         })?;
-        self.ensure_within_workspace(path, &canonical)?;
+        let skills = plugins::skill_folders();
+        let skills = skills
+            .iter()
+            .filter_map(|folder| folder.canonicalize().ok());
+        if !skills
+            .into_iter()
+            .any(|folder| canonical.starts_with(folder))
+        {
+            self.ensure_within_workspace(path, &canonical)?;
+        }
         Ok(canonical)
     }
 

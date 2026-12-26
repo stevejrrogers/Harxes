@@ -138,7 +138,11 @@ impl ContextStore {
         let own = [Some(self.root.clone()), project];
         let users = [Some(plugins::home()), home.map(|home| home.join(".claude"))];
         let mut out: Vec<(String, String, String)> = Vec::new();
-        for place in own.into_iter().chain(users).flatten() {
+        for place in own
+            .into_iter()
+            .chain(users.into_iter().filter(|_| !plugins::plain()))
+            .flatten()
+        {
             let entries = fs::read_dir(place.join("skills")).into_iter().flatten();
             let mut entries: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
             entries.sort();
@@ -156,7 +160,7 @@ impl ContextStore {
                 }
             }
         }
-        for plugin in plugins::installed(&plugins::home()) {
+        for plugin in plugins::active(&plugins::home()) {
             for skill in plugin.skills() {
                 let body = fs::read_to_string(&skill.file).unwrap_or_default();
                 let mut about = front_matter(&body, "description").unwrap_or_default();
@@ -195,9 +199,9 @@ impl ContextStore {
         if !skills.is_empty() {
             out.push_str("# Skills\n");
             out.push_str(
-                "When a task matches a skill below, FIRST read its SKILL.md \
-                 (Read tool, or `cat` via Bash if outside the workspace) and \
-                 follow its instructions.\n",
+                "Instructions for special work. Read a skill's file, with the Read tool, when \
+                 the user names it or the task cannot be done well without it. Ordinary reading, \
+                 fixing, changing and testing of code needs none.\n",
             );
             for (name, desc, path) in &skills {
                 out.push_str(&format!("- {name}: {desc} ({path})\n"));

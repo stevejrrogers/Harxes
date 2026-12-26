@@ -33,7 +33,7 @@ impl Default for LoopLimits {
 }
 
 /// Outcome of an agent run.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LoopOutcome {
     pub final_text: String,
     pub iterations: usize,

@@ -54,6 +54,7 @@ impl ResponsesClient {
             "input": input_items(messages, true, grouped),
             "store": false,
             "stream": true,
+            "parallel_tool_calls": true,
         });
         if !grouped {
             request["include"] = json!(["reasoning.encrypted_content"]);
