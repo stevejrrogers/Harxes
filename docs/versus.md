@@ -30,6 +30,28 @@ Phía Harxes là những gì có test.
 
 ---
 
+## 2026-12-26, dự án lớn lần 2 — sau khi sửa bộ đo, mỗi việc 2 lần
+
+**Cả hai đúng 10/10. Harxes nhanh hơn: trung bình 57,0 giây so với 72,6, trung vị 53,9 so với 75,9.**
+
+| Việc (giây, lượt 1 và lượt 2) | Harxes | Claude Code |
+|---|---|---|
+| `big-fix-chat-date` | 52,3 và 147,4 | 151,8 và 78,6 |
+| `big-fix-outside-write` | 55,5 và 44,5 | 40,6 và 51,0 |
+| `big-read-shortening` | 10,9 và 11,5 | 9,9 và 11,0 |
+| `big-feature-question-mark` | 69,6 và 69,4 | 112,1 và 103,9 |
+| `big-refactor-rename` | 59,8 và 49,4 | 94,2 và 73,1 |
+| **Số bước trung bình** | 9,0 | 5,1 |
+| **Token đọc vào / viết ra** | 70.290 / 1.685 | 194.719 / 2.898 |
+
+- Harxes nhanh hơn rõ ở 2 việc: thêm tính năng và đổi tên. Hai việc ngang nhau. `big-fix-chat-date` dao động quá mạnh ở cả hai bên để so.
+- Harxes vẫn cần nhiều bước hơn. Nó nhanh hơn dù vậy, có thể nhờ viết ra ít token hơn.
+- Máy rảnh lúc bắt đầu (tải 10,6) nhưng có lúc lên 92 ở mấy phút đầu, nên từng số riêng lẻ còn nhiễu.
+- Mỗi việc chỉ 2 lượt, một dự án, hai model khác nhau (`gpt-6.2-sol` và model mặc định của gói Claude): đây là so cả gói.
+- Kết quả thô: `2026-12-26-big-second-harxes.jsonl`, `2026-12-26-big-second-claude.jsonl`.
+
+---
+
 ## 2026-12-26 — dự án lớn: mã nguồn Harxes (33.000 dòng Rust), gói ChatGPT và gói Claude, mỗi việc 2 lần
 
 **Chưa kết luận được: 7 trong 20 lượt hỏng, 6 là hết giờ 400 giây, và bộ đo có lỗi.**
@@ -51,7 +73,7 @@ Vì sao số này không dùng để so được:
 - Ở `big-refactor-rename`, cả 4 lượt đã sửa đúng 4 file cần sửa trước khi hết giờ, nhưng chưa được chấm.
 - Lượt sai của Harxes ở `big-feature-question-mark`: test ẩn đòi `v?` khớp cả `v1/x.rs`, điều đề bài không nói. Chấm lại bằng test đã sửa thì đạt. Bảng trên giữ kết quả chấm gốc.
 
-Đã sửa trong `bench/`: build sẵn cả `clippy` và từng crate, dừng hết tiến trình con, bỏ đòi hỏi không có trong đề. **Chưa đo lại.** Đề bài ở `bench/big_tasks.py`. Kết quả thô: `2026-12-26-big-first-harxes.jsonl`, `2026-12-26-big-first-claude.jsonl`.
+Đã sửa trong `bench/`: build sẵn cả `clippy` và từng crate, dừng hết tiến trình con, bỏ đòi hỏi không có trong đề. Đo lại ở lần 2. Đề bài ở `bench/big_tasks.py`. Kết quả thô: `2026-12-26-big-first-harxes.jsonl`, `2026-12-26-big-first-claude.jsonl`.
 
 ---
 
