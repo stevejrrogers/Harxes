@@ -63,9 +63,17 @@ pub const OPENROUTER: ProviderDescriptor = ProviderDescriptor {
 
 /// Models that run on this computer: no key, no account, no network. Which
 /// ones there are, only the server knows.
+pub const LOCAL: ProviderDescriptor = ProviderDescriptor {
+    id: "local",
+    display_name: "This computer",
+    base_url: "",
+    default_model: "",
+    api_key_env_var: "",
+};
+
 pub const OLLAMA: ProviderDescriptor = ProviderDescriptor {
     id: "ollama",
-    display_name: "Ollama (this computer)",
+    display_name: "Ollama",
     base_url: "http://localhost:11434/v1/chat/completions",
     default_model: "",
     api_key_env_var: "",
@@ -73,7 +81,7 @@ pub const OLLAMA: ProviderDescriptor = ProviderDescriptor {
 
 pub const LM_STUDIO: ProviderDescriptor = ProviderDescriptor {
     id: "lmstudio",
-    display_name: "LM Studio (this computer)",
+    display_name: "LM Studio",
     base_url: "http://localhost:1234/v1/chat/completions",
     default_model: "",
     api_key_env_var: "",
@@ -91,6 +99,7 @@ impl ProviderRegistry {
             OPENAI.clone(),
             GEMINI.clone(),
             OPENROUTER.clone(),
+            LOCAL.clone(),
             OLLAMA.clone(),
             LM_STUDIO.clone(),
         ]

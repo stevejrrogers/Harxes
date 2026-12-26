@@ -20,13 +20,24 @@ Phía Harxes là những gì có test.
 | Plugin | có, đọc plugin của Claude Code; chưa có các hook hiếm hơn, language server; agent chưa chạy với Copilot | có |
 | Notebook | đọc và sửa từng ô; **chưa** chạy ô | có |
 | Đọc chính tả, phiên trên cloud | **chưa** | có |
-| Provider | Copilot, ChatGPT, Claude, Gemini, OpenRouter, LiteLLM, Ollama và LM Studio trên máy, tự khai báo | Claude, qua Anthropic hoặc cloud khác |
+| Provider | Copilot, ChatGPT, Claude, Gemini, OpenRouter, LiteLLM, model chạy ngay trong Harxes, Ollama, LM Studio, tự khai báo | Claude, qua Anthropic hoặc cloud khác |
 | Chuẩn mở để editor khác dùng chung | có (ACP) | không thấy nêu |
 | Sandbox lệnh | bật sẵn | tắt cho tới khi bật |
 | Sandbox: thư mục cá nhân | ẩn hết, trừ công cụ build | đọc được phần lớn, trừ một số nơi chứa khoá |
 | Sandbox: biến môi trường chứa token | bỏ ra | giữ nguyên trừ khi cấu hình |
 | Sandbox: cho phép từng tên miền | có trên macOS | có |
 | Sandbox trên Linux | đã viết, **chưa chạy thử** | có |
+
+---
+
+## 2026-12-26 — Harxes tự chạy model, không qua chương trình khác, mỗi việc 1 lần
+
+**Đúng 2/5, trung bình 54,8 giây**, ngang khi qua LM Studio (2/5, 59,6 giây) với cùng file model 4B.
+
+- Đạt: `fix-pagination` 27,6 giây, `fix-far-cause` 83,2 giây. Hỏng: `feature-durations` quá 110 giây, `refactor-move` quên import lại, `care-only-what-was-asked` xoá mất một ghi chú.
+- Bộ chạy khi đo là `llama-server` có sẵn trong Ollama, chỉ định qua `HARXES_LLAMA_SERVER`. Bản mà `--local setup` tải về **chưa thử**.
+- Harxes thoát hay bị `kill -9` thì bộ chạy đều tắt theo.
+- Kết quả thô: `bench/results/2026-12-26-offline-own-engine.jsonl`.
 
 ---
 

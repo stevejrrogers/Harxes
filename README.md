@@ -16,7 +16,7 @@ cargo build --release
 | | |
 |---|---|
 | Multi-provider | GitHub Copilot, ChatGPT and OpenRouter by signing in; Claude, OpenAI and Gemini by API key; LiteLLM and any OpenAI-compatible endpoint. `/provider` swaps mid-session. |
-| Offline | With [Ollama](https://ollama.com) or LM Studio running, `/provider ollama` or `/provider lmstudio` uses a model on this computer: no key, no account, no internet. Harxes asks the server how much context the model really has, so long chats are not cut unnoticed. Web search and image making are off then. Small models handle small jobs; expect much less than from a cloud model. |
+| Offline | Harxes runs a model itself: no key, no account, no internet, no other program. `harxes-cli --local setup` gets the engine (llama.cpp, about 18 MB; Apple Silicon and Linux), `--local get OWNER/NAME` a model from Hugging Face, `--local add FILE` takes in a `.gguf` file you have. Both show the size and ask first, and check what arrived. Then `/provider local`. Ollama and LM Studio work too if you prefer them. Web search and image making are off. Small models handle small jobs; expect much less than from a cloud model. |
 | Hard budget | `--budget 2` / `/budget 2`: real per-model pricing, the loop stops mid-run at the cap, warns at 80%. Unknown models priced at the highest tier. |
 | Session replay & fork | `harxes --replay <id>` steps through a session; `f` forks at any step into a resumable session. |
 | Parallel tools & subagents | Tool calls in one turn run concurrently; the `Agent` tool spawns isolated subagents that inherit the remaining budget. |
@@ -111,6 +111,7 @@ Type `/login`, or open Settings in the desktop app.
 | ChatGPT | Continue with ChatGPT in the browser; uses your plan. OpenAI does not allow this on every plan, and its page says so |
 | OpenRouter | Sign in in the browser, or a key |
 | Claude, OpenAI, Gemini | API key. Anthropic and Google do not let other apps use a Claude or Gemini CLI account |
+| This computer (`local`) | The engine and a model, see Offline above. Each open Harxes loads its own copy of the model |
 | Ollama, LM Studio | Nothing. The server has to be running and have a model that can use tools |
 | LiteLLM | Proxy address and virtual key, or the proxy's single sign-on. Models come from the proxy |
 

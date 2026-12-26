@@ -1,4 +1,5 @@
 pub mod anthropic;
+pub mod builtin;
 pub mod local;
 pub mod openai;
 pub mod responses;

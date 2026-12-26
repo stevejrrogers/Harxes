@@ -264,12 +264,19 @@ fn local_server(id: &str) -> Option<harxes_infra_llm::providers::local::Server> 
 
 /// Whether a provider needs no key, account or network.
 pub fn is_local(id: &str) -> bool {
-    local_server(id).is_some()
+    id == "local" || local_server(id).is_some()
 }
 
-/// The first local server that is running now.
+/// The first way to run models here that is ready now: Harxes' own, or a
+/// server that is running.
 #[allow(dead_code)] // For the desktop app's first page.
 pub fn running_local() -> Option<&'static str> {
+    use harxes_infra_llm::store;
+    let home = default_config_dir();
+    let home = std::path::Path::new(&home);
+    if store::engine(home).is_some() && !store::models(home).is_empty() {
+        return Some("local");
+    }
     use harxes_app::services::provider_registry::{LM_STUDIO, OLLAMA};
     [(OLLAMA, 11434), (LM_STUDIO, 1234)]
         .into_iter()
@@ -285,6 +292,12 @@ pub fn build_llm(
     rp: &ResolvedProvider,
     effort: Option<String>,
 ) -> Result<Arc<dyn LlmPort>, String> {
+    if rp.id() == "local" {
+        let home = default_config_dir();
+        return Ok(Arc::new(
+            harxes_infra_llm::providers::builtin::BuiltInClient::new(home),
+        ));
+    }
     if let Some(server) = local_server(rp.id()) {
         let url = match rp {
             ResolvedProvider::Native(found) => found.base_url,
@@ -353,7 +366,8 @@ pub fn connects_with(id: &str) -> &'static str {
         "chatgpt" => "Sign in with ChatGPT",
         "openrouter" => "Sign in, or an API key",
         "litellm" => "Proxy address and key",
-        "ollama" | "lmstudio" => "Works offline, no key",
+        "local" => "Harxes runs the model itself: offline, no key",
+        "ollama" | "lmstudio" => "Its server on this computer: offline, no key",
         "anthropic" | "openai" | "gemini" => "API key",
         _ => "Your own endpoint",
     }

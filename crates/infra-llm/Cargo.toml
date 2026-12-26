@@ -6,6 +6,8 @@ edition.workspace = true
 [dependencies]
 harxes-core-domain  = { path = "../core-domain" }
 base64       = "0.22"
+getrandom    = "0.3"
+sha2         = "0.10"
 async-trait  = { workspace = true }
 serde        = { workspace = true }
 serde_json   = { workspace = true }

@@ -314,7 +314,8 @@ impl DesktopApp {
             match compose::running_local() {
                 Some(id) => self.use_provider(id),
                 None => self.say(
-                    "No local model server is running. Start Ollama or LM Studio, then try again.",
+                    "There is no model on this computer yet. In a terminal, run `harxes-cli --local setup`, \
+                     then `harxes-cli --local get OWNER/NAME`.",
                 ),
             }
         }

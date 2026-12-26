@@ -31,7 +31,7 @@ struct Cli {
     #[arg(value_name = "PROMPT")]
     prompt: Option<String>,
 
-    /// Provider id to use (e.g. anthropic|openai|litellm|copilot, or ollama|lmstudio to work offline).
+    /// Provider id to use (e.g. anthropic|openai|litellm|copilot, or local to work offline).
     #[arg(long)]
     provider: Option<String>,
 
@@ -77,6 +77,12 @@ struct Cli {
     #[arg(long)]
     plain: bool,
 
+    /// Models that run on this computer, without another program: `setup` gets
+    /// the engine, `get OWNER/NAME [FILE]` a model from Hugging Face, `add
+    /// FILE` takes in one you have; also `list` and `remove NAME`.
+    #[arg(long, num_args = 1.., value_name = "ACTION")]
+    local: Option<Vec<String>>,
+
     /// Plugins: `list`, `add SOURCE [NAME]` or `remove NAME`.
     #[arg(long, num_args = 0..=3, value_name = "ACTION", conflicts_with = "prompt")]
     plugin: Option<Vec<String>>,
@@ -109,6 +115,9 @@ fn main() {
     if let Some(id) = &cli.replay {
         return exit_on_error(run_replay(id));
     }
+    if let Some(words) = &cli.local {
+        return exit_on_error(run_local(words, cli.yes));
+    }
     if let Some(words) = &cli.plugin {
         return exit_on_error(run_plugin(words, cli.yes));
     }
@@ -138,6 +147,79 @@ fn main() {
         budget: cli.budget,
         resume,
     }));
+}
+
+/// Show what would be downloaded, and fetch it once the user agrees.
+fn agreed(what: &harxes_infra_llm::store::Download, yes: bool) -> Result<(), String> {
+    println!("{}", what.describe());
+    if yes {
+        return Ok(());
+    }
+    eprint!("Download it? [y/N] ");
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+    match line.trim() {
+        "y" | "Y" | "yes" => Ok(()),
+        _ => Err("nothing was downloaded".into()),
+    }
+}
+
+/// Manage the engine and the models of the provider `local`.
+fn run_local(words: &[String], yes: bool) -> Result<(), String> {
+    use harxes_infra_llm::store;
+    let home = compose::default_config_dir();
+    let home = std::path::Path::new(&home);
+    let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+    let progress = |total: u64| {
+        let shown = std::cell::Cell::new(0);
+        move |got: u64| {
+            let percent = got * 100 / total.max(1);
+            if percent > shown.get() {
+                shown.set(percent);
+                eprint!("\r{percent}% of {}", store::size(total));
+            }
+        }
+    };
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    match words[..] {
+        ["setup"] => {
+            let what = runtime.block_on(store::engine_download())?;
+            agreed(&what, yes)?;
+            runtime.block_on(store::fetch_engine(home, &what, progress(what.size)))?;
+            println!("\nThe engine is ready.");
+        }
+        ["get", repository, ref file @ ..] if file.len() < 2 => {
+            let file = file.first().copied();
+            let what = runtime.block_on(store::model_download(repository, file))?;
+            agreed(&what, yes)?;
+            let name = runtime.block_on(store::fetch_model(home, &what, progress(what.size)))?;
+            println!("\nUse it with: harxes-cli --provider local --model {name}");
+        }
+        ["add", file] => {
+            let name = store::add(home, std::path::Path::new(file))?;
+            println!("Use it with: harxes-cli --provider local --model {name}");
+        }
+        ["remove", name] => {
+            store::remove(home, name)?;
+            println!("Removed {name}.");
+        }
+        ["list"] => {
+            match store::engine(home) {
+                Some(engine) => println!("Engine: {}", engine.display()),
+                None => println!("Engine: missing, get it with `harxes-cli --local setup`"),
+            }
+            let models = store::models(home);
+            if models.is_empty() {
+                println!("No models yet.");
+            }
+            for (name, file) in models {
+                let bytes = std::fs::metadata(file).map_or(0, |file| file.len());
+                println!("{name}  {}", store::size(bytes));
+            }
+        }
+        _ => return Err("use setup, get OWNER/NAME [FILE], add FILE, list or remove NAME".into()),
+    }
+    Ok(())
 }
 
 /// Manage plugins. One is installed after the user has seen what it runs.
