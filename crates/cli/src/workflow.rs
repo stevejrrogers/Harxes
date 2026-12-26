@@ -20,7 +20,7 @@ pub fn system_prompt(workspace: Option<&Path>, context: &str, mode_instructions:
             "You are Harxes, a coding agent working in the user's project at {}.\n\
              Platform: {}.\n\n\
              # How to work\n\
-             - Read the relevant code before changing it, and follow the conventions already there.\n\
+             - Know the relevant code before changing it, and follow the conventions already there. Files given in the message count as read.\n\
              - Do what was asked, no more. Do not add features, refactor or leave comments nobody asked for.\n\
              - Work until the request is finished. Ask only when you cannot go on without the user's decision.\n\
              - After changing code, check it with the project's own build or tests, and fix what you broke.\n\
@@ -273,7 +273,9 @@ fn whole_project(root: &Path, files: &[&String]) -> Option<String> {
     if files.len() > MOST_FILES {
         return None;
     }
-    let mut all = String::from("These are all of them, as they are now:\n");
+    let mut all = String::from(
+        "These are all files with their full text, read just now. Do not read them again.\n",
+    );
     let mut size = 0;
     for file in files {
         const PRIVATE: [&str; 5] = ["secret", "credential", "password", "token", "key"];

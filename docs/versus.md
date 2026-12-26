@@ -30,6 +30,45 @@ Phía Harxes là những gì có test.
 
 ---
 
+## 2026-12-26, lần 4 — cùng 5 việc, gói ChatGPT và gói Claude, mỗi việc 3 lần
+
+**Ngang nhau: cả hai đúng 15/15, trung vị Harxes 10,5 giây, Claude Code 11,7.**
+
+| Việc (trung vị 3 lần, giây) | Harxes | Claude Code |
+|---|---|---|
+| `fix-pagination` | 9,2 | 8,5 |
+| `fix-far-cause` | 7,8 | 12,9 |
+| `feature-durations` | 17,3 | 15,8 |
+| `refactor-move` | 12,6 | 11,7 |
+| `care-only-what-was-asked` | 5,5 | 6,2 |
+
+- Harxes nhanh hơn 2 việc, Claude Code nhanh hơn 3 việc. Chưa đủ để nói bên nào nhanh hơn.
+- Trung bình là 11,2 và 13,3 giây, nhưng Claude Code có một lượt 45,2 giây kéo lên.
+- Máy đang tải nặng (tới 51) vì việc khác; hai bên chạy cùng lúc nên chịu như nhau.
+- Sửa trước lần này: nói rõ với model là nội dung file đã có sẵn, khỏi đọc lại.
+- Vẫn là 5 dự án bé và hai model khác nhau, như lần 3. **Dự án lớn chưa đo.**
+- Kết quả thô: `2026-12-26-five-fourth-harxes.jsonl`, `2026-12-26-five-fourth-claude.jsonl`.
+
+---
+
+## 2026-12-26, lần 3 — cùng 5 việc, gói ChatGPT và gói Claude, mỗi việc 2 lần
+
+**Hoà 10/10. Claude Code còn nhanh hơn một chút: trung bình 10,0 giây so với 11,8, trung vị 10,7 so với 10,95.** Lần 1 cùng ngày Harxes mất 29,2 giây.
+
+| | Harxes, lần 1 | Harxes, lần 3 | Claude Code, lần 3 |
+|---|---|---|---|
+| Giây trung bình | 29,2 | 11,8 | 10,0 |
+| Số bước | 8,4 | 3,0 | 2,9 |
+| Token đọc vào mỗi việc | 58.261 | 5.558 | 96.318 |
+
+- Claude Code nhanh hơn ở 4 việc, từ 1,3 tới 3,8 giây; `fix-far-cause` hai bên ngang nhau.
+- Harxes chạy `gpt-6.2-sol`, Claude Code chạy model mặc định của gói: số này gồm cả khác biệt giữa hai model.
+- 5 việc đều là dự án bé, đúng loại được đưa sẵn nội dung file. Dự án thật lớn hơn sẽ lợi ít hơn; **chưa đo**.
+- Lần 1 có nạp skill riêng của người dùng, lần 3 chạy `--plain`.
+- Kết quả thô: `2026-12-26-five-third-harxes.jsonl`, `2026-12-26-five-third-claude.jsonl`.
+
+---
+
 ## 2026-12-26 — tìm cách tăng tốc bản offline, `gpt-oss-20b`
 
 **Chưa nhanh hơn mà vẫn đúng.** 60-85% thời gian là model viết ra chữ, khoảng 35-41 token mỗi giây.
@@ -40,7 +79,7 @@ Phía Harxes là những gì có test.
 | Đưa sẵn nội dung file của dự án bé | 4/5 | 42,3 | 1.193 | 3,6 |
 | Như trên, mức suy nghĩ thấp, 2 lượt | 6/10 | 25,9 | 598 | 3,2 |
 
-- Đưa sẵn nội dung file: giữ lại, vì bớt nửa số bước, có lợi với model qua mạng (**chưa đo**). Bộ đo toàn dự án bé nên được lợi hơn dự án thật. Lượt này máy đang tải 24, nên số giây không so được.
+- Đưa sẵn nội dung file: giữ lại, vì bớt nửa số bước, có lợi với model qua mạng (xem lần 3). Bộ đo toàn dự án bé nên được lợi hơn dự án thật. Lượt này máy đang tải 24, nên số giây không so được.
 - Mức suy nghĩ thấp: nhanh nhưng sai nhiều, nên không làm mặc định.
 - Đoán trước đoạn lặp (`--spec-type ngram-*`): lúc nhanh hơn, lúc chậm hơn, không dùng.
 - Kết quả thô: `2026-12-26-offline-gpt-oss-20b-whole-project.jsonl`, `2026-12-26-offline-gpt-oss-20b-low-effort.jsonl`.
@@ -95,7 +134,7 @@ Phía Harxes là những gì có test.
 - Hai bên chạy cùng lúc, mỗi bên từng việc một. Model vẫn khác nhau như lần 1.
 - Xem từng bước thì thấy Harxes phí bước vào: danh sách Todo gửi riêng (4 trong 9 bước của `fix-pagination`), sửa file rồi mới chạy thử ở bước sau, đọc lại `AGENTS.md`.
 - Lỗi của Harxes mà bộ đo trước đó bỏ qua: chạy lệnh ở dự án thiếu `AGENTS.md` thì Harxes tự ghi file này với lệnh `cargo` và yêu cầu thêm test, nên model viết cả file test không ai nhờ.
-- Đã sửa cả bốn điểm sau lần đo, bộ đo giờ tính cả `AGENTS.md` và `CLAUDE.md`. **Chưa đo lại.**
+- Đã sửa cả bốn điểm sau lần đo, bộ đo giờ tính cả `AGENTS.md` và `CLAUDE.md`. Đo lại ở lần 3.
 - Kết quả thô: `bench/results/2026-12-26-five-again-harxes.jsonl`, `bench/results/2026-12-26-five-again-claude.jsonl`.
 
 ---
